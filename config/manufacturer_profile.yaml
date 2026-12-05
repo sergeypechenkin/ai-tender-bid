@@ -1,0 +1,19 @@
+# Manufacturer profile: static company data used to fill bidder details.
+# Keep this file OUT of the repository; place it in the deployment config (path set in app settings).
+# Values marked [TBD] are written as-is and flagged as manufacturer_decision in outputs.
+schema_version: 1
+legal_name: "Contoso systems Ltd"
+trading_name: "[TBD]"
+registered_address: "[TBD]"
+contact_name: "[TBD]"
+contact_email: "[TBD]"
+contact_phone: "[TBD]"
+company_registration_no: "[TBD]"
+vat_no: "[TBD]"
+bank_details: "[TBD]"
+quality_certifications: ["[TBD]"]
+country_of_origin: "[TBD]"
+standard_payment_terms: "[TBD]"
+standard_incoterms: "[TBD]"
+standard_warranty: "[TBD]"
+standard_quote_validity_days: "[TBD]"

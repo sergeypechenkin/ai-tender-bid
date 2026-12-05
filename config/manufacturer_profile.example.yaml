@@ -1,0 +1,17 @@
+# Example Manufacturer profile. Copy to config/manufacturer_profile.yaml (git-ignored) and fill in.
+schema_version: 1
+legal_name: "[TBD]"
+trading_name: "[TBD]"
+registered_address: "[TBD]"
+contact_name: "[TBD]"
+contact_email: "[TBD]"
+contact_phone: "[TBD]"
+company_registration_no: "[TBD]"
+vat_no: "[TBD]"
+bank_details: "[TBD]"
+quality_certifications: ["[TBD]"]
+country_of_origin: "[TBD]"
+standard_payment_terms: "[TBD]"
+standard_incoterms: "[TBD]"
+standard_warranty: "[TBD]"
+standard_quote_validity_days: "[TBD]"
