@@ -1,4 +1,4 @@
-# Example Manufacturer profile. Copy to config/manufacturer_profile.yaml (git-ignored) and fill in.
+# Synthetic profile template. Populated profiles are uploaded to access-controlled Blob Storage at runtime.
 schema_version: 1
 legal_name: "[TBD]"
 trading_name: "[TBD]"

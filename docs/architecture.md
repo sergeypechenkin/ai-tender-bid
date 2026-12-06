@@ -9,11 +9,11 @@ A user uploads a tender package and marks which files are templates/forms. Backg
 |---|---|
 | Language | Python 3.12 (functions, tooling, web backend); React + Vite frontend |
 | Orchestration | **Azure Durable Functions** (Python v2) on Flex Consumption; state backend: Azure Durable Task Scheduler (Consumption SKU), Azure Storage provider as fallback |
-| AI platform | Microsoft Foundry: model deployments **Data Zone Standard (EU)** in `swedencentral`, guardrails (content safety, prompt shields), tracing |
+| AI platform | Microsoft Foundry: model deployments **Data Zone Standard (EU)** in `swedencentral`; model-specific guardrails and content-free tracing |
 | Document processing | Azure Document Intelligence (layout, tables, OCR); vision-capable model as page-level fallback |
 | Search | Azure AI Search (hybrid vector + keyword + semantic ranker): `package-chunks` (temporary, filtered by `package_id`) and `catalog-chunks` (persistent) |
 | Storage | Azure Blob Storage (`packages`, `outputs`, `catalog`); Azure Queue Storage (`package-jobs`); Azure Cosmos DB for NoSQL (`packages`, `jobs`, `results`, with TTL) |
-| Web app | FastAPI + React, App Service or Container Apps, Entra ID auth (one security group, one admin role) |
+| Web app | FastAPI + React, App Service with public ingress, Entra ID auth (one security group, one admin role), VNet-integrated private egress to private demo services |
 | File writing | `openpyxl` (XLSX), `python-docx` (DOCX), `pypdf` (backlog) |
 | IaC / CI | Bicep + azd; GitHub Actions with OIDC (no stored secrets) |
 | Observability | Application Insights (OpenTelemetry), Foundry tracing, cost per package in the `Job` record |
@@ -23,7 +23,7 @@ A user uploads a tender package and marks which files are templates/forms. Backg
 ```
 Browser -> Web app (FastAPI)                 Background (Azure Functions, separate app)
            - auth, upload (stream to Blob)   +---------------------------------------------+
-           - Job(queued) in Cosmos           | Starter (queue trigger on package-jobs)     |
+           - create Job(queued) in Cosmos    | Starter (queue trigger on package-jobs)     |
            - message {package_id, job_id} -->|   -> start orchestration, instance = job_id |
            - read Job status from Cosmos     | Orchestrator (deterministic)                |
            - downloads from Blob             |   -> activities: normalise, classify,       |
@@ -35,6 +35,8 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 ```
 
 - The web app returns `202 Accepted` for processing requests and never runs long work.
+- ZIP preparation and classification run as background work before the user assigns source/template roles to the expanded files.
+- The web app creates the initial queued Job and enqueues the ID-only message. If either operation fails, the API reports failure and a retry-safe handoff prevents orphaned jobs or duplicate processing. Workers own all subsequent Job updates.
 - Workers never call the web app. Status flows through Cosmos DB.
 - Retry and cancel: see `.github/instructions/pipeline.instructions.md`.
 - Web app and functions scale independently; functions scale to zero.
@@ -43,9 +45,10 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.
 
 ## 5. Environments and networking
-- `dev`: `networkMode=public`. Public endpoints are allowed to speed up development. Entra ID + RBAC only, no keys, synthetic data by default.
-- `demo`: `networkMode=private`, deployed from the same Bicep by issue NET-01: VNet, private endpoints and DNS for Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and the Durable Task Scheduler; Functions and web app VNet-integrated. This is a new deployment, not an in-place switch.
-- Data plane bootstrap (index creation, smoke tests) in `demo` runs from a VNet-connected host, not from GitHub-hosted runners.
+- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default.
+- `demo`: the web app has public ingress protected by Entra ID and one allowed security group. The App Service and Functions use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. This is a new deployment, not an in-place switch.
+- Data-plane bootstrap and smoke tests in `demo` run from the VNet-integrated application/workers. CI performs Bicep builds but does not run authenticated private-network `what-if` or data-plane tests.
+- Network modules support public and private backend modes without changing the public web ingress. Private endpoint support, DNS, service SKU requirements and Foundry sample compatibility are validated before deployment.
 
 ## 6. Repository layout
 ```
@@ -66,14 +69,14 @@ Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit str
 /tests                 unit, integration, fixtures, eval
 /docs                  architecture, ADRs, runbook, user guide, implementation plan
 ```
-Modules are independent behind the contracts in `src/shared`, so issues can be built in parallel.
+Modules are independent behind the contracts in `src/shared`, so issues can be built in parallel after their explicit dependencies are met.
 
 ## 7. Core data contracts (`src/shared/schemas.py`)
 Implement once, reuse everywhere, never create parallel variants. Every model has `schema_version` and is JSON-serialisable; JSON Schemas are generated from them for structured outputs.
 - `Package`: id, name, uploaded_by, created_at, retention_until, files[]
 - `PackageFile`: id, name, sha256, mime_type, role (`source` | `template_to_fill`), doc_type, document_number, revision, revision_status, duplicate_of
 - `FieldSchema`: template_file_id, template_hash, sections[], line_items[], fields[] (`field_id`, `label`, `location`, `expected_type`, `unit_hint`, `synonyms`, `per_line_item`)
-- `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes
+- `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes; provenance is status-specific and includes a stable structural locator where page numbers do not apply
 - `TenderSummary`: key dates, validity, guarantees, T&C highlights, LDs, Incoterms, delivery, SDRL items, VTA/VTC list, risks[], conflicts[], manufacturer_decisions[]
 - `Job`: job_id, package_id, status (`queued` | `running` | `succeeded` | `failed` | `cancelled`), current_step, completed_steps[], progress_percent, attempt, cancel_requested, timings, token_usage, cost_estimate, errors[]
 - `JobMessage`: job_id, package_id (IDs only)
@@ -81,12 +84,18 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 
 ## 8. Manufacturer profile (static company data)
 - Fields: legal_name, trading_name, registered_address, contact_name, contact_email, contact_phone, company_registration_no, vat_no, bank_details, quality_certifications[], country_of_origin, standard_payment_terms, standard_incoterms, standard_warranty, standard_quote_validity_days.
-- Loaded from a YAML file whose path is configuration (default `config/manufacturer_profile.yaml`, git-ignored). The real file is supplied by the project owner and deployed with app settings; never committed. Commit only `config/manufacturer_profile.example.yaml` (every value `[TBD]`). Tests use a synthetic profile (`Example Manufacturer Ltd`).
+- The repository contains `config/manufacturer_profile.example.yaml` with `[TBD]` values. The currently tracked development profile is synthetic and must be untracked by FND-01 while preserving the local copy. No real populated profile is committed. When configured, a profile is loaded at runtime from access-controlled Blob Storage using managed identity; the profile path and blob identifier are configuration, not profile contents.
 - Unknown values are the literal `[TBD]`. A field filled from the profile gets `profile`; if the value is `[TBD]` it gets `manufacturer_decision` and the placeholder is written as is. Profile values never override values extracted from the package.
+- No real profile is available for the MVP. If no profile blob is configured, fields remain `[TBD]` and receive `manufacturer_decision`; provisioning a future profile is an out-of-band operation, not a profile-upload feature in the MVP.
 
 ## 9. Data residency and retention
 - Model deployments are Data Zone Standard (EU); data at rest stays in `swedencentral`.
-- Packages are deleted after 30 days by default: Blob lifecycle policy and Cosmos DB TTL, plus a daily cleanup function for index entries. Users can delete a package manually (enqueued, executed by a function). Only the product catalog index and the Manufacturer profile persist.
+- Packages are scheduled for deletion after 30 days by default using Blob lifecycle policy and Cosmos DB TTL, plus background cleanup for search entries and orchestration history. Manual deletion is asynchronous and its completion is visible to the user.
+- Service-level backup, soft-delete, and lifecycle execution windows mean deletion is not necessarily physically immediate. Document these limits; never claim that all copies disappear at the instant a delete request is accepted.
 
-## 10. Open items
-- None blocking. Confirm model deployment names in `swedencentral` during INF-02 (all required models are expected to be available).
+## 10. Local development and validation
+- Unit tests use mocks; do not require a storage emulator configured with shared keys.
+- Azure integration tests use developer Entra credentials against the public `dev` environment and are explicitly marked and skipped by default.
+- `demo` private-service smoke tests run through the VNet-integrated application/workers; no VNet-connected CI runner is assumed.
+- Validate model availability, deployment type, structured-output and vision support, content-filter applicability, quota and deployable capacity before provisioning. Embedding deployments do not receive text-model content filters.
+- Evaluation uses labelled synthetic fixtures, reports unsupported formats and unmeasured criteria, and may read a Manufacturer-approved sample package uploaded through the authenticated web app to Blob Storage. Never copy sample documents into the repository.
