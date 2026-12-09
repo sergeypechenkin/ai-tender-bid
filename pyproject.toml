@@ -3,7 +3,9 @@ name = "tender-response-assistant"
 version = "0.1.0"
 description = "Tender response assistant for the Manufacturer (demo prototype)"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "azure-identity>=1.17",
+]
 
 [project.optional-dependencies]
 dev = [
@@ -31,4 +33,5 @@ explicit_package_bases = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra -m 'not integration'"
+markers = ["integration: live Azure tests run by a human against dev (skipped by default)"]
