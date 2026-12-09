@@ -1,2 +1,12 @@
 /samples/
 /config/manufacturer_profile.yaml
+
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.azure/
+local.settings.json
