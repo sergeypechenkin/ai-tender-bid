@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-ACCESS = ROOT / "infra" / "bootstrap" / "access.bicep"
+MAIN = ROOT / "infra" / "bootstrap" / "main.bicep"
 
 KEY_VAULT_SECRETS_USER = "4633458b-17de-408a-b874-0445c86b69e6"
 WORKLOAD_ROLES = {
@@ -30,17 +30,28 @@ PRINCIPALS = {"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-b
 RBAC_ADMINISTRATOR = "f58310d9-a9f6-439a-9e8d-f62e7b41a168"
 
 
-def _snapshot(extra_params: str) -> list[dict[str, Any]]:
+class SnapshotError(Exception):
+    pass
+
+
+def _snapshot(principal_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    """Evaluate the root bootstrap template offline with synthetic inputs."""
     az = shutil.which("az")
     if az is None:
         pytest.skip("Azure CLI not installed")
+    ids = (
+        ""
+        if principal_ids is None
+        else "param workloadPrincipalIds = ["
+        + ", ".join(f"\x27{p}\x27" for p in principal_ids)
+        + "]"
+    )
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-        param_file = Path(tmp) / "access.bicepparam"
-        relative = ACCESS.relative_to(ROOT).as_posix()
+        param_file = Path(tmp) / "main.bicepparam"
         param_file.write_text(
-            f"using '../{relative}'\n"
-            "param principalId = '11111111-1111-1111-1111-111111111111'\n"
-            f"{extra_params}\n",
+            f"using '../{MAIN.relative_to(ROOT).as_posix()}'\n"
+            "param githubSubjectPrefix = 'repository_owner:synthetic'\n"
+            f"{ids}\n",
             encoding="utf-8",
         )
         result = subprocess.run(
@@ -52,8 +63,6 @@ def _snapshot(extra_params: str) -> list[dict[str, Any]]:
                 str(param_file),
                 "--subscription-id",
                 "00000000-0000-0000-0000-000000000000",
-                "--resource-group",
-                "rg-tender-dev",
                 "--location",
                 "swedencentral",
                 "--mode",
@@ -64,7 +73,7 @@ def _snapshot(extra_params: str) -> list[dict[str, Any]]:
             check=False,
         )
         if result.returncode != 0:
-            pytest.fail(f"Bicep snapshot failed: {result.stderr[-300:]}")
+            raise SnapshotError(result.stderr)
         snapshot = json.loads(param_file.with_suffix(".snapshot.json").read_text(encoding="utf-8"))
     resources: list[dict[str, Any]] = snapshot["predictedResources"]
     return resources
@@ -72,7 +81,9 @@ def _snapshot(extra_params: str) -> list[dict[str, Any]]:
 
 def _assigner(resources: list[dict[str, Any]]) -> dict[str, Any]:
     (assigner,) = [
-        r for r in resources if r["properties"]["roleDefinitionId"].endswith(RBAC_ADMINISTRATOR)
+        r
+        for r in resources
+        if r.get("properties", {}).get("roleDefinitionId", "").endswith(RBAC_ADMINISTRATOR)
     ]
     return assigner
 
@@ -90,19 +101,17 @@ def _clauses(condition: str, scope: str) -> tuple[set[str], set[str], set[str]]:
 
 
 def test_default_bootstrap_stays_key_vault_only() -> None:
-    condition = _assigner(_snapshot(""))["properties"]["condition"]
+    condition = _assigner(_snapshot())["properties"]["condition"]
     for scope in ("Request", "Resource"):
         roles, types, principals = _clauses(condition, scope)
         assert roles == {KEY_VAULT_SECRETS_USER}
         assert types == {"ServicePrincipal"}
         assert not principals
+    assert _snapshot([]) == _snapshot()
 
 
 def test_opt_in_allows_exactly_nine_roles_and_supplied_principals_for_write_and_delete() -> None:
-    ids = ", ".join(f"'{p}'" for p in sorted(PRINCIPALS))
-    condition = _assigner(_snapshot(f"param workloadPrincipalIds = [{ids}]"))["properties"][
-        "condition"
-    ]
+    condition = _assigner(_snapshot(sorted(PRINCIPALS)))["properties"]["condition"]
     create = _clauses(condition, "Request")
     delete = _clauses(condition, "Resource")
     assert create == delete
@@ -110,15 +119,26 @@ def test_opt_in_allows_exactly_nine_roles_and_supplied_principals_for_write_and_
     assert len(create[0]) == 9
 
 
-def test_rejected_input_fails_instead_of_expanding_delegation() -> None:
-    ids = ", ".join(f"'{p}'" for p in sorted(PRINCIPALS))
-    params = f"param workloadPrincipalIds = [{ids}]\nparam workloadPrincipalIdsCheck = 0"
-    with pytest.raises(pytest.fail.Exception, match="minimum allowable value"):
-        _snapshot(params)
+@pytest.mark.parametrize(
+    "ids",
+    [
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"] * 2,
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"],
+        sorted(PRINCIPALS) + ["cccccccc-cccc-cccc-cccc-cccccccccccc"],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "not-a-guid"],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "-" * 36],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbbb-bbb-bbbb-bbbb-bbbbbbbbbbbb"],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbg"],
+        ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb}"],
+    ],
+)
+def test_incomplete_or_malformed_principals_fail_closed(ids: list[str]) -> None:
+    with pytest.raises(SnapshotError, match="workloadPrincipalIdsCheck"):
+        _snapshot(ids)
 
 
 def test_assignment_names_are_stable_between_modes() -> None:
-    ids = ", ".join(f"'{p}'" for p in sorted(PRINCIPALS))
-    default = {r["name"] for r in _snapshot("")}
-    expanded = {r["name"] for r in _snapshot(f"param workloadPrincipalIds = [{ids}]")}
+    default = {r["name"] for r in _snapshot()}
+    expanded = {r["name"] for r in _snapshot(sorted(PRINCIPALS))}
     assert default == expanded

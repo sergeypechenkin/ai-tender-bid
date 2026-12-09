@@ -7,8 +7,9 @@ param githubSubjectPrefix string
 @description('Opt-in Wave 2 delegation: exactly the web and worker managed identity principal IDs. Empty (default) keeps Key-Vault-only delegation.')
 param workloadPrincipalIds array = []
 
-var hex = '0123456789abcdefABCDEF-'
-var malformedPrincipalIds = filter(workloadPrincipalIds, id => length(id) != 36 || !empty(filter(range(0, 36), i => !contains(hex, substring(id, i, 1)))))
+var hex = '0123456789abcdefABCDEF'
+var dashPositions = [8, 13, 18, 23]
+var malformedPrincipalIds = filter(workloadPrincipalIds, id => length(id) != 36 || !empty(filter(range(0, 36), i => contains(dashPositions, i) ? substring(id, i, 1) != '-' : !contains(hex, substring(id, i, 1)))))
 var principalIdsValid = empty(workloadPrincipalIds) || (length(workloadPrincipalIds) == 2 && empty(malformedPrincipalIds) && toLower(workloadPrincipalIds[0]) != toLower(workloadPrincipalIds[1]))
 
 var tags = {
