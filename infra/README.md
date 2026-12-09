@@ -17,8 +17,8 @@ Foundry (INF-02), Storage/Cosmos DB/AI Search/Document Intelligence (INF-03), co
 ## Compile (no Azure login needed)
 ```
 az bicep build --file infra/main.bicep --stdout > $null
-az bicep build-params --file infra/params/public.bicepparam --stdout > $null
-az bicep build-params --file infra/params/private.bicepparam --stdout > $null
+az bicep build-params --file infra/main.public.bicepparam --stdout > $null
+az bicep build-params --file infra/main.private.bicepparam --stdout > $null
 ```
 Both parameter files compile the same template; the private one sets `networkMode = 'private'`.
 
@@ -26,6 +26,6 @@ Both parameter files compile the same template; the private one sets `networkMod
 Prerequisites: Azure subscription with Owner (or Contributor + User Access Administrator), `az login`.
 ```
 az deployment sub create --name tender-dev --location swedencentral \
-  --template-file infra/main.bicep --parameters infra/params/public.bicepparam
+  --template-file infra/main.bicep --parameters infra/main.public.bicepparam
 ```
 Optional: `--parameters allowedGroupObjectId=<group object id>`. Outputs include identity IDs, Key Vault name and workspace IDs. `infra/main.parameters.json` supports `azd` once a root `azure.yaml` exists. Authenticated `what-if` is not part of CI.
