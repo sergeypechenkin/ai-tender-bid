@@ -4,6 +4,11 @@ name: Deploy dev worker package
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: Must match the reviewed infrastructure scope.
+        type: choice
+        options: [platform, worker]
+        default: platform
       issue:
         description: Approved worker implementation issue number.
         required: true
@@ -44,6 +49,7 @@ jobs:
       PLAN_RUN: ${{ inputs.plan_run }}
       INFRASTRUCTURE_RUN: ${{ inputs.infrastructure_run }}
       GH_TOKEN: ${{ github.token }}
+      DEPLOYMENT_SCOPE: ${{ inputs.scope }}
     steps:
       - uses: actions/checkout@v4
       - name: Verify reviewed infrastructure and exact commit
@@ -54,6 +60,11 @@ jobs:
           [[ "$PLAN_RUN" =~ ^[1-9][0-9]*$ ]]
           [[ "$INFRASTRUCTURE_RUN" =~ ^[1-9][0-9]*$ ]]
           test -n "$COST_REVIEW"
+          case "$DEPLOYMENT_SCOPE" in
+            platform) template=infra/platform.bicep ;;
+            worker) template=infra/worker.bicep ;;
+            *) exit 1 ;;
+          esac
           gh issue view "$ISSUE_NUMBER" --json state --jq '.state' | grep -qx OPEN
           workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-dev.yml" --jq .id)
           for run in "$PLAN_RUN" "$INFRASTRUCTURE_RUN"; do
@@ -65,8 +76,15 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INFRASTRUCTURE_RUN/jobs" |
             jq -e 'any(.jobs[].steps[]; .name == "Deploy reviewed commit" and .conclusion == "success")' > /dev/null
           gh run download "$PLAN_RUN" --name deployment-plan --dir reviewed-plan
+          gh run download "$INFRASTRUCTURE_RUN" --name deployment-review --dir deployed-review
           jq -e --arg sha "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
-            '.commit == $sha and .issue == $issue and .cost_review == $cost' reviewed-plan/review.json > /dev/null
+            --arg scope "$DEPLOYMENT_SCOPE" --arg template "$template" \
+            '.commit == $sha and .issue == $issue and .cost_review == $cost and
+             .scope == $scope and .template == $template' reviewed-plan/review.json > /dev/null
+          jq -e --slurpfile plan reviewed-plan/review.json --arg plan_run "$PLAN_RUN" \
+            --arg infrastructure_run "$INFRASTRUCTURE_RUN" \
+            '.plan_run == $plan_run and .infrastructure_run == $infrastructure_run and
+             (del(.plan_run, .infrastructure_run) == $plan[0])' deployed-review/review.json > /dev/null
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

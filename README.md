@@ -2,7 +2,7 @@
 
 A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the user mark which files are forms to fill, and produces filled templates with a source for every value, a tender summary and risk report, draft answers in the Contractor's forms, and a Q&A chat with citations.
 
-> **Status: foundations and Wave 2 infrastructure implemented; INF-04 worker slice prepared, not deployed.** The implementation handoff reports foundation and Wave 2 deployed to `dev`; live Foundry/data acceptance remains open. The new worker code provides a synthetic hello scaffold, not tender processing; its queue starter is disabled by default. Web hosting/auth and production orchestration remain planned. See the [worker runbook](infra/modules/worker/README.md) for boundaries and deployment gates, and [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) for the target design.
+> **Status: foundations and Wave 2 infrastructure implemented; INF-04 worker slice prepared, not deployed.** The implementation handoff reports foundation and Wave 2 deployed to `dev`; live Foundry/data acceptance remains open. The new worker code provides a synthetic hello scaffold, not tender processing; its queue starter is disabled by default. A public-dev worker-only entry point and explicit workflow scope isolate deployment from existing backend reconciliation. Web hosting/auth and production orchestration remain planned. See the [worker runbook](infra/modules/worker/README.md) for boundaries and deployment gates, and [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) for the target design.
 
 ## Roles
 - **Manufacturer**: the company this product is built for. Its data comes only from the Manufacturer profile at runtime.

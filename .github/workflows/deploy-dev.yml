@@ -8,6 +8,11 @@ on:
         type: choice
         options: [plan, deploy]
         default: plan
+      scope:
+        description: Platform is the existing full deployment; worker deploys only the public-dev worker slice.
+        type: choice
+        options: [platform, worker]
+        default: platform
       issue:
         description: Approved implementation issue number.
         required: true
@@ -42,6 +47,7 @@ jobs:
       COST_REVIEW: ${{ inputs.cost_review }}
       PLAN_RUN: ${{ inputs.plan_run }}
       GH_TOKEN: ${{ github.token }}
+      DEPLOYMENT_SCOPE: ${{ inputs.scope }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate review inputs
@@ -51,6 +57,12 @@ jobs:
           [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]
           test -n "$COST_REVIEW"
           gh issue view "$ISSUE_NUMBER" --json state --jq '.state' | grep -qx OPEN
+          case "$DEPLOYMENT_SCOPE" in
+            platform) template=infra/platform.bicep ;;
+            worker) [[ "$ISSUE_NUMBER" == 9 ]]; template=infra/worker.bicep ;;
+            *) exit 1 ;;
+          esac
+          echo "TEMPLATE_FILE=$template" >> "$GITHUB_ENV"
       - name: Verify reviewed plan
         if: inputs.operation == 'deploy'
         shell: bash
@@ -60,17 +72,19 @@ jobs:
           workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-dev.yml" --jq .id)
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PLAN_RUN" > run.json
           jq -e --arg sha "$GITHUB_SHA" --argjson workflow "$workflow_id" \
-            '.conclusion == "success" and .head_sha == $sha and .workflow_id == $workflow and .event == "workflow_dispatch"' run.json
+            '.conclusion == "success" and .head_sha == $sha and .workflow_id == $workflow and .event == "workflow_dispatch" and .head_branch == "main"' run.json
           gh run download "$PLAN_RUN" --name deployment-plan --dir reviewed-plan
           jq -e --arg sha "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
-            '.commit == $sha and .issue == $issue and .cost_review == $cost' reviewed-plan/review.json
+            --arg scope "$DEPLOYMENT_SCOPE" --arg template "$TEMPLATE_FILE" \
+            '.commit == $sha and .issue == $issue and .cost_review == $cost and
+             .scope == $scope and .template == $template' reviewed-plan/review.json
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Compile
-        run: az bicep build --file infra/platform.bicep --stdout > /dev/null
+        run: az bicep build --file "$TEMPLATE_FILE" --stdout > /dev/null
       - name: Plan
         if: inputs.operation == 'plan'
         shell: bash
@@ -78,12 +92,13 @@ jobs:
           set -euo pipefail
           mkdir deployment-plan
           az deployment group what-if --resource-group rg-tender-dev \
-            --template-file infra/platform.bicep \
+            --template-file "$TEMPLATE_FILE" \
             --parameters environmentName=dev location=swedencentral networkMode=public \
             --result-format FullResourcePayloads --no-pretty-print \
             > deployment-plan/what-if.txt
           jq -n --arg commit "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
-            '{commit: $commit, issue: $issue, cost_review: $cost}' > deployment-plan/review.json
+            --arg scope "$DEPLOYMENT_SCOPE" --arg template "$TEMPLATE_FILE" \
+            '{commit: $commit, issue: $issue, cost_review: $cost, scope: $scope, template: $template}' > deployment-plan/review.json
       - uses: actions/upload-artifact@v4
         if: inputs.operation == 'plan'
         with:
@@ -97,6 +112,16 @@ jobs:
           set -euo pipefail
           az deployment group create --resource-group rg-tender-dev \
             --name "dev-$GITHUB_RUN_ID" --mode Incremental \
-            --template-file infra/platform.bicep \
+            --template-file "$TEMPLATE_FILE" \
             --parameters environmentName=dev location=swedencentral networkMode=public \
             --only-show-errors --output none
+          mkdir deployment-review
+          jq --arg plan_run "$PLAN_RUN" --arg infrastructure_run "$GITHUB_RUN_ID" \
+            '. + {plan_run: $plan_run, infrastructure_run: $infrastructure_run}' \
+            reviewed-plan/review.json > deployment-review/review.json
+      - uses: actions/upload-artifact@v4
+        if: inputs.operation == 'deploy'
+        with:
+          name: deployment-review
+          path: deployment-review/
+          retention-days: 7

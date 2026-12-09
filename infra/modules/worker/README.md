@@ -143,6 +143,37 @@ They do not start a Functions host or contact Azure.
 
 ## Manual package deployment (separate approval required)
 
+### Worker-only infrastructure scope
+
+`infra/worker.bicep` is a resource-group entry point restricted to public `dev`
+in Sweden Central. It reuses this worker module and references the existing
+worker identity, source storage and monitoring. It does not redeploy their parent
+resources, backend containers, Cosmos DB, Foundry, Search, Document Intelligence,
+Key Vault or backend diagnostics/configuration. Its intentional existing-resource
+child/extension writes are the standard poison queue and its worker grant, and
+the worker Metrics Publisher grant on Application Insights. The poison helper
+is also used by the full platform, preserving queue names and assignment GUIDs.
+The same six runtime grants, runtime, costs and disabled starter apply.
+
+The full platform preview can reconcile unrelated backend defaults (including
+Cosmos failover settings); do not apply that preview under worker-only approval
+or assume those differences harmless. Use the existing manual
+`deploy-dev.yml` workflow with **scope `worker`** for both `operation=plan` and
+`operation=deploy`. `scope=platform` remains its prior/default broader behavior.
+Use issue `9`, the approved cost review, and the same exact main commit.
+Review the new worker-only what-if before passing its run ID as `plan_run`.
+This path does not support private mode; existing public/private module fixtures
+remain offline regression coverage, not authorization to broaden deployment.
+
+Each plan artifact binds commit, issue, cost review, scope and template path.
+Deployment rejects any mismatch, uses that selected template, and publishes a
+`deployment-review` receipt binding the successful deployment to its plan run.
+Old artifacts without scope/template metadata are deliberately rejected: make a
+fresh exact-commit plan. The package workflow requires the same **scope `worker`**,
+plan run and infrastructure run, verifies the deployment receipt against the
+reviewed plan, and cannot substitute a full-platform plan or another scope's
+deployment. Both workflows remain manual, main-only and serialized together.
+
 `.github/workflows/deploy-worker.yml` is `workflow_dispatch` only, main-only in
 `azure-dev`, using the existing OIDC deployment identity, never the runtime
 worker identity. It requires a successful exact-commit reviewed infrastructure

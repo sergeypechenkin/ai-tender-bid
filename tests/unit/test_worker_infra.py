@@ -171,6 +171,83 @@ def test_poison_queue_has_its_own_worker_grant_not_account_access() -> None:
     assert "queueContributorRoleId" in poison_assignments[0]["properties"]["roleDefinitionId"]
 
 
+def test_worker_only_root_references_backends_without_deploying_them() -> None:
+    template = _build("infra/worker.bicep")
+    resources = _resources(template)
+    assert template["parameters"]["environmentName"]["allowedValues"] == ["dev"]
+    assert template["parameters"]["networkMode"]["allowedValues"] == ["public"]
+    assert {r["type"] for r in resources} <= {
+        "Microsoft.Resources/deployments",
+        "Microsoft.Web/serverfarms",
+        "Microsoft.Web/sites",
+        "Microsoft.Web/sites/basicPublishingCredentialsPolicies",
+        "Microsoft.Storage/storageAccounts",
+        "Microsoft.Storage/storageAccounts/blobServices",
+        "Microsoft.Storage/storageAccounts/blobServices/containers",
+        "Microsoft.Storage/storageAccounts/queueServices",
+        "Microsoft.Storage/storageAccounts/tableServices",
+        "Microsoft.Storage/storageAccounts/queueServices/queues",
+        "Microsoft.DurableTask/schedulers",
+        "Microsoft.DurableTask/schedulers/taskHubs",
+        "Microsoft.Authorization/roleAssignments",
+        "Microsoft.Insights/diagnosticSettings",
+        "Microsoft.Network/privateEndpoints",
+        "Microsoft.Network/privateEndpoints/privateDnsZoneGroups",
+    }
+    accounts = [r for r in resources if r["type"] == "Microsoft.Storage/storageAccounts"]
+    assert len(accounts) == 1 and "sthost" in accounts[0]["name"]
+    containers = [r for r in resources if r["type"].endswith("/blobServices/containers")]
+    assert len(containers) == 1 and "deploymentpackage" in containers[0]["name"]
+    queues = [r for r in resources if r["type"].endswith("/queueServices/queues")]
+    assert len(queues) == 1 and "package-jobs-poison" in queues[0]["name"]
+    modules = template["resources"]
+    worker = next(r for r in modules if r["name"] == "worker")
+    params = worker["properties"]["parameters"]
+    assert params["networkMode"]["value"] == "[parameters('networkMode')]"
+    assert "id-worker-" in params["workerPrincipalId"]["value"]
+    assert "id-worker-" in params["workerClientId"]["value"]
+    assert "appi-" in params["appInsightsName"]["value"]
+    assert "log-" in params["logAnalyticsWorkspaceId"]["value"]
+    assert "primaryEndpoints.queue" in params["storageQueueEndpoint"]["value"]
+    assignments = [r for r in resources if r["type"] == "Microsoft.Authorization/roleAssignments"]
+    # Host storage has a three-role loop; the remaining three grants are individual.
+    assert len(assignments) == 4
+    loop = next(r for r in assignments if "copy" in r)
+    assert loop["copy"]["count"] == "[length(variables('hostRoleIds'))]"
+    assert len(_build("infra/modules/worker/host-storage.bicep")["variables"]["hostRoleIds"]) == 3
+    assert all(
+        r["properties"]["principalId"] == "[parameters('workerPrincipalId')]" for r in assignments
+    )
+
+
+def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
+    infra_source = (ROOT / ".github" / "workflows" / "deploy-dev.yml").read_text()
+    package_source = (ROOT / ".github" / "workflows" / "deploy-worker.yml").read_text()
+    for source in (infra_source, package_source):
+        workflow = yaml.safe_load(source)
+        triggers = workflow.get("on", workflow.get(True))
+        assert set(triggers) == {"workflow_dispatch"}
+        scope = triggers["workflow_dispatch"]["inputs"]["scope"]
+        assert scope["default"] == "platform"
+        assert scope["options"] == ["platform", "worker"]
+        (job,) = workflow["jobs"].values()
+        assert job["if"] == "github.ref == 'refs/heads/main'"
+        assert job["env"]["DEPLOYMENT_SCOPE"] == "${{ inputs.scope }}"
+        assert "platform) template=infra/platform.bicep ;;" in source
+        assert "template=infra/worker.bicep ;;" in source
+        assert ".scope == $scope and .template == $template" in source
+        assert "--arg scope" in source and "--arg template" in source
+        assert ".head_branch" in source and ".head_sha == $sha" in source
+    assert infra_source.count('--template-file "$TEMPLATE_FILE"') == 2
+    assert 'az bicep build --file "$TEMPLATE_FILE"' in infra_source
+    assert "scope: $scope, template: $template" in infra_source
+    assert "plan_run: $plan_run, infrastructure_run: $infrastructure_run" in infra_source
+    assert "name: deployment-review" in infra_source
+    assert "--name deployment-review --dir deployed-review" in package_source
+    assert ".plan_run == $plan_run and .infrastructure_run == $infrastructure_run" in package_source
+    assert "(del(.plan_run, .infrastructure_run) == $plan[0])" in package_source
+
+
 def test_deployment_is_manual_main_only_reviewed_commit_and_oidc_without_secret_fallback() -> None:
     source = (ROOT / ".github" / "workflows" / "deploy-worker.yml").read_text()
     workflow = yaml.safe_load(source)

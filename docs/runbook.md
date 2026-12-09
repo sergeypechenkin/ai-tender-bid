@@ -48,6 +48,17 @@ The initial OIDC deployment setup is manual-dispatch only, with plan and cost
 review before deployment; see [deployment access](../infra/bootstrap/README.md).
 Automatic application deployment on merge remains future INF-05 work.
 
+**Worker-only scope:** use the public-dev `infra/worker.bicep` entry point via
+manual `deploy-dev.yml`, explicitly choosing `scope=worker` for the plan and
+deployment. Review a fresh exact-commit worker-only preview; do not apply the
+full platform's unrelated backend reconciliation under that approval. Select
+`scope=worker` in `deploy-worker.yml` too. Scope/template metadata and a successful
+deployment receipt bind the same plan, issue, cost review and main commit.
+The old `platform` default remains unchanged. This isolates worker resources,
+the standard poison queue and six existing-worker-only grants; existing backends
+and monitoring are referenced, not redeployed. No new runtime or acceptance
+behavior is added. See the [scope procedure](../infra/modules/worker/README.md#worker-only-infrastructure-scope).
+
 Flex does not supply an SSH/exec shell for the existing standalone Foundry smoke
 and Search bootstrap scripts, nor does provisioning bind their CLI credentials
 to the worker identity. This slice adds no remote execution endpoint or extra

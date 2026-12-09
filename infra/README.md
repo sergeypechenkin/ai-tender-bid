@@ -58,6 +58,17 @@ and exact-commit infrastructure plan require **separate deployment approval**.
 The manual `deploy-worker.yml` package path is main-only OIDC/OneDeploy, not
 automatic deployment-on-merge, and has not been dispatched.
 
+For an approved **worker-only public-dev deployment**, use `infra/worker.bicep`
+through `deploy-dev.yml` with `scope=worker` for planning and deployment.
+Existing identity, backend storage and monitoring are references only; the poison
+queue and the two worker grants at existing-resource child/extension scopes are
+intentional writes. Other resources/diagnostics created are worker-owned.
+Do not use the full platform preview under worker-only approval: unrelated backend
+default/read-only reconciliation is outside that scope. Both workflows preserve
+the `platform` default; explicitly select `worker` in the package workflow too.
+Plan metadata and successful deployment receipts bind the template/scope and exact
+commit across all three operations. See the [worker runbook](modules/worker/README.md#worker-only-infrastructure-scope).
+
 ## Not yet delivered (later issues)
 App Service hosting/auth, production orchestration and live/private acceptance.
 The web host will consume `APP_EGRESS_SUBNET_ID`; the worker consumes
@@ -66,6 +77,7 @@ not the App Service subnet. Private mode is a new deployment, not an in-place sw
 ## Compile (no Azure login needed)
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
+az bicep build --file infra\worker.bicep --stdout > $null
 az bicep build-params --file infra\main.public.bicepparam --stdout > $null
 az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
