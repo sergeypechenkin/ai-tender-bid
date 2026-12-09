@@ -24,7 +24,17 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 
 ## Quick start
 Commands are added here when the owning issue is validated.
-- Local setup, lint, type-check, unit tests: **Planned** [FND-01]. Until then no commands exist.
+- Local setup, lint, type-check, unit tests (validated by FND-01 in a fresh venv; PowerShell, Python 3.12 per architecture):
+  ```powershell
+  python -m venv .venv
+  .venv\Scripts\Activate.ps1
+  pip install -e ".[dev]"
+  ruff check .
+  ruff format --check .
+  mypy
+  pytest
+  ```
+  Current limitations: only a placeholder test exists; `pre-commit install` is optional setup guidance and the hooks are not yet validated; the scaffold's declared minimum Python is being aligned to 3.12; GitHub Actions and Bicep builds are not yet validated.
 - Deploy `dev`: **Planned** [INF-01..INF-05]; see the runbook for the intended flow.
 
 ## Data handling
