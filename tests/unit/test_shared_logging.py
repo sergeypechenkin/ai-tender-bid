@@ -108,6 +108,7 @@ def test_raw_handlers_and_exporter_never_receive_content(
         tra_log.exception("failed %s", secret)
         logging.getLogger("other.lib").exception("oops")
     logging.getLogger("other.lib").error("url https://x/?q=%s", secret)
+    tra_log.info("with extra", extra={"document_text": secret, "safe_fields": {"job_id": secret}})
     get_logger("ok").info("step.done", job_id="job-9", value=secret)
 
     for sink in raw_sinks:

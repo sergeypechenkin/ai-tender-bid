@@ -15,18 +15,31 @@ from azure.monitor.opentelemetry import configure_azure_monitor
 from src.shared.config import Settings
 from src.shared.safe_logging import ROOT_LOGGER_NAME, install_safe_record_factory
 
-# Every auto-instrumentation supported by the distro; all are off (conservative default).
-DISABLED_INSTRUMENTATIONS = (
+# Fail closed: every instrumentation the installed distro supports is disabled, discovered at
+# runtime so a newly supported library cannot silently become enabled. The fallback covers a
+# distro that stops exposing the constant; the dependency is also upper-bounded in pyproject.toml.
+_FALLBACK_INSTRUMENTATIONS = (
     "azure_sdk",
     "django",
     "fastapi",
     "flask",
     "httpx",
+    "httpx2",
     "psycopg2",
     "requests",
     "urllib",
     "urllib3",
 )
+
+
+def disabled_instrumentations() -> tuple[str, ...]:
+    try:
+        from azure.monitor.opentelemetry._constants import _ALL_SUPPORTED_INSTRUMENTED_LIBRARIES
+
+        supported = tuple(_ALL_SUPPORTED_INSTRUMENTED_LIBRARIES)
+    except ImportError:
+        supported = ()
+    return tuple(sorted(set(supported) | set(_FALLBACK_INSTRUMENTATIONS)))
 
 
 def configure_telemetry(settings: Settings, credential: TokenCredential | None = None) -> bool:
@@ -43,6 +56,6 @@ def configure_telemetry(settings: Settings, credential: TokenCredential | None =
         credential=credential,
         logger_name=ROOT_LOGGER_NAME,
         enable_live_metrics=False,
-        instrumentation_options={name: {"enabled": False} for name in DISABLED_INSTRUMENTATIONS},
+        instrumentation_options={name: {"enabled": False} for name in disabled_instrumentations()},
     )
     return True

@@ -44,7 +44,9 @@ def test_telemetry_configuration_is_conservative_and_sanitises(
         kw = calls[0]
         assert kw["logger_name"] == "tra" and kw["enable_live_metrics"] is False
         assert all(not o["enabled"] for o in kw["instrumentation_options"].values())
-        assert {"azure_sdk", "requests", "urllib3", "fastapi"} <= set(kw["instrumentation_options"])
+        assert {"azure_sdk", "requests", "httpx", "httpx2", "fastapi"} <= set(
+            kw["instrumentation_options"]
+        )
         # The sanitising factory is active, so the exporter's handler gets safe records only.
         assert getattr(logging.getLogRecordFactory(), "_tra_safe", False)
     finally:

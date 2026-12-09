@@ -68,12 +68,50 @@ _SAFE_CALL: ContextVar[bool] = ContextVar("tra_safe_log_call", default=False)
 _UNSTRUCTURED = "unstructured_log_suppressed"
 
 
+_SAFE_FIELDS: ContextVar[dict[str, Any] | None] = ContextVar("tra_safe_fields", default=None)
+
+
+def _install_make_record() -> None:
+    """Drop caller-supplied ``extra`` attributes (e.g. ``document_text`` or a forged
+    ``safe_fields``) after logging would attach them; only fields sanitised by ``SafeLogger``
+    are attached, from a context variable the caller cannot reach through ``extra``.
+    """
+    original = logging.Logger.makeRecord
+    if getattr(original, "_tra_safe", False):
+        return
+
+    def make_record(
+        self: logging.Logger,
+        name: str,
+        level: int,
+        fn: str,
+        lno: int,
+        msg: object,
+        args: Any,
+        exc_info: Any,
+        func: str | None = None,
+        extra: Any = None,
+        sinfo: str | None = None,
+    ) -> logging.LogRecord:
+        record = original(self, name, level, fn, lno, msg, args, exc_info, func, None, sinfo)
+        if _SAFE_CALL.get():
+            fields = _SAFE_FIELDS.get() or {}
+            record.safe_fields = fields
+            for key, value in fields.items():
+                setattr(record, f"tra_{key}", value)
+        return record
+
+    make_record._tra_safe = True  # type: ignore[attr-defined]
+    logging.Logger.makeRecord = make_record  # type: ignore[method-assign]
+
+
 def install_safe_record_factory() -> None:
     """Sanitise every log record at creation so *all* sinks (existing handlers, exporters) see
     only the policy-compliant form. Records not created by ``SafeLogger`` lose their message,
     arguments, exception and stack information (those can carry document content or URLs).
     Idempotent.
     """
+    _install_make_record()
     current = logging.getLogRecordFactory()
     if getattr(current, "_tra_safe", False):
         return
@@ -104,12 +142,12 @@ class SafeLogger:
         safe_event = event if _EVENT.match(event) else "invalid_event"
         fields = sanitize_fields(fields)
         # Flattened tra_* attributes let exporters (e.g. OpenTelemetry) emit the safe fields.
-        extra: dict[str, Any] = {"safe_fields": fields}
-        extra.update({f"tra_{k}": v for k, v in fields.items()})
         token = _SAFE_CALL.set(True)
+        fields_token = _SAFE_FIELDS.set(fields)
         try:
-            self._logger.log(level, safe_event, extra=extra)
+            self._logger.log(level, safe_event)
         finally:
+            _SAFE_FIELDS.reset(fields_token)
             _SAFE_CALL.reset(token)
 
     def debug(self, event: str, **fields: Any) -> None:
