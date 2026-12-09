@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Any
 
 import pytest
@@ -51,3 +52,11 @@ def test_telemetry_configuration_is_conservative_and_sanitises(
         assert getattr(logging.getLogRecordFactory(), "_tra_safe", False)
     finally:
         logging.setLogRecordFactory(old_factory)
+
+
+def test_telemetry_fails_closed_when_instrumentation_discovery_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "azure.monitor.opentelemetry._constants", None)
+    with pytest.raises(RuntimeError, match="Cannot verify supported telemetry"):
+        telemetry.disabled_instrumentations()

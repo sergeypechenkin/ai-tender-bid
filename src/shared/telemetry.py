@@ -16,8 +16,7 @@ from src.shared.config import Settings
 from src.shared.safe_logging import ROOT_LOGGER_NAME, install_safe_record_factory
 
 # Fail closed: every instrumentation the installed distro supports is disabled, discovered at
-# runtime so a newly supported library cannot silently become enabled. The fallback covers a
-# distro that stops exposing the constant; the dependency is also upper-bounded in pyproject.toml.
+# runtime so a newly supported library cannot silently become enabled.
 _FALLBACK_INSTRUMENTATIONS = (
     "azure_sdk",
     "django",
@@ -37,8 +36,10 @@ def disabled_instrumentations() -> tuple[str, ...]:
         from azure.monitor.opentelemetry._constants import _ALL_SUPPORTED_INSTRUMENTED_LIBRARIES
 
         supported = tuple(_ALL_SUPPORTED_INSTRUMENTED_LIBRARIES)
-    except ImportError:
-        supported = ()
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cannot verify supported telemetry instrumentations; telemetry was not configured"
+        ) from exc
     return tuple(sorted(set(supported) | set(_FALLBACK_INSTRUMENTATIONS)))
 
 
