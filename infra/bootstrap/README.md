@@ -39,9 +39,34 @@ dev policy.
 
 The identity has Contributor on `rg-tender-dev`, plus RBAC Administrator
 conditioned to assign/revoke only Key Vault Secrets User to service principals
-within that group. Later issues must explicitly extend the allowed role list
-if their reviewed infrastructure requires additional data-plane roles.
-It cannot grant itself Owner or manage its own federation.
+within that group. It cannot grant itself Owner or manage its own federation.
+This initial bootstrap needs no workload identities.
+
+## Opt-in workload role delegation
+
+After the web and worker managed identities exist, an administrator can
+re-run the same bootstrap with their principal IDs (look them up, never commit
+them):
+
+```powershell
+az deployment sub create --name tender-dev-access --location swedencentral `
+  --template-file infra\bootstrap\main.bicep `
+  --parameters githubSubjectPrefix=$subjectPrefix `
+  --parameters workloadPrincipalIds="['<web-principal-id>','<worker-principal-id>']"
+```
+
+`workloadPrincipalIds` defaults to empty, which keeps Key-Vault-only
+delegation. When supplied it must contain exactly two distinct GUIDs; anything
+else fails the deployment rather than broadening or silently ignoring it.
+Both assignment creation and deletion are then restricted to those principals,
+`ServicePrincipal` type, and exactly nine role IDs: Key Vault Secrets User,
+Storage Blob Data Contributor/Reader, Storage Queue Data Contributor/Message
+Sender, Search Index Data Reader/Contributor, Cognitive Services User and
+Cognitive Services OpenAI User. Search Service Contributor, Cosmos roles
+(native SQL grants use Contributor's control-plane permissions), management
+roles and subscription grants are not delegated. Reverting means re-running
+without the parameter. Resource names, role assignment names and federation
+are unchanged. Offline checks: `pytest tests/unit/test_bootstrap_access.py`.
 
 ## Agent procedure
 
