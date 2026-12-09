@@ -1,0 +1,72 @@
+# Dev deployment access
+
+One-time bootstrap is performed by a human-authorized administrator using Entra
+credentials. Never give deployment agents subscription Owner permissions or
+client secrets.
+
+## Bootstrap
+
+Run from the repository root, against the explicitly selected subscription:
+
+```powershell
+az deployment sub create --name tender-dev-access --location swedencentral `
+  --template-file infra\bootstrap\main.bicep `
+  --parameters repository=<owner/repository>
+```
+
+This creates only `rg-tender-dev`, `rg-tender-bootstrap`, the deployment identity,
+its GitHub environment federation, and scoped role assignments. It does not
+deploy the platform services. The bootstrap identity lives outside the resource
+group the deployment identity can manage.
+
+Configure a GitHub environment named `azure-dev`, allow only the `main` branch
+(not tags), and set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`,
+and `AZURE_SUBSCRIPTION_ID` from the bootstrap outputs. These identifiers are
+not secrets. No required reviewer is configured under the approved autonomous
+dev policy.
+
+The identity has Contributor on `rg-tender-dev`, plus RBAC Administrator
+conditioned to assign/revoke only Key Vault Secrets User to service principals
+within that group. Later issues must explicitly extend the allowed role list
+if their reviewed infrastructure requires additional data-plane roles.
+It cannot grant itself Owner or manage its own federation.
+
+## Agent procedure
+
+Only the designated deployment agent dispatches `deploy-dev.yml` on `main`.
+Other agents implement changes and submit them through the normal PR process.
+Do not use the local administrator's Azure CLI session for agent deployments.
+
+1. Review the approved issue scope and estimate the monthly cost of the
+   resources being introduced. An open issue is not itself proof of approval.
+2. Dispatch `operation=plan`, with the issue number and content-free cost
+   review. Download and review the `deployment-plan` artifact.
+3. If the plan is within approved scope and cost, dispatch `operation=deploy`
+   with the successful plan run ID and identical issue/cost review.
+4. The workflow verifies a successful plan from the same workflow and exact
+   commit. A changed `main` requires a new plan. Deployments are serialized.
+
+The workflow uses resource-group-scoped `infra/platform.bicep`, fixed to `dev`,
+`public`, and `swedencentral`, with incremental deployment. The existing
+subscription-scoped `infra/main.bicep` remains an administrator entry point.
+
+Scope and cost review are the designated agent's responsibility, not automatic
+approval inferred from workflow inputs. Contributor includes destructive
+permissions inside the dev group; incremental mode does not prevent all
+replacements. Destructive changes require separate human approval. Budgets are
+not spending caps. Region is constrained by reviewed templates, not Azure Policy.
+No Azure integration tests are authorized by deployment permission; those remain
+human-run or run by a deployed environment.
+
+## Validation and revocation
+
+A successful plan run verifies GitHub OIDC login and Azure what-if access
+without deploying platform services. Successful compilation alone does not.
+Keep the environment main-only: weakening it expands who can obtain Azure tokens.
+GitHub administrators can change environment/workflow rules, so this is not an
+isolation boundary against repository administrators.
+
+To revoke access, an administrator removes the
+`github-azure-dev` federated credential from `id-tender-dev-deploy` in
+`rg-tender-bootstrap` and removes its two dev role assignments. Do not delete
+resource groups as an access-revocation shortcut.

@@ -30,6 +30,8 @@ jobs:
             test -f "$f" || { echo "::error::Missing $f"; exit 1; }
           done
           az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/platform.bicep --stdout > /dev/null
+          az bicep build --file infra/bootstrap/main.bicep --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
             az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null
