@@ -32,7 +32,7 @@ Intended flow, to be replaced by validated commands:
 After INF-05, merge to `main` deploys `dev` automatically.
 
 ## 4. Testing: mocked local vs Azure integration
-- **Unit tests (local, mocked)**: no Azure, no storage emulator with shared keys. **Planned [FND-01]**
+- **Unit tests (local, mocked)**: no Azure, no storage emulator with shared keys. Commands: see README quick start (`ruff check .`, `ruff format --check .`, `mypy`, `pytest`). Validated by FND-01 with a placeholder test only; CI not yet validated.
 - **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials against public `dev`. Never run against real tender data. **Planned**
 - **`demo` smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 
