@@ -123,6 +123,25 @@ module foundry 'modules/foundry/main.bicep' = {
   }
 }
 
+module worker 'modules/worker/main.bicep' = {
+  name: 'worker'
+  params: {
+    location: location
+    tags: allTags
+    resourceToken: resourceToken
+    networkMode: networkMode
+    workerIdentityId: identity.outputs.workerId
+    workerClientId: identity.outputs.workerClientId
+    workerPrincipalId: identity.outputs.workerPrincipalId
+    appInsightsName: monitoring.outputs.appInsightsName
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    storageQueueEndpoint: data.outputs.STORAGE_QUEUE_ENDPOINT
+    workerEgressSubnetId: networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
+    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+    privateDnsZoneIds: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds : {}
+  }
+}
+
 output AZURE_LOCATION string = location
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output NETWORK_MODE string = networkMode
@@ -150,3 +169,7 @@ output DOCUMENT_INTELLIGENCE_ENDPOINT string = data.outputs.DOCUMENT_INTELLIGENC
 output FOUNDRY_ACCOUNT_NAME string = foundry.outputs.accountName
 output FOUNDRY_PROJECT_ENDPOINT string = foundry.outputs.projectEndpoint
 output MODEL_DEPLOYMENT_NAMES object = foundry.outputs.deploymentNames
+output WORKER_APP_NAME string = worker.outputs.name
+output WORKER_HOST_STORAGE_NAME string = worker.outputs.hostStorageName
+output DURABLE_TASK_SCHEDULER_ENDPOINT string = worker.outputs.schedulerEndpoint
+output DURABLE_TASK_HUB_NAME string = worker.outputs.taskHubName

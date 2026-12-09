@@ -34,7 +34,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 
 ## Resources
 
-- Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`, `config`; queue `package-jobs`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` and the out-of-band Manufacturer profile in `config` are persistent.
+- Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`, `config`; queues `package-jobs` and its standard Functions failure queue `package-jobs-poison`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` and the out-of-band Manufacturer profile in `config` are persistent.
 - Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = retentionDays * 86400` on all three.
 - AI Search `basic` (lowest tier with private endpoints), local auth off, semantic ranker on.
 - Document Intelligence (`FormRecognizer`, `S0`) in the deployment region (`swedencentral`), local auth off.
@@ -49,6 +49,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 | Blob container `catalog` | none | Storage Blob Data Contributor |
 | Blob container `config` | none | Storage Blob Data Reader |
 | Queue `package-jobs` | Storage Queue Data Message Sender | Storage Queue Data Contributor |
+| Queue `package-jobs-poison` (INF-04 proposal) | none | Storage Queue Data Contributor |
 | Cosmos `packages`, `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
 | Cosmos `results` | **none** | `tender-worker-items` |
 | AI Search service | Search Index Data Reader | Search Index Data Contributor |
@@ -56,12 +57,19 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 
 Azure RBAC roles needed by the deployer delegation: Storage Blob Data Contributor, Storage Blob Data Reader, Storage Queue Data Contributor, Storage Queue Data Message Sender, Search Index Data Reader, Search Index Data Contributor, Cognitive Services User (plus Search Service Contributor if `bootstrapPrincipalId` is set). Cosmos SQL roles are not Azure RBAC.
 
+The INF-04 poison-queue declaration/grant is a new **code-only proposal**: the
+existing queue-scoped `package-jobs` grant does not cover the trigger's failure
+path. It requires separate exact permission/deployment review; no source-account-wide
+role is added. See the [worker runbook](../worker/README.md).
+
 ## Open decisions (not silently widened)
 
 - Search roles are service-scoped: index objects are data-plane and cannot be ARM role scopes. The web app is read-only; `package_id` isolation is enforced by the query filter in application code.
 - Web has no `replace`/`upsert`/`delete` on Cosmos `packages`/`jobs`. If the web flow needs to update package metadata (for example marking templates) or delete, that needs a reviewed role change.
 - Web has no access to `catalog` blobs. If the admin catalog-upload page runs in the web app, it needs a reviewed Blob write grant on `catalog`.
-- The worker's Functions host storage (`AzureWebJobsStorage`, Durable) is not covered here and needs its own account/roles from the Functions issue.
+- Functions host/deployment storage is a separate account/role set in the
+  [worker module](../worker/README.md). Durable history uses DTS only, not this
+  account or an Azure Storage provider fallback.
 - Web has Blob Data Contributor (includes delete) on `packages` because it uploads; Azure has no create-only blob data role.
 - Container TTL applies to every item; items need no per-item `ttl`.
 - Bootstrap (index create/update) requires Search Service Contributor; no workload gets it by default.
@@ -75,7 +83,7 @@ Definitions: `tools/search_bootstrap/indexes/{package-chunks,catalog-chunks}.jso
 python -m tools.search_bootstrap.bootstrap --endpoint https://<search>.search.windows.net [--vector-dimensions 1536]
 ```
 
-Requires `azure-identity` (declared by FND-02) and a user-assigned managed identity: pass `--managed-identity-client-id <client id>` (or set `AZURE_CLIENT_ID`) and run on a host where that identity is attached (the identity needs Search Service Contributor, e.g. via `bootstrapPrincipalId`). There is no Azure CLI or developer-credential fallback. If `azure-identity` is missing the script exits with an explicit error. It PUTs both indexes (create-or-update), so reruns converge. In private mode run it from a VNet-integrated application/worker, not a CI runner.
+Requires `azure-identity` (declared by FND-02) and a user-assigned managed identity: pass `--managed-identity-client-id <client id>` (or set `AZURE_CLIENT_ID`) and run on a host where that identity is attached (the identity needs Search Service Contributor, e.g. via `bootstrapPrincipalId`). There is no Azure CLI or developer-credential fallback. If `azure-identity` is missing the script exits with an explicit error. It PUTs both indexes (create-or-update), so reruns converge. In private mode it needs a separately implemented/deployed VNet-connected execution path, not a CI runner. Provisioning the INF-04 Flex host does not supply an SSH/exec shell or a bootstrap entry point; this standalone script is not included in the synthetic worker package.
 
 ## Estimated costs (assumptions, not totals)
 

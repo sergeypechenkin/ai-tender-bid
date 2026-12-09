@@ -7,6 +7,9 @@ param githubSubjectPrefix string
 @description('Opt-in Wave 2 delegation: exactly the web and worker managed identity principal IDs. Empty (default) keeps Key-Vault-only delegation.')
 param workloadPrincipalIds array = []
 
+@description('Opt-in INF-04 code: delegate four additional runtime role types to the existing dev worker identity only. Applying this requires separate administrator approval.')
+param enableWorkerRoleDelegation bool = false
+
 var hex = '0123456789abcdefABCDEF'
 var dashPositions = [8, 13, 18, 23]
 var malformedPrincipalIds = filter(workloadPrincipalIds, id => length(id) != 36 || !empty(filter(range(0, 36), i => contains(dashPositions, i) ? substring(id, i, 1) != '-' : !contains(hex, substring(id, i, 1)))))
@@ -29,6 +32,11 @@ resource bootstrap 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   tags: tags
 }
 
+resource workerIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = if (enableWorkerRoleDelegation) {
+  scope: dev
+  name: 'id-worker-${toLower(uniqueString(subscription().id, 'dev', location))}'
+}
+
 module identity 'identity.bicep' = {
   name: 'deployment-identity'
   scope: bootstrap
@@ -46,6 +54,7 @@ module access 'access.bicep' = {
     principalId: identity.outputs.principalId
     workloadPrincipalIds: workloadPrincipalIds
     workloadPrincipalIdsCheck: principalIdsValid ? 1 : 0
+    workerPrincipalId: enableWorkerRoleDelegation ? workerIdentity!.properties.principalId : ''
   }
 }
 

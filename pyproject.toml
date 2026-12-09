@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Tender response assistant for the Manufacturer (demo prototype)"
 requires-python = ">=3.12"
 dependencies = [
+    "azure-functions>=1.21,<2",
+    "azure-functions-durable>=1.4,<2",
     "pydantic>=2.8,<3",
     "pydantic-settings>=2.4,<3",
     "pyyaml>=6,<7",
@@ -44,6 +46,11 @@ python_version = "3.12"
 strict = true
 files = ["src", "tests"]
 explicit_package_bases = true
+
+# Durable SDK decorators are untyped; boundary signatures and core logic remain strict.
+[[tool.mypy.overrides]]
+module = "src.functions.function_app"
+disallow_untyped_decorators = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

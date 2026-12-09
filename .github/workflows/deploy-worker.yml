@@ -1,0 +1,97 @@
+name: Deploy dev worker package
+
+# Manual code deployment only. No smoke/integration tests or deployment-on-merge.
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Approved worker implementation issue number.
+        required: true
+        type: string
+      cost_review:
+        description: Approved content-free worker cost review, matching the infrastructure plan.
+        required: true
+        type: string
+      plan_run:
+        description: Successful reviewed infrastructure plan run for this exact commit.
+        required: true
+        type: string
+      infrastructure_run:
+        description: Successful infrastructure deploy run for this exact commit.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-dev-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: azure-dev
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+      id-token: write
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue }}
+      COST_REVIEW: ${{ inputs.cost_review }}
+      PLAN_RUN: ${{ inputs.plan_run }}
+      INFRASTRUCTURE_RUN: ${{ inputs.infrastructure_run }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify reviewed infrastructure and exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE_NUMBER" == 9 ]]
+          [[ "$PLAN_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$INFRASTRUCTURE_RUN" =~ ^[1-9][0-9]*$ ]]
+          test -n "$COST_REVIEW"
+          gh issue view "$ISSUE_NUMBER" --json state --jq '.state' | grep -qx OPEN
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-dev.yml" --jq .id)
+          for run in "$PLAN_RUN" "$INFRASTRUCTURE_RUN"; do
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" |
+              jq -e --arg sha "$GITHUB_SHA" --argjson workflow "$workflow_id" \
+                '.conclusion == "success" and .head_sha == $sha and .workflow_id == $workflow and
+                 .event == "workflow_dispatch" and .head_branch == "main"' > /dev/null
+          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INFRASTRUCTURE_RUN/jobs" |
+            jq -e 'any(.jobs[].steps[]; .name == "Deploy reviewed commit" and .conclusion == "success")' > /dev/null
+          gh run download "$PLAN_RUN" --name deployment-plan --dir reviewed-plan
+          jq -e --arg sha "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
+            '.commit == $sha and .issue == $issue and .cost_review == $cost' reviewed-plan/review.json > /dev/null
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Package allow-listed worker source
+        run: python tools/package_worker.py --output "$RUNNER_TEMP/worker.zip"
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Resolve deployed worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=$(az deployment group show --resource-group rg-tender-dev \
+            --name "dev-$INFRASTRUCTURE_RUN" --query properties.outputs.WORKER_APP_NAME.value -o tsv)
+          [[ "$name" =~ ^func-worker-[a-z0-9]+$ ]]
+          basic_auth=$(az resource show --resource-group rg-tender-dev \
+            --resource-type Microsoft.Web/sites/basicPublishingCredentialsPolicies \
+            --name "$name/scm" --api-version 2024-04-01 --query properties.allow -o tsv)
+          [[ "$basic_auth" == false ]]
+          echo "WORKER_APP_NAME=$name" >> "$GITHUB_ENV"
+      - name: Deploy worker with OIDC and OneDeploy
+        uses: Azure/functions-action@c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656 # v1
+        with:
+          app-name: ${{ env.WORKER_APP_NAME }}
+          package: ${{ runner.temp }}/worker.zip
+          remote-build: true

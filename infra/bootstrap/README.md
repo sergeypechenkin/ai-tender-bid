@@ -68,6 +68,31 @@ roles and subscription grants are not delegated. Reverting means re-running
 without the parameter. Resource names, role assignment names and federation
 are unchanged. Offline checks: `pytest tests/unit/test_bootstrap_access.py`.
 
+## INF-04 worker-only extension (code only, not approved to apply)
+
+The additional `enableWorkerRoleDelegation` parameter defaults to `false`.
+Only after separate exact permission approval may an administrator opt in,
+retaining the approved `workloadPrincipalIds` from the Wave 2 invocation and
+adding `--parameters enableWorkerRoleDelegation=true`.
+
+The root resolves the **existing** dev worker identity from ARM using the same
+resource-token naming as the platform. No caller-supplied array of principals
+receives the new role types. A separate OR branch permits only that worker,
+`ServicePrincipal` type, to receive Storage Blob Data Owner, Storage Table Data
+Contributor, Monitoring Metrics Publisher and Durable Task Data Contributor.
+The branch is identical for request/create and resource/delete checks; the nine
+existing delegated roles and their principal filter are not expanded. Scope
+remains `rg-tender-dev`. Both original defaults and assignment names are unchanged.
+Reapplying with the flag false removes this extra delegation, not existing
+runtime role assignments.
+
+The worker requires five original proposed runtime grants plus one newly
+identified poison-queue grant, detailed in the [worker runbook](../modules/worker/README.md).
+The Queue Data Contributor type is already in the Wave 2 allowlist; the sixth
+grant is on `package-jobs-poison` only. No source-storage account-wide grant,
+Reader/management role, Search Service Contributor or human role is added.
+Do not apply these code changes under the code-only implementation approval.
+
 ## Agent procedure
 
 Only the designated deployment agent dispatches `deploy-dev.yml` on `main`.
