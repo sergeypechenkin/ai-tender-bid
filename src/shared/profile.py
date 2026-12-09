@@ -36,21 +36,32 @@ class ProfileValidationError(ProfileError):
 
 
 def parse_profile(data: bytes | str) -> ManufacturerProfile:
+    """Parse and validate profile content. Errors are explicit but content-free: no raw text,
+    values or unknown keys, and no chained exception that could carry them.
+    """
+    raw: Any = None
+    yaml_failed = False
     try:
-        raw: Any = yaml.safe_load(data)
-    except yaml.YAMLError as exc:
-        raise ProfileValidationError("Manufacturer profile is not valid YAML") from exc
+        raw = yaml.safe_load(data)
+    except yaml.YAMLError:
+        yaml_failed = True
+    if yaml_failed:
+        raise ProfileValidationError("Manufacturer profile is not valid YAML")
     if not isinstance(raw, dict):
         raise ProfileValidationError("Manufacturer profile must be a mapping of fields")
+
+    problems: list[str] = []
     try:
         return ManufacturerProfile.model_validate(raw)
     except ValidationError as exc:
-        # Report only field paths and error kinds; never echo input values.
-        problems = "; ".join(
-            f"{'.'.join(str(p) for p in e['loc']) or 'profile'}: {e['type']}"
-            for e in exc.errors(include_input=False)
-        )
-        raise ProfileValidationError(f"Manufacturer profile is invalid ({problems})") from None
+        for e in exc.errors(include_input=False):
+            # Only known profile field names are echoed; unknown keys are never reported by name.
+            top = e["loc"][0] if e["loc"] else None
+            known = isinstance(top, str) and (top in PROFILE_ATTRIBUTES or top == "schema_version")
+            problems.append(f"{top if known else '<unknown field>'}: {e['type']}")
+    raise ProfileValidationError(
+        "Manufacturer profile is invalid (" + "; ".join(sorted(set(problems))) + ")"
+    )
 
 
 async def load_profile(

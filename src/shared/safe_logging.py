@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import sys
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -63,6 +64,34 @@ def sanitize_fields(fields: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+_SAFE_CALL: ContextVar[bool] = ContextVar("tra_safe_log_call", default=False)
+_UNSTRUCTURED = "unstructured_log_suppressed"
+
+
+def install_safe_record_factory() -> None:
+    """Sanitise every log record at creation so *all* sinks (existing handlers, exporters) see
+    only the policy-compliant form. Records not created by ``SafeLogger`` lose their message,
+    arguments, exception and stack information (those can carry document content or URLs).
+    Idempotent.
+    """
+    current = logging.getLogRecordFactory()
+    if getattr(current, "_tra_safe", False):
+        return
+
+    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = current(*args, **kwargs)
+        if not _SAFE_CALL.get():
+            record.msg = _UNSTRUCTURED
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+        return record
+
+    factory._tra_safe = True  # type: ignore[attr-defined]
+    logging.setLogRecordFactory(factory)
+
+
 class SafeLogger:
     """``log.info("extraction.completed", job_id=..., count=3)``. Events are static names."""
 
@@ -73,7 +102,15 @@ class SafeLogger:
         if not self._logger.isEnabledFor(level):
             return
         safe_event = event if _EVENT.match(event) else "invalid_event"
-        self._logger.log(level, safe_event, extra={"safe_fields": sanitize_fields(fields)})
+        fields = sanitize_fields(fields)
+        # Flattened tra_* attributes let exporters (e.g. OpenTelemetry) emit the safe fields.
+        extra: dict[str, Any] = {"safe_fields": fields}
+        extra.update({f"tra_{k}": v for k, v in fields.items()})
+        token = _SAFE_CALL.set(True)
+        try:
+            self._logger.log(level, safe_event, extra=extra)
+        finally:
+            _SAFE_CALL.reset(token)
 
     def debug(self, event: str, **fields: Any) -> None:
         self._log(logging.DEBUG, event, fields)
@@ -109,7 +146,12 @@ class SafeJsonFormatter(logging.Formatter):
 
 
 def configure_logging(level: int = logging.INFO, stream: Any = None) -> logging.Handler:
-    """Install the safe JSON handler on the root logger (idempotent) and quiet SDK logging."""
+    """Install the safe JSON handler on the root logger (idempotent) and quiet SDK logging.
+
+    Also installs the record factory, so handlers that already exist (or are added later) only
+    ever receive sanitised records.
+    """
+    install_safe_record_factory()
     root = logging.getLogger()
     for existing in root.handlers:
         if getattr(existing, "_tra_safe", False):

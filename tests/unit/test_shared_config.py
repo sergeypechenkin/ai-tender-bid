@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import logging
+from typing import Any
+
 import pytest
 
+from src.shared import telemetry
 from src.shared.clients import ConfigurationError, blob_service_client
 from src.shared.config import Settings
 
@@ -24,3 +28,24 @@ def test_no_secret_settings_exist() -> None:
 def test_client_factory_requires_endpoint() -> None:
     with pytest.raises(ConfigurationError):
         blob_service_client(Settings(), credential=None)  # type: ignore[arg-type]
+
+
+def test_telemetry_configuration_is_conservative_and_sanitises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(telemetry, "configure_azure_monitor", lambda **kw: calls.append(kw))
+    old_factory = logging.getLogRecordFactory()
+    try:
+        assert telemetry.configure_telemetry(Settings(), credential=None) is False
+        assert not calls
+        on = Settings(applicationinsights_connection_string="InstrumentationKey=00000000")
+        assert telemetry.configure_telemetry(on, credential=object()) is True  # type: ignore[arg-type]
+        kw = calls[0]
+        assert kw["logger_name"] == "tra" and kw["enable_live_metrics"] is False
+        assert all(not o["enabled"] for o in kw["instrumentation_options"].values())
+        assert {"azure_sdk", "requests", "urllib3", "fastapi"} <= set(kw["instrumentation_options"])
+        # The sanitising factory is active, so the exporter's handler gets safe records only.
+        assert getattr(logging.getLogRecordFactory(), "_tra_safe", False)
+    finally:
+        logging.setLogRecordFactory(old_factory)

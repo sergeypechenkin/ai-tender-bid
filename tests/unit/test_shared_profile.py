@@ -142,3 +142,19 @@ def test_profile_never_overrides_existing_values() -> None:
     )
     with pytest.raises(ValueError):
         profile_field_value(profile, "legal_name", "other", existing=extracted)
+
+
+def test_parse_errors_are_content_free_and_unchained() -> None:
+    secret = "SYNTHETIC-SECRET-key-99"
+    for text in (
+        f"legal_name: [{secret}",
+        synthetic_yaml(**{secret: "x"}),
+        f"{secret}: 1\nlegal_name: ok",
+    ):
+        with pytest.raises(ProfileValidationError) as err:
+            parse_profile(text)
+        assert secret not in str(err.value)
+        assert err.value.__cause__ is None and err.value.__context__ is None
+        assert err.value.__suppress_context__ is False
+    with pytest.raises(ProfileValidationError, match="unknown field"):
+        parse_profile(synthetic_yaml(surprise="x"))
