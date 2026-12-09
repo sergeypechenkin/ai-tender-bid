@@ -188,6 +188,12 @@ no extra deployment grant or human assignment is added.
 
 The workflow fails closed if the target's SCM basic-auth policy is not disabled,
 so configuration drift cannot intentionally select the action's basic-auth path.
+Worker output resolution accepts ARM's mixed-case output keys but requires exactly
+one case-insensitive `WORKER_APP_NAME` match and a strictly validated app name.
+The SCM policy is read through its full nested ARM REST resource URL and must
+contain JSON boolean `false` for `properties.allow`; missing, ambiguous or
+string-valued results fail before upload. This does not relax any reviewed
+plan/deployment receipt or exact-commit gate.
 The Functions action is pinned to commit
 `c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656` (resolved `v1`). Its
 `src/publishers/oneDeployFlex.ts`, `KuduServiceUtility.ts` and Kudu service sources

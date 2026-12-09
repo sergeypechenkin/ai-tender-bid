@@ -100,12 +100,12 @@ jobs:
         run: |
           set -euo pipefail
           name=$(az deployment group show --resource-group rg-tender-dev \
-            --name "dev-$INFRASTRUCTURE_RUN" --query properties.outputs.WORKER_APP_NAME.value -o tsv)
-          [[ "$name" =~ ^func-worker-[a-z0-9]+$ ]]
-          basic_auth=$(az resource show --resource-group rg-tender-dev \
-            --resource-type Microsoft.Web/sites/basicPublishingCredentialsPolicies \
-            --name "$name/scm" --api-version 2024-04-01 --query properties.allow -o tsv)
-          [[ "$basic_auth" == false ]]
+            --name "dev-$INFRASTRUCTURE_RUN" --query properties.outputs -o json |
+            python tools/resolve_worker.py name)
+          subscription=$(az account show --query id -o tsv)
+          az rest --method get \
+            --url "https://management.azure.com/subscriptions/$subscription/resourceGroups/rg-tender-dev/providers/Microsoft.Web/sites/$name/basicPublishingCredentialsPolicies/scm?api-version=2024-04-01" \
+            --output json | python tools/resolve_worker.py policy
           echo "WORKER_APP_NAME=$name" >> "$GITHUB_ENV"
       - name: Deploy worker with OIDC and OneDeploy
         uses: Azure/functions-action@c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656 # v1
