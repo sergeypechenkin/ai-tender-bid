@@ -83,20 +83,14 @@ resource jobsQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-
   name: 'package-jobs'
 }
 
-// Standard QueueTrigger failure path; the existing source-queue grant does not cover this queue.
-resource jobsPoisonQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
-  parent: queueService
-  name: 'package-jobs-poison'
-}
-
-resource workerPoisonQueue 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureRbac) {
-  name: guid(jobsPoisonQueue.id, workerPrincipalId, queueContributorRoleId)
-  scope: jobsPoisonQueue
-  properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueContributorRoleId)
-    principalId: workerPrincipalId
-    principalType: 'ServicePrincipal'
+module poison '../worker/poison-queue.bicep' = {
+  name: 'worker-poison-queue'
+  params: {
+    storageAccountName: account.name
+    workerPrincipalId: workerPrincipalId
+    deployAzureRbac: deployAzureRbac
   }
+  dependsOn: [queueService]
 }
 
 // Temporary data only: packages and outputs expire; catalog is persistent.

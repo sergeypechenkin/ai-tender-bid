@@ -31,6 +31,7 @@ jobs:
           done
           az bicep build --file infra/main.bicep --stdout > /dev/null
           az bicep build --file infra/platform.bicep --stdout > /dev/null
+          az bicep build --file infra/worker.bicep --stdout > /dev/null
           az bicep build --file infra/bootstrap/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/foundry/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/data/main.bicep --stdout > /dev/null
