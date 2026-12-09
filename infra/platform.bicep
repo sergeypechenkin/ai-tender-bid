@@ -82,6 +82,26 @@ module keyVault 'modules/keyvault.bicep' = {
   }
 }
 
+module data 'modules/data/main.bicep' = {
+  name: 'data-services'
+  params: {
+    location: location
+    tags: allTags
+    resourceToken: resourceToken
+    networkMode: networkMode
+    retentionDays: retentionDays
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    webPrincipalId: identity.outputs.webPrincipalId
+    workerPrincipalId: identity.outputs.workerPrincipalId
+    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+    blobDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.blob.${environment().suffixes.storage}'] : ''
+    queueDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.queue.${environment().suffixes.storage}'] : ''
+    cosmosDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.documents.azure.com'] : ''
+    searchDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.search.windows.net'] : ''
+    cognitiveDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.cognitiveservices.azure.com'] : ''
+  }
+}
+
 module foundry 'modules/foundry/main.bicep' = {
   name: 'foundry'
   params: {
@@ -117,6 +137,16 @@ output WORKER_IDENTITY_CLIENT_ID string = identity.outputs.workerClientId
 output APP_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.appEgressSubnetId : ''
 output WORKER_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
 output PRIVATE_ENDPOINT_SUBNET_ID string = networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+output STORAGE_ACCOUNT_NAME string = data.outputs.STORAGE_ACCOUNT_NAME
+output STORAGE_BLOB_ENDPOINT string = data.outputs.STORAGE_BLOB_ENDPOINT
+output STORAGE_QUEUE_ENDPOINT string = data.outputs.STORAGE_QUEUE_ENDPOINT
+output COSMOS_ACCOUNT_NAME string = data.outputs.COSMOS_ACCOUNT_NAME
+output COSMOS_ENDPOINT string = data.outputs.COSMOS_ENDPOINT
+output COSMOS_DATABASE_NAME string = data.outputs.COSMOS_DATABASE_NAME
+output SEARCH_SERVICE_NAME string = data.outputs.SEARCH_SERVICE_NAME
+output SEARCH_ENDPOINT string = data.outputs.SEARCH_ENDPOINT
+output DOCUMENT_INTELLIGENCE_NAME string = data.outputs.DOCUMENT_INTELLIGENCE_NAME
+output DOCUMENT_INTELLIGENCE_ENDPOINT string = data.outputs.DOCUMENT_INTELLIGENCE_ENDPOINT
 output FOUNDRY_ACCOUNT_NAME string = foundry.outputs.accountName
 output FOUNDRY_PROJECT_ENDPOINT string = foundry.outputs.projectEndpoint
 output MODEL_DEPLOYMENT_NAMES object = foundry.outputs.deploymentNames

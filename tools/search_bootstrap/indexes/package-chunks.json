@@ -1,0 +1,42 @@
+{
+  "name": "package-chunks",
+  "fields": [
+    { "name": "id", "type": "Edm.String", "key": true, "filterable": true },
+    { "name": "package_id", "type": "Edm.String", "filterable": true, "facetable": false, "searchable": false },
+    { "name": "file_id", "type": "Edm.String", "filterable": true },
+    { "name": "doc_type", "type": "Edm.String", "filterable": true, "facetable": true },
+    { "name": "document_number", "type": "Edm.String", "filterable": true, "searchable": true },
+    { "name": "revision", "type": "Edm.String", "filterable": true, "sortable": true },
+    { "name": "page", "type": "Edm.Int32", "filterable": true, "sortable": true },
+    { "name": "line_item_keys", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "content", "type": "Edm.String", "searchable": true },
+    {
+      "name": "vector",
+      "type": "Collection(Edm.Single)",
+      "searchable": true,
+      "retrievable": false,
+      "dimensions": 1536,
+      "vectorSearchProfile": "chunks-profile"
+    }
+  ],
+  "vectorSearch": {
+    "algorithms": [
+      { "name": "chunks-hnsw", "kind": "hnsw", "hnswParameters": { "metric": "cosine" } }
+    ],
+    "profiles": [
+      { "name": "chunks-profile", "algorithm": "chunks-hnsw" }
+    ]
+  },
+  "semantic": {
+    "defaultConfiguration": "default",
+    "configurations": [
+      {
+        "name": "default",
+        "prioritizedFields": {
+          "contentFields": [{ "fieldName": "content" }],
+          "keywordsFields": [{ "fieldName": "document_number" }]
+        }
+      }
+    ]
+  }
+}

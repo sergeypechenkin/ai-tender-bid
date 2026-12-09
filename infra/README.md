@@ -15,33 +15,36 @@ the subscription entry point wraps it without granting agents subscription acces
   - `public` (default): Key Vault is reachable on its public endpoint, still Entra ID + RBAC only.
   - `private`: adds a VNet with separate web egress (`snet-app-egress`, delegated to `Microsoft.Web/serverFarms`), Flex Consumption worker egress (`snet-worker-egress`, delegated to `Microsoft.App/environments`), and private endpoint subnets; the Key Vault private DNS zone and private endpoint; and disables Key Vault public access. The web app keeps public ingress in both modes.
 
-## Wave 2: Foundry (INF-02, not deployed)
-Both entry points include the [Foundry module](modules/foundry/README.md). Private mode
-centrally creates and VNet-links the Foundry private DNS zones
-(`privatelink.cognitiveservices.azure.com`, `privatelink.openai.azure.com`,
-`privatelink.services.ai.azure.com`) in `modules/network.bicep` and exports them as
-`backendPrivateDnsZoneIds`; the Foundry module reuses them through
-`existingPrivateDnsZoneIds` and creates only its own private endpoint. Later data
-services extend that map (the Cognitive Services zone is shared with Document Intelligence).
+## Wave 2 implementation (not deployed)
+Both entry points include the [Foundry module](modules/foundry/README.md) (INF-02) and the
+[data services module](modules/data/README.md) (INF-03: Storage, Cosmos DB, AI Search,
+Document Intelligence). Private mode centrally creates and VNet-links the backend private
+DNS zones in `modules/network.bicep` and exports them as `backendPrivateDnsZoneIds`:
+Cognitive Services, OpenAI and AI Services (Foundry), plus blob, queue, Cosmos DB documents
+and Search (data). The Cognitive Services zone is shared between Foundry and Document
+Intelligence. Each module reuses the shared zones and creates only its own private endpoints.
+The `config` Blob container holds an out-of-band Manufacturer profile; only the worker
+receives Blob Data Reader there, the web app has no grant. No profile is provisioned by
+these templates.
 
 Model defaults live in `model-deployments.json`. Both entry points accept
 `reasoningDeployment`, `smallDeployment` and `embeddingDeployment` overrides, with Data
 Zone Standard enforced. Deployment names match the shared application defaults:
-`reasoning`, `classifier`, `embeddings`. Outputs include `FOUNDRY_ACCOUNT_NAME`,
-`FOUNDRY_PROJECT_ENDPOINT` (for `TRA_FOUNDRY_PROJECT_ENDPOINT`) and
-`MODEL_DEPLOYMENT_NAMES`; compute/app-setting wiring remains a later issue.
+`reasoning`, `classifier`, `embeddings`. Outputs include backend endpoints and
+`FOUNDRY_PROJECT_ENDPOINT` (for `TRA_FOUNDRY_PROJECT_ENDPOINT`); compute/app-setting wiring
+remains a later issue.
 
-**Do not deploy yet.** The current scoped OIDC identity can delegate only Key Vault
-Secrets User, but the module grants Cognitive Services OpenAI User to the web and worker
-identities. An explicitly approved, narrowly conditioned bootstrap update, a regional
-cost review and a fresh exact-commit plan are prerequisites. Do not disable role creation
-to bypass that gate or use a local privileged identity. Model listing and quota checks do
-not prove deployable capacity, structured outputs or vision; human or deployed-environment
-acceptance checks remain outstanding.
+**Do not deploy Wave 2 yet.** The current scoped OIDC identity can delegate only Key Vault
+Secrets User, not the additional storage, Cosmos SQL, search and inference roles required
+here. Prerequisites: an explicitly approved, narrowly conditioned bootstrap update
+(storage/search/inference delegation), a regional cost review and a fresh exact-commit plan.
+Do not disable role creation to bypass that gate or use a local privileged identity. Model
+listing and quota checks do not prove deployable capacity, structured outputs or vision.
+Human or deployed-environment acceptance checks (package isolation, negative RBAC, model
+capacity) remain outstanding.
 
 ## Not yet delivered (later issues)
-Storage/Cosmos DB/AI Search/Document Intelligence (INF-03) and their private endpoints and DNS zones, compute and orchestration, and the App Service/Functions VNet integration itself (they consume `APP_EGRESS_SUBNET_ID` and `WORKER_EGRESS_SUBNET_ID`, respectively). Flex Consumption requires its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation); it cannot share the App Service subnet. Private mode is a new deployment, not an in-place switch.
-
+Compute and orchestration, and the App Service/Functions VNet integration itself (they consume `APP_EGRESS_SUBNET_ID` and `WORKER_EGRESS_SUBNET_ID`, respectively). Flex Consumption requires its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation); it cannot share the App Service subnet. Private mode is a new deployment, not an in-place switch.
 ## Compile (no Azure login needed)
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
@@ -50,7 +53,7 @@ az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
 Both parameter files compile the same template; the private one sets `networkMode = 'private'`.
 
-## Deploy public mode (human step)
+## Deploy public mode (human step, after the Wave 2 gates above)
 Prerequisites: Azure subscription with Owner (or Contributor + User Access Administrator), `az login`.
 ```powershell
 az deployment sub create --name tender-dev --location swedencentral `
