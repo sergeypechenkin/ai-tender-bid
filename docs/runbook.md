@@ -21,8 +21,17 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 - Tooling: Azure CLI, `azd`, Python 3.12, Node.js.
 - GitHub Actions uses OIDC federated credentials; no stored secrets.
 
-## 3. Deploy `dev` (Planned [INF-01..INF-05])
-Intended flow, to be replaced by validated commands:
+## 3. Deploy `dev`
+
+**Available today (INF-01 foundation only, validated without Azure credentials)**, from the repo root; entry template is subscription-scoped, Bicep 0.46.1:
+```powershell
+az bicep build --file infra\main.bicep --stdout > $null
+az bicep build-params --file infra\params\public.bicepparam --stdout > $null
+az bicep build-params --file infra\params\private.bicepparam --stdout > $null
+```
+The foundation deploys only the resource group, monitoring, Key Vault, managed identities, and (private mode) the VNet with Key Vault private endpoint and DNS. It does not deploy compute, VNet integration, or the remaining data/AI services. Exact human-run deployment instructions live in `infra/README.md`; follow that file, not this one. There is no root `azure.yaml` yet, so **`azd up` does not work today**.
+
+**Planned [INF-02..INF-05]: end-to-end deployment.** Intended flow, to be replaced by validated commands:
 1. Sign in with `az login` and `azd auth login` (Entra ID; no keys).
 2. Create an `azd` environment for `dev`, set subscription, region `swedencentral`, `networkMode=public`, and the allowed security group.
 3. `azd up` provisions infra and deploys the Function App and web app.
