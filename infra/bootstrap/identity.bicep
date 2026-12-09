@@ -1,6 +1,7 @@
 param location string
 param tags object
-param repository string
+@description('Exact repository subject prefix reported by the GitHub OIDC customization API.')
+param githubSubjectPrefix string
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-tender-dev-deploy'
@@ -13,7 +14,7 @@ resource federation 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedI
   name: 'github-azure-dev'
   properties: {
     issuer: 'https://token.actions.githubusercontent.com'
-    subject: 'repo:${repository}:environment:azure-dev'
+    subject: '${githubSubjectPrefix}:environment:azure-dev'
     audiences: ['api://AzureADTokenExchange']
   }
 }

@@ -1,7 +1,8 @@
 targetScope = 'subscription'
 
 param location string = 'swedencentral'
-param repository string
+@description('Exact repository subject prefix reported by the GitHub OIDC customization API.')
+param githubSubjectPrefix string
 
 var tags = {
   workload: 'tender-response-assistant'
@@ -26,7 +27,7 @@ module identity 'identity.bicep' = {
   params: {
     location: location
     tags: tags
-    repository: repository
+    githubSubjectPrefix: githubSubjectPrefix
   }
 }
 
