@@ -107,6 +107,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     functionAppConfig: {
       runtime: { name: 'python', version: '3.12' }
       scaleAndConcurrency: {
+        maximumInstanceCount: 100
         instanceMemoryMB: 2048
         alwaysReady: []
       }
