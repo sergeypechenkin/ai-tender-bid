@@ -1,5 +1,7 @@
 # Architecture: Tender Response Assistant (demo prototype)
 
+> **Implementation status (Wave 1):** this is the target design. No runtime components are implemented yet. See [README](../README.md), [runbook](runbook.md) and [user guide](user-guide.md) for per-flow status.
+
 ## 1. Overview
 A user uploads a tender package and marks which files are templates/forms. Background functions analyse the package, fill the templates and Contractor forms, produce a summary and risk report, and keep the package searchable for a chat with citations. The web app only uploads, shows status, serves downloads and hosts the chat.
 
