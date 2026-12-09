@@ -117,8 +117,8 @@ def main() -> int:
     parser.add_argument("--account-name", required=True)
     parser.add_argument("--network-mode", choices=["public", "private"], default="public")
     parser.add_argument("--reasoning-deployment", default="reasoning")
-    parser.add_argument("--small-deployment", default="small")
-    parser.add_argument("--embedding-deployment", default="embedding")
+    parser.add_argument("--small-deployment", default="classifier")
+    parser.add_argument("--embedding-deployment", default="embeddings")
     args = parser.parse_args()
 
     try:

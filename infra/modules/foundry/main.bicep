@@ -1,4 +1,4 @@
-// INF-02 Foundry module entry point. Not wired into infra/platform.bicep here; the parent integrates it.
+// INF-02 Foundry module entry point, also used by infra/platform.bicep.
 // Public mode follows the 40-basic-agent-setup sample, private mode follows 11-private-network-basic-vnet
 // (see README.md and THIRD_PARTY_NOTICES.md for the pinned upstream commit and adaptations).
 targetScope = 'resourceGroup'
@@ -6,6 +6,7 @@ targetScope = 'resourceGroup'
 import { modelDeploymentType } from 'account.bicep'
 
 @description('Azure region. Model deployments are Data Zone Standard (EU) in swedencentral.')
+@allowed(['swedencentral'])
 param location string = 'swedencentral'
 
 @description('Backend network mode. private disables public access and adds a private endpoint with private DNS.')
@@ -27,31 +28,13 @@ param projectName string = 'tender-response'
 param logAnalyticsWorkspaceId string
 
 @description('Reasoning model deployment. Candidate values are not a capacity guarantee; validate in INF-06.')
-param reasoningDeployment modelDeploymentType = {
-  name: 'reasoning'
-  modelName: 'gpt-5.4'
-  modelVersion: '2026-03-05'
-  skuName: 'DataZoneStandard'
-  capacity: 50
-}
+param reasoningDeployment modelDeploymentType = loadJsonContent('../../model-deployments.json').reasoning
 
 @description('Small model deployment for classification and vision fallback.')
-param smallDeployment modelDeploymentType = {
-  name: 'small'
-  modelName: 'gpt-5.4-mini'
-  modelVersion: '2026-03-17'
-  skuName: 'DataZoneStandard'
-  capacity: 50
-}
+param smallDeployment modelDeploymentType = loadJsonContent('../../model-deployments.json').classifier
 
 @description('Embedding model deployment. No text content filter is attached.')
-param embeddingDeployment modelDeploymentType = {
-  name: 'embedding'
-  modelName: 'text-embedding-3-small'
-  modelVersion: '1'
-  skuName: 'DataZoneStandard'
-  capacity: 50
-}
+param embeddingDeployment modelDeploymentType = loadJsonContent('../../model-deployments.json').embeddings
 
 @description('Guardrail (content filter) policy for the text models only. Never applied to embeddings.')
 param textGuardrailPolicyName string = 'Microsoft.DefaultV2'
@@ -110,6 +93,7 @@ output projectId string = account.outputs.projectId
 output projectPrincipalId string = account.outputs.projectPrincipalId
 output openAiEndpoint string = account.outputs.openAiEndpoint
 output foundryEndpoint string = account.outputs.foundryEndpoint
+output projectEndpoint string = '${account.outputs.foundryEndpoint}api/projects/${account.outputs.projectName}'
 output deploymentNames object = account.outputs.deploymentNames
 output privateEndpointId string = isPrivate ? privateAccess!.outputs.privateEndpointId : ''
 output privateDnsZoneIds array = isPrivate ? privateAccess!.outputs.privateDnsZoneIds : []

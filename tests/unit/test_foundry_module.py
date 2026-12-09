@@ -42,7 +42,7 @@ def _build(file: Path) -> dict[str, Any]:
         check=False,
     )
     if result.returncode != 0:
-        pytest.skip(f"Bicep unavailable or failed to build: {result.stderr[-200:]}")
+        pytest.fail(f"Bicep failed to build: {result.stderr[-200:]}")
     template: dict[str, Any] = json.loads(result.stdout)
     return template
 
@@ -120,7 +120,7 @@ def test_fixture_parameters_compile(mode: str) -> None:
         check=False,
     )
     if result.returncode != 0:
-        pytest.skip("Bicep unavailable")
+        pytest.fail(f"Bicep parameter build failed: {result.stderr[-200:]}")
     parameters = json.loads(result.stdout)["parametersJson"]
     assert json.loads(parameters)["parameters"]["networkMode"]["value"] == mode
 

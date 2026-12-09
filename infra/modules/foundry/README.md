@@ -1,8 +1,9 @@
 # Foundry module (INF-02)
 
 Microsoft Foundry account, project and Data Zone Standard (EU) model deployments for `swedencentral`.
-Entry point: [`main.bicep`](main.bicep). It is **not yet wired into** `infra/platform.bicep`; the parent
-integrates it.
+Entry point: [`main.bicep`](main.bicep), wired into `infra/platform.bicep`.
+Model defaults are shared with the subscription and resource-group entry points
+through `infra/model-deployments.json`.
 
 ## Upstream source
 
@@ -33,8 +34,8 @@ Parameters of `main.bicep`:
 | `projectName` | `tender-response` | |
 | `logAnalyticsWorkspaceId` (required) | | Monitoring module output `logAnalyticsWorkspaceId`. |
 | `reasoningDeployment` | `reasoning`: `gpt-5.4` `2026-03-05`, 50 | Type `modelDeploymentType`. |
-| `smallDeployment` | `small`: `gpt-5.4-mini` `2026-03-17`, 50 | Classification and vision fallback. |
-| `embeddingDeployment` | `embedding`: `text-embedding-3-small` `1`, 50 | No content filter. |
+| `smallDeployment` | `classifier`: `gpt-5.4-mini` `2026-03-17`, 50 | Classification and vision fallback. |
+| `embeddingDeployment` | `embeddings`: `text-embedding-3-small` `1`, 50 | No content filter. |
 | `textGuardrailPolicyName` | `Microsoft.DefaultV2` | Text models only. |
 | `inferenceUserPrincipalIds` | `[]` | Optional; creates **Cognitive Services OpenAI User** assignments. |
 | `vnetId`, `privateEndpointSubnetId` | `''` | Required in private mode (network module outputs `vnetId`, `privateEndpointSubnetId`). |
@@ -45,7 +46,7 @@ Parameters of `main.bicep`:
 capacity guarantee; INF-06 validates them.
 
 Outputs: `accountName`, `accountId`, `accountPrincipalId`, `projectName`, `projectId`,
-`projectPrincipalId`, `openAiEndpoint`, `foundryEndpoint`, `deploymentNames` (`reasoning`, `small`,
+`projectPrincipalId`, `openAiEndpoint`, `foundryEndpoint`, `projectEndpoint`, `deploymentNames` (`reasoning`, `small`,
 `embedding`), `privateEndpointId`, `privateDnsZoneIds` (empty in public mode).
 
 ## Security posture
@@ -83,8 +84,10 @@ module itself needs only Contributor on the resource group when `inferenceUserPr
   policies disabled) and the VNet ID.
 - Zones: `privatelink.services.ai.azure.com`, `privatelink.openai.azure.com`,
   `privatelink.cognitiveservices.azure.com`, each linked to the VNet. A VNet can be linked to a zone
-  only once, so if another module (for example Document Intelligence) already owns the
-  `cognitiveservices` zone, pass its ID in `existingPrivateDnsZoneIds` instead of creating a second one.
+  only once. `infra/modules/network.bicep` creates and links these three centrally and exports them as
+  `backendPrivateDnsZoneIds`; `infra/platform.bicep` passes that map as `existingPrivateDnsZoneIds`, so
+  this module creates only the private endpoint and its zone group. The `cognitiveservices` zone is
+  shared with Document Intelligence (INF-03). Standalone use (empty map) creates and links the zones here.
 - No agent subnet delegation is needed.
 - Going private is a new deployment of the environment, not an in-place switch.
 
@@ -99,8 +102,8 @@ Deployments are pay-as-you-go: no idle charge, cost follows tokens. Azure Retail
 | gpt-5.4-mini | 0.825 | 0.0825 | 4.95 |
 | text-embedding-3-small | 0.022 | | |
 
-Diagnostic logs add Log Analytics ingestion cost (small, metadata only). The private endpoint adds a
-small hourly charge plus data processing in private mode.
+Diagnostic metrics can add monitoring ingestion cost. The private endpoint adds an
+hourly charge plus data processing in private mode.
 
 ## Validation
 

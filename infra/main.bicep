@@ -1,5 +1,7 @@
 targetScope = 'subscription'
 
+import { modelDeploymentType } from 'modules/foundry/account.bicep'
+
 @minLength(2)
 @maxLength(12)
 param environmentName string = 'dev'
@@ -9,6 +11,9 @@ param networkMode string = 'public'
 param retentionDays int = 30
 param allowedGroupObjectId string = ''
 param tags object = {}
+param reasoningDeployment modelDeploymentType = loadJsonContent('model-deployments.json').reasoning
+param smallDeployment modelDeploymentType = loadJsonContent('model-deployments.json').classifier
+param embeddingDeployment modelDeploymentType = loadJsonContent('model-deployments.json').embeddings
 
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   name: 'rg-tender-${environmentName}'
@@ -30,6 +35,9 @@ module platform 'platform.bicep' = {
     retentionDays: retentionDays
     allowedGroupObjectId: allowedGroupObjectId
     tags: tags
+    reasoningDeployment: reasoningDeployment
+    smallDeployment: smallDeployment
+    embeddingDeployment: embeddingDeployment
   }
 }
 
@@ -47,3 +55,6 @@ output WORKER_IDENTITY_CLIENT_ID string = platform.outputs.WORKER_IDENTITY_CLIEN
 output APP_EGRESS_SUBNET_ID string = platform.outputs.APP_EGRESS_SUBNET_ID
 output WORKER_EGRESS_SUBNET_ID string = platform.outputs.WORKER_EGRESS_SUBNET_ID
 output PRIVATE_ENDPOINT_SUBNET_ID string = platform.outputs.PRIVATE_ENDPOINT_SUBNET_ID
+output FOUNDRY_ACCOUNT_NAME string = platform.outputs.FOUNDRY_ACCOUNT_NAME
+output FOUNDRY_PROJECT_ENDPOINT string = platform.outputs.FOUNDRY_PROJECT_ENDPOINT
+output MODEL_DEPLOYMENT_NAMES object = platform.outputs.MODEL_DEPLOYMENT_NAMES
