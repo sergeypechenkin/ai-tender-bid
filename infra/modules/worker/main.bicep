@@ -1,0 +1,158 @@
+// Adapted from the pinned Functions reference documented in README.md.
+param location string
+param tags object
+param resourceToken string
+@allowed(['public', 'private'])
+param networkMode string = 'public'
+param workerIdentityId string
+param workerClientId string
+param workerPrincipalId string
+param appInsightsName string
+param logAnalyticsWorkspaceId string
+param storageQueueEndpoint string
+param workerEgressSubnetId string = ''
+param privateEndpointSubnetId string = ''
+param privateDnsZoneIds object = {}
+
+var isPrivate = networkMode == 'private'
+
+module storage 'host-storage.bicep' = {
+  name: 'worker-host-storage'
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+    isPrivate: isPrivate
+    workerPrincipalId: workerPrincipalId
+    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
+    privateEndpointSubnetId: privateEndpointSubnetId
+    privateDnsZoneIds: privateDnsZoneIds
+  }
+}
+
+module scheduler 'scheduler.bicep' = {
+  name: 'worker-scheduler'
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+    isPrivate: isPrivate
+    workerPrincipalId: workerPrincipalId
+    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
+    privateEndpointSubnetId: privateEndpointSubnetId
+    privateDnsZoneId: isPrivate ? privateDnsZoneIds['privatelink.durabletask.io'] : ''
+  }
+}
+
+resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = {
+  name: appInsightsName
+}
+
+var metricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
+
+resource telemetryAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(appInsights.id, workerPrincipalId, metricsPublisherRoleId)
+  scope: appInsights
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', metricsPublisherRoleId)
+    principalId: workerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: 'plan-worker-${resourceToken}'
+  location: location
+  tags: tags
+  kind: 'functionapp'
+  sku: { name: 'FC1', tier: 'FlexConsumption' }
+  properties: { reserved: true }
+}
+
+var appSettings = [
+  { name: 'AzureWebJobsStorage__blobServiceUri', value: storage.outputs.blobEndpoint }
+  { name: 'AzureWebJobsStorage__queueServiceUri', value: storage.outputs.queueEndpoint }
+  { name: 'AzureWebJobsStorage__tableServiceUri', value: storage.outputs.tableEndpoint }
+  { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
+  { name: 'AzureWebJobsStorage__clientId', value: workerClientId }
+  { name: 'PackageJobs__queueServiceUri', value: storageQueueEndpoint }
+  { name: 'PackageJobs__credential', value: 'managedidentity' }
+  { name: 'PackageJobs__clientId', value: workerClientId }
+  { name: 'TRA_MANAGED_IDENTITY_CLIENT_ID', value: workerClientId }
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+  { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'ClientId=${workerClientId};Authorization=AAD' }
+  {
+    name: 'DURABLE_TASK_SCHEDULER_CONNECTION_STRING'
+    value: 'Endpoint=${scheduler.outputs.endpoint};TaskHub=${scheduler.outputs.taskHubName};Authentication=ManagedIdentity;ClientID=${workerClientId}'
+  }
+  { name: 'TASKHUB_NAME', value: scheduler.outputs.taskHubName }
+  // Never consume real package jobs with a synthetic acceptance activity.
+  { name: 'AzureWebJobs.package_job_starter.Disabled', value: 'true' }
+]
+
+resource app 'Microsoft.Web/sites@2024-04-01' = {
+  name: 'func-worker-${resourceToken}'
+  location: location
+  tags: tags
+  kind: 'functionapp,linux'
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${workerIdentityId}': {} }
+  }
+  properties: {
+    serverFarmId: plan.id
+    httpsOnly: true
+    publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
+    virtualNetworkSubnetId: isPrivate ? workerEgressSubnetId : null
+    functionAppConfig: {
+      runtime: { name: 'python', version: '3.12' }
+      scaleAndConcurrency: {
+        instanceMemoryMB: 2048
+        alwaysReady: []
+      }
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: storage.outputs.deploymentContainerUrl
+          authentication: {
+            type: 'UserAssignedIdentity'
+            userAssignedIdentityResourceId: workerIdentityId
+          }
+        }
+      }
+    }
+    siteConfig: {
+      minTlsVersion: '1.2'
+      scmMinTlsVersion: '1.2'
+      ftpsState: 'Disabled'
+      appSettings: appSettings
+    }
+  }
+  dependsOn: [telemetryAccess]
+}
+
+resource scmBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {
+  parent: app
+  name: 'scm'
+  properties: { allow: false }
+}
+
+resource ftpBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {
+  parent: app
+  name: 'ftp'
+  properties: { allow: false }
+}
+
+resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'to-log-analytics'
+  scope: app
+  properties: {
+    workspaceId: logAnalyticsWorkspaceId
+    metrics: [{ category: 'AllMetrics', enabled: true }]
+  }
+}
+
+output name string = app.name
+output hostStorageName string = storage.outputs.name
+output schedulerEndpoint string = scheduler.outputs.endpoint
+output taskHubName string = scheduler.outputs.taskHubName

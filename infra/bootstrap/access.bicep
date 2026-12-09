@@ -7,6 +7,9 @@ param workloadPrincipalIds array = []
 @minValue(1)
 param workloadPrincipalIdsCheck int = 1
 
+@description('Existing dev worker principal resolved by the root template only when its INF-04 opt-in is enabled. Empty preserves existing delegation.')
+param workerPrincipalId string = ''
+
 var contributor = 'b24988ac-6180-42a0-ab88-20f7382dd24c'
 var rbacAdministrator = 'f58310d9-a9f6-439a-9e8d-f62e7b41a168'
 
@@ -26,10 +29,19 @@ var delegateWorkloadRoles = workloadPrincipalIdsCheck == 1 && !empty(workloadPri
 var allowedRoleIds = join(delegateWorkloadRoles ? concat([keyVaultSecretsUser], workloadRoleIds) : [keyVaultSecretsUser], ', ')
 var principalIds = join(workloadPrincipalIds, ', ')
 
+var workerRoleIds = join([
+  'b7e6dc6d-f1e8-4753-8033-0f276bb0955b' // Storage Blob Data Owner
+  '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3' // Storage Table Data Contributor
+  '3913510d-42f4-4e42-8a64-420c390055eb' // Monitoring Metrics Publisher
+  '0ad04412-c4d5-4796-b79c-f76d14c8d402' // Durable Task Data Contributor
+], ', ')
+
 // Create checks the request (@Request); delete checks the existing assignment (@Resource).
 func principalFilter(scope string, principalIds string) string => empty(principalIds) ? '' : ' AND @${scope}[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {${principalIds}}'
 
 func allowedAssignment(scope string, roleIds string, principalIds string) string => '(@${scope}[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {${roleIds}} AND @${scope}[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {\'ServicePrincipal\'}${principalFilter(scope, principalIds)})'
+
+func permittedAssignment(scope string, roleIds string, principalIds string, workerRoleIds string, workerPrincipalId string) string => empty(workerPrincipalId) ? allowedAssignment(scope, roleIds, principalIds) : '(${allowedAssignment(scope, roleIds, principalIds)} OR ${allowedAssignment(scope, workerRoleIds, workerPrincipalId)})'
 
 resource deployer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(resourceGroup().id, principalId, contributor)
@@ -47,6 +59,6 @@ resource roleAssigner 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', rbacAdministrator)
     conditionVersion: '2.0'
-    condition: '((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/write\'})) OR ${allowedAssignment('Request', allowedRoleIds, principalIds)}) AND ((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/delete\'})) OR ${allowedAssignment('Resource', allowedRoleIds, principalIds)})'
+    condition: '((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/write\'})) OR ${permittedAssignment('Request', allowedRoleIds, principalIds, workerRoleIds, workerPrincipalId)}) AND ((!(ActionMatches{\'Microsoft.Authorization/roleAssignments/delete\'})) OR ${permittedAssignment('Resource', allowedRoleIds, principalIds, workerRoleIds, workerPrincipalId)})'
   }
 }

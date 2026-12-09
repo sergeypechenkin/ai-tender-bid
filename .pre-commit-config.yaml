@@ -18,6 +18,8 @@ repos:
           - pytest>=8
           - pytest-asyncio>=0.24
           - azure-identity
+          - azure-functions>=1.21,<2
+          - azure-functions-durable>=1.4,<2
           - azure-storage-blob
           - azure-storage-queue
           - azure-cosmos

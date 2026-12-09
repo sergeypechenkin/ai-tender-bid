@@ -1,0 +1,176 @@
+"""Offline tests of the synthetic worker boundary, not Azure acceptance."""
+
+from __future__ import annotations
+
+import json
+import runpy
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, Mock
+from zipfile import ZipFile
+
+import pytest
+from azure.durable_functions.models.DurableOrchestrationStatus import (  # type: ignore[import-untyped]
+    DurableOrchestrationStatus,
+)
+
+from src.functions.worker import hello_activity, hello_orchestration, start_hello
+from src.shared.config import Settings
+from tools.package_worker import build_package
+
+IDS = {"package_id": "synthetic-package", "job_id": "synthetic-hello-001"}
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_worker_telemetry_uses_sync_managed_identity_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(managed_identity_client_id="synthetic-worker-client-id")
+    credential_factory = Mock()
+    configure_telemetry = Mock()
+    monkeypatch.setattr("src.shared.config.get_settings", lambda: settings)
+    monkeypatch.setattr("src.shared.safe_logging.configure_logging", Mock())
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", credential_factory)
+    monkeypatch.setattr("src.shared.telemetry.configure_telemetry", configure_telemetry)
+
+    runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+
+    credential_factory.assert_called_once_with(client_id=settings.managed_identity_client_id)
+    configure_telemetry.assert_called_once_with(
+        settings, credential=credential_factory.return_value
+    )
+
+
+@pytest.mark.parametrize("status", ["Running", "Pending", "Completed", "Failed", "Terminated"])
+async def test_redelivery_does_not_restart_even_terminal_instances(status: str) -> None:
+    client = Mock(
+        get_status=AsyncMock(
+            return_value=DurableOrchestrationStatus.from_json({"runtimeStatus": status})
+        ),
+        start_new=AsyncMock(),
+    )
+    await start_hello(json.dumps(IDS).encode(), client)
+    client.get_status.assert_awaited_once_with(IDS["job_id"])
+    client.start_new.assert_not_awaited()
+
+
+async def test_sdk_missing_instance_object_starts_with_only_ids() -> None:
+    client = Mock(
+        get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
+        start_new=AsyncMock(return_value=IDS["job_id"]),
+    )
+    await start_hello(json.dumps({**IDS, "schema_version": 1}).encode(), client)
+    client.start_new.assert_awaited_once_with("infra_hello_orchestrator", IDS["job_id"], IDS)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not-json",
+        b"\xff",
+        b"{}",
+        json.dumps({**IDS, "document_text": "synthetic-sensitive-content"}).encode(),
+        json.dumps({**IDS, "job_id": "https://synthetic.invalid/?sig=content"}).encode(),
+        json.dumps({**IDS, "package_id": ""}).encode(),
+        json.dumps({**IDS, "job_id": "x" * 101}).encode(),
+    ],
+)
+async def test_invalid_messages_fail_before_durable_io_with_content_free_errors(
+    body: bytes,
+) -> None:
+    client = Mock(get_status=AsyncMock(), start_new=AsyncMock())
+    with pytest.raises(ValueError) as error:
+        await start_hello(body, client)
+    assert str(error.value) == "Invalid ID-only worker message"
+    client.get_status.assert_not_awaited()
+    client.start_new.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method", ["get_status", "start_new"])
+async def test_durable_failures_propagate_for_queue_retry(method: str) -> None:
+    client = Mock(
+        get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
+        start_new=AsyncMock(),
+    )
+    getattr(client, method).side_effect = RuntimeError("synthetic-service-failure")
+    with pytest.raises(RuntimeError, match="synthetic-service-failure"):
+        await start_hello(json.dumps(IDS).encode(), client)
+
+
+def test_hello_is_deterministic_id_only_and_does_not_claim_processing_success() -> None:
+    task = object()
+    for _ in range(2):
+        context = Mock(get_input=Mock(return_value=IDS), call_activity=Mock(return_value=task))
+        orchestration = hello_orchestration(context)
+        assert next(orchestration) is task
+        context.call_activity.assert_called_once_with("infra_hello_activity", IDS)
+        with pytest.raises(StopIteration) as complete:
+            orchestration.send(hello_activity(IDS))
+        assert complete.value.value == {**IDS, "status": "synthetic_hello"}
+    assert hello_activity(IDS) == hello_activity(IDS)
+
+
+def test_activity_rejects_non_id_payload_without_persisting_content() -> None:
+    with pytest.raises(ValueError, match="^Invalid ID-only worker message$"):
+        hello_activity({**IDS, "document_text": "synthetic-sensitive-content"})
+
+
+def test_packaged_app_indexes_actual_bindings_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("APPLICATIONINSIGHTS_CONNECTION_STRING", raising=False)
+    monkeypatch.delenv("TRA_JOB_QUEUE", raising=False)
+    archive_path = tmp_path / "worker.zip"
+    build_package(archive_path)
+    with ZipFile(archive_path) as archive:
+        names = set(archive.namelist())
+        assert {"host.json", "function_app.py", "requirements.txt", "pyproject.toml"} <= names
+        assert "src/shared/schemas.py" in names
+        assert "THIRD_PARTY_NOTICES.txt" in names
+        assert not any(
+            name.startswith((".azure/", "config/", "tests/", "infra/", "src/webapp/"))
+            for name in names
+        )
+        archive.extractall(tmp_path / "unpacked")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json; from pathlib import Path; "
+            "import function_app; import src.functions.worker; "
+            "assert Path(src.functions.worker.__file__).is_relative_to(Path.cwd()); "
+            "print(json.dumps({f.get_function_name(): json.loads(f.get_function_json()) "
+            "for f in function_app.app.get_functions()}))",
+        ],
+        cwd=tmp_path / "unpacked",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    indexed: dict[str, Any] = json.loads(result.stdout)
+    assert set(indexed) == {
+        "package_job_starter",
+        "infra_hello_orchestrator",
+        "infra_hello_activity",
+    }
+    starter_bindings = indexed["package_job_starter"]["bindings"]
+    queue = next(binding for binding in starter_bindings if binding["type"] == "queueTrigger")
+    assert queue["queueName"] == "package-jobs"
+    assert queue["connection"] == "PackageJobs"
+
+
+def test_host_has_dts_without_content_tracing_or_legacy_provider() -> None:
+    host = json.loads((ROOT / "src" / "functions" / "host.json").read_text())
+    durable = host["extensions"]["durableTask"]
+    assert durable["storageProvider"] == {
+        "type": "azureManaged",
+        "connectionStringName": "DURABLE_TASK_SCHEDULER_CONNECTION_STRING",
+    }
+    assert durable["tracing"]["traceInputsAndOutputs"] is False
+    assert durable["tracing"]["distributedTracingEnabled"] is False
+    assert host["extensionBundle"]["version"] == "[4.32.0, 5.0.0)"
+    assert host["logging"]["logLevel"]["Function"] == "None"
+    assert host["logging"]["logLevel"]["DurableTask"] == "None"

@@ -13,7 +13,9 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 ```
 - `dev`: backend services have public endpoints; access is Entra ID + RBAC only, keys disabled.
 - `demo`: only the web ingress is public. Backends use private endpoints and private DNS, public network access disabled where supported. This is a fresh deployment, not an in-place switch from `dev`.
-- Mode is selected by the available Bicep `networkMode` parameter (`public` | `private`). Only foundation resources exist so far [INF-01]; the complete topology remains planned.
+- Mode is selected by the Bicep `networkMode` parameter (`public` | `private`).
+  Foundation and Wave 2 are reported deployed in the implementation handoff;
+  the complete app topology and acceptance remain incomplete.
 
 ## 2. Prerequisites (Planned [INF-01..INF-05])
 - Azure subscription with quota for the Foundry model deployments in `swedencentral` (Data Zone Standard EU, never Global Standard); validate per [INF-06].
@@ -23,27 +25,44 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 
 ## 3. Deploy `dev`
 
-**Available today (INF-01 foundation only, validated without Azure credentials)**, from the repo root; entry template is subscription-scoped, Bicep 0.46.1:
+**Available offline**, from the repo root; the entry template is subscription-scoped:
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
 az bicep build-params --file infra\main.public.bicepparam --stdout > $null
 az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
-The foundation deploys only the resource group, monitoring, Key Vault, managed identities, and (private mode) the VNet with Key Vault private endpoint and DNS. It does not deploy compute, VNet integration, or the remaining data/AI services. Exact human-run deployment instructions live in `infra/README.md`; follow that file, not this one. There is no root `azure.yaml` yet, so **`azd up` does not work today**.
+The templates include foundation, Wave 2 and the new **undeployed** INF-04
+worker slice. Worker infrastructure uses the existing worker identity, separate
+keyless host/deployment storage and DTS only, without an Azure Storage durable
+provider fallback. The hello queue starter is disabled by default. There is no
+root `azure.yaml`: **do not use `azd up`**.
 
-**Planned [INF-02..INF-05]: end-to-end deployment.** Intended flow, to be replaced by validated commands:
-1. Sign in with `az login` and `azd auth login` (Entra ID; no keys).
-2. Create an `azd` environment for `dev`, set subscription, region `swedencentral`, `networkMode=public`, and the allowed security group.
-3. `azd up` provisions infra and deploys the Function App and web app.
-4. Run the human-run smoke tests (hello-world orchestration; unauthenticated and out-of-group users rejected).
-5. Verify model deployments (structured output, vision, embeddings) with managed identity.
+The [worker runbook](../infra/modules/worker/README.md) documents the offline
+package build, manual OIDC/OneDeploy path and a human-triggered synthetic
+hello check after separate approval. Six proposed worker runtime assignments
+(including the standard poison queue), worker-only bootstrap delegation,
+provider registration, actual Flex capacity and costs require separate review.
+Code-only approval authorizes none of those Azure changes.
 
 The initial OIDC deployment setup is manual-dispatch only, with plan and cost
 review before deployment; see [deployment access](../infra/bootstrap/README.md).
 Automatic application deployment on merge remains future INF-05 work.
 
+Flex does not supply an SSH/exec shell for the existing standalone Foundry smoke
+and Search bootstrap scripts, nor does provisioning bind their CLI credentials
+to the worker identity. This slice adds no remote execution endpoint or extra
+acceptance functions. MI-bound Foundry/data acceptance entry points, separate
+Search schema bootstrap identity/role and web-versus-worker negative checks are
+still outstanding. Do not attach the web identity to the worker or imply that
+the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
+
 ## 4. Testing: mocked local vs Azure integration
-- **Unit tests (local, mocked)**: no Azure, no storage emulator with shared keys. Commands: see README quick start (`ruff check .`, `ruff format --check .`, `mypy`, `pytest`). Validated with a placeholder test only; hosted Python 3.12 CI has passed.
+- **Unit tests (local, mocked)**: no Azure, no storage emulator with shared keys.
+  Commands: README quick start (`ruff check .`, `ruff format --check .`, `mypy`,
+  `pytest`). Worker tests cover real binding indexing from the ZIP, deterministic
+  ID-only hello, duplicate/invalid messages, service failure propagation,
+  keyless identity/network wiring and symmetric worker-only delegation. They
+  do not prove a running Functions host or live Azure acceptance.
 - **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials against public `dev`. Never run against real tender data. **Planned**
 - **`demo` smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 

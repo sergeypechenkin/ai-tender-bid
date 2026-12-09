@@ -1,0 +1,40 @@
+{
+  "version": "2.0",
+  "logging": {
+    "logLevel": {
+      "default": "Warning",
+      "Function": "None",
+      "Worker": "None",
+      "Host.Triggers.DurableTask": "None",
+      "DurableTask": "None"
+    },
+    "applicationInsights": {
+      "enableDependencyTracking": false,
+      "enableLiveMetrics": false,
+      "httpAutoCollectionOptions": {
+        "enableHttpTriggerExtendedInfoCollection": false
+      }
+    }
+  },
+  "extensions": {
+    "queues": {
+      "messageEncoding": "none"
+    },
+    "durableTask": {
+      "hubName": "%TASKHUB_NAME%",
+      "storageProvider": {
+        "type": "azureManaged",
+        "connectionStringName": "DURABLE_TASK_SCHEDULER_CONNECTION_STRING"
+      },
+      "tracing": {
+        "traceInputsAndOutputs": false,
+        "distributedTracingEnabled": false,
+        "version": "None"
+      }
+    }
+  },
+  "extensionBundle": {
+    "id": "Microsoft.Azure.Functions.ExtensionBundle",
+    "version": "[4.32.0, 5.0.0)"
+  }
+}

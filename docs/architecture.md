@@ -1,6 +1,6 @@
 # Architecture: Tender Response Assistant (demo prototype)
 
-> **Implementation status (Wave 1):** this is the target design. No runtime components are implemented yet. See [README](../README.md), [runbook](runbook.md) and [user guide](user-guide.md) for per-flow status.
+> **Implementation status:** this remains the target design. Foundations/shared contracts and Wave 2 infrastructure exist. The INF-04 worker slice adds an undeployed, synthetic hello host with a disabled queue starter, not the processing pipeline or web host. See [README](../README.md), [worker runbook](../infra/modules/worker/README.md) and [user guide](user-guide.md) for boundaries and acceptance status.
 
 ## 1. Overview
 A user uploads a tender package and marks which files are templates/forms. Background functions analyse the package, fill the templates and Contractor forms, produce a summary and risk report, and keep the package searchable for a chat with citations. The web app only uploads, shows status, serves downloads and hosts the chat.
@@ -10,14 +10,14 @@ A user uploads a tender package and marks which files are templates/forms. Backg
 | Concern | Choice |
 |---|---|
 | Language | Python 3.12 (functions, tooling, web backend); React + Vite frontend |
-| Orchestration | **Azure Durable Functions** (Python v2) on Flex Consumption; state backend: Azure Durable Task Scheduler (Consumption SKU), Azure Storage provider as fallback |
+| Orchestration | **Azure Durable Functions** (Python v2) on Flex Consumption; state backend: Azure Durable Task Scheduler (Consumption SKU), no Azure Storage durable-provider fallback |
 | AI platform | Microsoft Foundry: model deployments **Data Zone Standard (EU)** in `swedencentral`; model-specific guardrails and content-free tracing |
 | Document processing | Azure Document Intelligence (layout, tables, OCR); vision-capable model as page-level fallback |
 | Search | Azure AI Search (hybrid vector + keyword + semantic ranker): `package-chunks` (temporary, filtered by `package_id`) and `catalog-chunks` (persistent) |
 | Storage | Azure Blob Storage (`packages`, `outputs`, `catalog`); Azure Queue Storage (`package-jobs`); Azure Cosmos DB for NoSQL (`packages`, `jobs`, `results`, with TTL) |
 | Web app | FastAPI + React, App Service with public ingress, Entra ID auth (one security group, one admin role), VNet-integrated private egress to private demo services |
 | File writing | `openpyxl` (XLSX), `python-docx` (DOCX), `pypdf` (backlog) |
-| IaC / CI | Bicep + azd; GitHub Actions with OIDC (no stored secrets) |
+| IaC / CI | Standalone Bicep; manual main-only GitHub Actions with OIDC (no stored secrets); deployment-on-merge remains INF-05 |
 | Observability | Application Insights (OpenTelemetry), Foundry tracing, cost per package in the `Job` record |
 
 ## 3. Decoupling: web app vs processing (mandatory)
@@ -42,6 +42,12 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 - Workers never call the web app. Status flows through Cosmos DB.
 - Retry and cancel: see `.github/instructions/pipeline.instructions.md`.
 - Web app and functions scale independently; functions scale to zero.
+- The INF-04 worker scaffold is not this production flow: it is disabled by default
+  and runs one pure synthetic hello activity without Cosmos Job updates. Its
+  separate keyless host/deployment storage is not tender storage. The existing
+  `package-jobs` and standard `package-jobs-poison` queues have separate worker
+  grants; no source-account-wide permission is required. Full idempotency,
+  production state transitions and cleanup remain ORC/retention work.
 
 ## 4. Why code orchestration (Microsoft guidance)
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.

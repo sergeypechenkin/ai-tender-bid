@@ -34,7 +34,9 @@ class SnapshotError(Exception):
     pass
 
 
-def _snapshot(principal_ids: list[str] | None = None) -> list[dict[str, Any]]:
+def _snapshot(
+    principal_ids: list[str] | None = None, worker_principal_id: str | None = None
+) -> list[dict[str, Any]]:
     """Evaluate the root bootstrap template offline with synthetic inputs."""
     az = shutil.which("az")
     if az is None:
@@ -46,12 +48,17 @@ def _snapshot(principal_ids: list[str] | None = None) -> list[dict[str, Any]]:
         + ", ".join(f"\x27{p}\x27" for p in principal_ids)
         + "]"
     )
+    template = MAIN if worker_principal_id is None else MAIN.with_name("access.bicep")
+    extra = (
+        "param githubSubjectPrefix = 'repository_owner:synthetic'\n"
+        if worker_principal_id is None
+        else "param principalId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'\n"
+        f"param workerPrincipalId = '{worker_principal_id}'\n"
+    )
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
         param_file = Path(tmp) / "main.bicepparam"
         param_file.write_text(
-            f"using '../{MAIN.relative_to(ROOT).as_posix()}'\n"
-            "param githubSubjectPrefix = 'repository_owner:synthetic'\n"
-            f"{ids}\n",
+            f"using '../{template.relative_to(ROOT).as_posix()}'\n{extra}{ids}\n",
             encoding="utf-8",
         )
         result = subprocess.run(
@@ -80,11 +87,11 @@ def _snapshot(principal_ids: list[str] | None = None) -> list[dict[str, Any]]:
 
 
 def _assigner(resources: list[dict[str, Any]]) -> dict[str, Any]:
-    (assigner,) = [
+    (assigner,) = (
         r
         for r in resources
         if r.get("properties", {}).get("roleDefinitionId", "").endswith(RBAC_ADMINISTRATOR)
-    ]
+    )
     return assigner
 
 
@@ -142,3 +149,47 @@ def test_assignment_names_are_stable_between_modes() -> None:
     default = {r["name"] for r in _snapshot()}
     expanded = {r["name"] for r in _snapshot(sorted(PRINCIPALS))}
     assert default == expanded
+
+
+def test_worker_opt_in_adds_only_four_roles_for_worker_for_both_actions() -> None:
+    worker = sorted(PRINCIPALS)[1]
+    condition = _assigner(_snapshot(sorted(PRINCIPALS), worker))["properties"]["condition"]
+    expected_worker_roles = {
+        "b7e6dc6d-f1e8-4753-8033-0f276bb0955b",
+        "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
+        "3913510d-42f4-4e42-8a64-420c390055eb",
+        "0ad04412-c4d5-4796-b79c-f76d14c8d402",
+    }
+    branches = []
+    for scope in ("Request", "Resource"):
+        parts = re.findall(
+            rf"\(@{scope}\[Microsoft\.Authorization/roleAssignments:RoleDefinitionId\][^)]+\)",
+            condition,
+        )
+        base, worker_only = (_clauses(part, scope) for part in parts)
+        assert base == ({KEY_VAULT_SECRETS_USER} | WORKLOAD_ROLES, {"ServicePrincipal"}, PRINCIPALS)
+        assert worker_only == (expected_worker_roles, {"ServicePrincipal"}, {worker})
+        branches.append((base, worker_only))
+    assert branches[0] == branches[1]
+
+
+def test_worker_delegation_is_off_by_default_and_resolves_existing_worker() -> None:
+    az = shutil.which("az")
+    if az is None:
+        pytest.skip("Azure CLI not installed")
+    result = subprocess.run(
+        [az, "bicep", "build", "--file", str(MAIN), "--stdout"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    template = json.loads(result.stdout)
+    assert template["parameters"]["enableWorkerRoleDelegation"]["defaultValue"] is False
+    resources = template["resources"]
+    if isinstance(resources, dict):
+        resources = list(resources.values())
+    access = next(resource for resource in resources if resource.get("name") == "deployment-access")
+    principal = str(access["properties"]["parameters"]["workerPrincipalId"])
+    assert "enableWorkerRoleDelegation" in principal
+    assert "principalId" in principal
+    assert "workerIdentity" in principal or "id-worker-" in principal

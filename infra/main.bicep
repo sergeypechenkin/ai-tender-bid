@@ -68,3 +68,7 @@ output DOCUMENT_INTELLIGENCE_ENDPOINT string = platform.outputs.DOCUMENT_INTELLI
 output FOUNDRY_ACCOUNT_NAME string = platform.outputs.FOUNDRY_ACCOUNT_NAME
 output FOUNDRY_PROJECT_ENDPOINT string = platform.outputs.FOUNDRY_PROJECT_ENDPOINT
 output MODEL_DEPLOYMENT_NAMES object = platform.outputs.MODEL_DEPLOYMENT_NAMES
+output WORKER_APP_NAME string = platform.outputs.WORKER_APP_NAME
+output WORKER_HOST_STORAGE_NAME string = platform.outputs.WORKER_HOST_STORAGE_NAME
+output DURABLE_TASK_SCHEDULER_ENDPOINT string = platform.outputs.DURABLE_TASK_SCHEDULER_ENDPOINT
+output DURABLE_TASK_HUB_NAME string = platform.outputs.DURABLE_TASK_HUB_NAME

@@ -15,13 +15,14 @@ the subscription entry point wraps it without granting agents subscription acces
   - `public` (default): Key Vault is reachable on its public endpoint, still Entra ID + RBAC only.
   - `private`: adds a VNet with separate web egress (`snet-app-egress`, delegated to `Microsoft.Web/serverFarms`), Flex Consumption worker egress (`snet-worker-egress`, delegated to `Microsoft.App/environments`), and private endpoint subnets; the Key Vault private DNS zone and private endpoint; and disables Key Vault public access. The web app keeps public ingress in both modes.
 
-## Wave 2 implementation (not deployed)
+## Wave 2 implementation
 Both entry points include the [Foundry module](modules/foundry/README.md) (INF-02) and the
 [data services module](modules/data/README.md) (INF-03: Storage, Cosmos DB, AI Search,
 Document Intelligence). Private mode centrally creates and VNet-links the backend private
 DNS zones in `modules/network.bicep` and exports them as `backendPrivateDnsZoneIds`:
 Cognitive Services, OpenAI and AI Services (Foundry), plus blob, queue, Cosmos DB documents
-and Search (data). The Cognitive Services zone is shared between Foundry and Document
+and Search (data). Worker hosting additionally uses table and Durable Task Scheduler
+zones. The Cognitive Services zone is shared between Foundry and Document
 Intelligence. Each module reuses the shared zones and creates only its own private endpoints.
 The `config` Blob container holds an out-of-band Manufacturer profile; only the worker
 receives Blob Data Reader there, the web app has no grant. No profile is provisioned by
@@ -31,20 +32,37 @@ Model defaults live in `model-deployments.json`. Both entry points accept
 `reasoningDeployment`, `smallDeployment` and `embeddingDeployment` overrides, with Data
 Zone Standard enforced. Deployment names match the shared application defaults:
 `reasoning`, `classifier`, `embeddings`. Outputs include backend endpoints and
-`FOUNDRY_PROJECT_ENDPOINT` (for `TRA_FOUNDRY_PROJECT_ENDPOINT`); compute/app-setting wiring
-remains a later issue.
+`FOUNDRY_PROJECT_ENDPOINT` (for `TRA_FOUNDRY_PROJECT_ENDPOINT`). The synthetic
+worker slice wires only its host, queue, scheduler and safe monitoring settings;
+it does not introduce Foundry/data acceptance functions.
 
-**Do not deploy Wave 2 yet.** The current scoped OIDC identity can delegate only Key Vault
-Secrets User, not the additional storage, Cosmos SQL, search and inference roles required
-here. Prerequisites: an explicitly approved, narrowly conditioned bootstrap update
-(storage/search/inference delegation), a regional cost review and a fresh exact-commit plan.
-Do not disable role creation to bypass that gate or use a local privileged identity. Model
-listing and quota checks do not prove deployable capacity, structured outputs or vision.
-Human or deployed-environment acceptance checks (package isolation, negative RBAC, model
-capacity) remain outstanding.
+The implementation handoff reports foundation and Wave 2 deployed, with live
+Foundry/data acceptance still open. Model listing and quota checks do not prove
+deployable capacity, structured outputs or vision. Package isolation, negative
+RBAC and model acceptance remain human/deployed-environment checks. Do not disable
+role creation to bypass permission gates or use a local privileged identity.
+
+## INF-04 worker slice (code only, not deployed)
+
+Both entry points now include the [worker module](modules/worker/README.md):
+Python 3.12 Flex Consumption, DTS Consumption and one hub, separate keyless host
+storage and existing worker identity/monitoring. The private fixture wires the
+existing correctly delegated worker subnet and private host-storage/DTS endpoints.
+The synthetic starter is disabled by default and cannot report tender-processing
+success. Public/private fixtures compile in existing CI.
+
+There are five original proposed runtime grants plus a sixth, queue-scoped
+`package-jobs-poison` grant. The opt-in worker-only bootstrap delegation, all
+runtime grants, actual Flex quota/capacity, provider registration, cost review
+and exact-commit infrastructure plan require **separate deployment approval**.
+The manual `deploy-worker.yml` package path is main-only OIDC/OneDeploy, not
+automatic deployment-on-merge, and has not been dispatched.
 
 ## Not yet delivered (later issues)
-Compute and orchestration, and the App Service/Functions VNet integration itself (they consume `APP_EGRESS_SUBNET_ID` and `WORKER_EGRESS_SUBNET_ID`, respectively). Flex Consumption requires its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation); it cannot share the App Service subnet. Private mode is a new deployment, not an in-place switch.
+App Service hosting/auth, production orchestration and live/private acceptance.
+The web host will consume `APP_EGRESS_SUBNET_ID`; the worker consumes
+`WORKER_EGRESS_SUBNET_ID`. Flex Consumption uses its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation),
+not the App Service subnet. Private mode is a new deployment, not an in-place switch.
 ## Compile (no Azure login needed)
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
@@ -53,7 +71,7 @@ az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
 Both parameter files compile the same template; the private one sets `networkMode = 'private'`.
 
-## Deploy public mode (human step, after the Wave 2 gates above)
+## Deploy public mode (administrator entry point, after separate deployment approval)
 Prerequisites: Azure subscription with Owner (or Contributor + User Access Administrator), `az login`.
 ```powershell
 az deployment sub create --name tender-dev --location swedencentral `
