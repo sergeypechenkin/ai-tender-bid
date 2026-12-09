@@ -1,0 +1,26 @@
+{
+  "additionalProperties": false,
+  "description": "Queue message: IDs only, never content.",
+  "properties": {
+    "job_id": {
+      "title": "Job Id",
+      "type": "string"
+    },
+    "package_id": {
+      "title": "Package Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "job_id",
+    "package_id"
+  ],
+  "title": "JobMessage",
+  "type": "object"
+}

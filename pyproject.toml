@@ -3,11 +3,26 @@ name = "tender-response-assistant"
 version = "0.1.0"
 description = "Tender response assistant for the Manufacturer (demo prototype)"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pydantic>=2.8,<3",
+    "pydantic-settings>=2.4,<3",
+    "pyyaml>=6,<7",
+    "azure-identity>=1.17",
+    "azure-storage-blob>=12.22",
+    "azure-storage-queue>=12.11",
+    "azure-cosmos>=4.7",
+    "azure-search-documents>=11.6",
+    "azure-ai-documentintelligence>=1.0",
+    "azure-ai-projects>=2.0",
+    "azure-monitor-opentelemetry>=1.6",
+    "opentelemetry-api>=1.27",
+]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
+    "pytest-asyncio>=0.24",
+    "types-PyYAML>=6",
     "ruff>=0.6",
     "mypy>=1.11",
     "pre-commit>=3.8",
@@ -32,3 +47,5 @@ explicit_package_bases = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

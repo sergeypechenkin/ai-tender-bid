@@ -22,5 +22,7 @@ jobs:
         run: ruff check . && ruff format --check .
       - name: Type-check
         run: mypy
+      - name: JSON schema drift check
+        run: python -m src.shared.schema_export --check
       - name: Unit tests
         run: pytest
