@@ -1,17 +1,16 @@
 name: Bicep
 
-# Runs only when infrastructure (or this workflow) changes.
+# Runs when infrastructure changes (or manually via workflow_dispatch).
 # Build only: no Azure credentials, authenticated what-if or VNet-connected runner.
 on:
   pull_request:
     paths:
       - "infra/**"
-      - ".github/workflows/bicep.yml"
   push:
     branches: [main]
     paths:
       - "infra/**"
-      - ".github/workflows/bicep.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
