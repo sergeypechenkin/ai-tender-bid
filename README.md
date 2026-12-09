@@ -34,9 +34,14 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
   pytest
   pre-commit run --all-files
   ```
-  Current limitations: only a placeholder test exists; Python 3.12 is the declared minimum and CI target. Local validation used Python 3.13 with lint/type-check targets set to 3.12; execution on Python 3.12 and GitHub Actions remains unverified. Bicep builds are validated locally without Azure credentials.
+  Current limitations: only a placeholder test exists; Python 3.12 is the declared minimum and CI target. Local validation used Python 3.13 with lint/type-check targets set to 3.12; hosted Python 3.12 CI has passed. Bicep builds are validated locally without Azure credentials.
   Optionally run `pre-commit install` to run hooks on future commits.
 - Deploy `dev`: foundation Bicep builds are validated (see [runbook §3](docs/runbook.md) and `infra/README.md`); end-to-end deployment and `azd up` are **Planned** [INF-02..INF-05].
 
 ## Data handling
+Dev deployment access uses a scoped GitHub OIDC identity; see
+[`infra/bootstrap/README.md`](infra/bootstrap/README.md) for setup, review gates
+and limitations. Provisioning access does not authorize application deployment
+or Azure integration tests.
+
 Never commit tender documents, tender data, generated outputs or a populated Manufacturer profile. Fixtures are synthetic. Treat all package content as confidential.

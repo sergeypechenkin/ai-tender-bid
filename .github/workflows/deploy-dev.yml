@@ -1,0 +1,102 @@
+name: Deploy dev infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Plan first; deploy only after reviewing the plan and cost.
+        type: choice
+        options: [plan, deploy]
+        default: plan
+      issue:
+        description: Approved implementation issue number.
+        required: true
+        type: string
+      cost_review:
+        description: Estimated monthly cost and review rationale (no sensitive data).
+        required: true
+        type: string
+      plan_run:
+        description: Successful plan run ID for this exact commit (deploy only).
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-dev-infrastructure
+  cancel-in-progress: false
+
+jobs:
+  infrastructure:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: azure-dev
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+      id-token: write
+    env:
+      ISSUE_NUMBER: ${{ inputs.issue }}
+      COST_REVIEW: ${{ inputs.cost_review }}
+      PLAN_RUN: ${{ inputs.plan_run }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate review inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          test -n "$COST_REVIEW"
+          gh issue view "$ISSUE_NUMBER" --json state --jq '.state' | grep -qx OPEN
+      - name: Verify reviewed plan
+        if: inputs.operation == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$PLAN_RUN" =~ ^[1-9][0-9]*$ ]]
+          workflow_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-dev.yml" --jq .id)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PLAN_RUN" > run.json
+          jq -e --arg sha "$GITHUB_SHA" --argjson workflow "$workflow_id" \
+            '.conclusion == "success" and .head_sha == $sha and .workflow_id == $workflow and .event == "workflow_dispatch"' run.json
+          gh run download "$PLAN_RUN" --name deployment-plan --dir reviewed-plan
+          jq -e --arg sha "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
+            '.commit == $sha and .issue == $issue and .cost_review == $cost' reviewed-plan/review.json
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Compile
+        run: az bicep build --file infra/platform.bicep --stdout > /dev/null
+      - name: Plan
+        if: inputs.operation == 'plan'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir deployment-plan
+          az deployment group what-if --resource-group rg-tender-dev \
+            --template-file infra/platform.bicep \
+            --parameters environmentName=dev location=swedencentral networkMode=public \
+            --result-format FullResourcePayloads --no-pretty-print \
+            > deployment-plan/what-if.txt
+          jq -n --arg commit "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
+            '{commit: $commit, issue: $issue, cost_review: $cost}' > deployment-plan/review.json
+      - uses: actions/upload-artifact@v4
+        if: inputs.operation == 'plan'
+        with:
+          name: deployment-plan
+          path: deployment-plan/
+          retention-days: 7
+      - name: Deploy reviewed commit
+        if: inputs.operation == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          az deployment group create --resource-group rg-tender-dev \
+            --name "dev-$GITHUB_RUN_ID" --mode Incremental \
+            --template-file infra/platform.bicep \
+            --parameters environmentName=dev location=swedencentral networkMode=public \
+            --only-show-errors --output none

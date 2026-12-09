@@ -2,6 +2,10 @@
 
 Bicep templates for the Tender Response Assistant. Entry point: `infra/main.bicep` (subscription scope, creates the resource group).
 
+For scoped GitHub OIDC deployment access, see [bootstrap](bootstrap/README.md).
+`infra/platform.bicep` deploys the same services into an existing resource group;
+the subscription entry point wraps it without granting agents subscription access.
+
 ## Delivered by INF-01
 - Resource group `rg-tender-<env>`, standard tags.
 - Log Analytics workspace and workspace-based Application Insights (local auth disabled, `retentionDays` retention).
