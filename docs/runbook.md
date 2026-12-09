@@ -26,8 +26,8 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 **Available today (INF-01 foundation only, validated without Azure credentials)**, from the repo root; entry template is subscription-scoped, Bicep 0.46.1:
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
-az bicep build-params --file infra\params\public.bicepparam --stdout > $null
-az bicep build-params --file infra\params\private.bicepparam --stdout > $null
+az bicep build-params --file infra\main.public.bicepparam --stdout > $null
+az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
 The foundation deploys only the resource group, monitoring, Key Vault, managed identities, and (private mode) the VNet with Key Vault private endpoint and DNS. It does not deploy compute, VNet integration, or the remaining data/AI services. Exact human-run deployment instructions live in `infra/README.md`; follow that file, not this one. There is no root `azure.yaml` yet, so **`azd up` does not work today**.
 
