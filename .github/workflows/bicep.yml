@@ -33,8 +33,10 @@ jobs:
           az bicep build --file infra/platform.bicep --stdout > /dev/null
           az bicep build --file infra/bootstrap/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/foundry/main.bicep --stdout > /dev/null
+          az bicep build --file infra/modules/data/main.bicep --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
             az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null
             az bicep build-params --file "infra/modules/foundry/params/$mode.fixture.bicepparam" --stdout > /dev/null
+            az bicep build --file "infra/modules/data/fixtures/$mode.bicep" --stdout > /dev/null
           done

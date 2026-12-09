@@ -58,6 +58,10 @@ resource keyVaultZone 'Microsoft.Network/privateDnsZones@2020-06-01' = {
 }
 
 var backendZoneNames = [
+  'privatelink.blob.${environment().suffixes.storage}'
+  'privatelink.queue.${environment().suffixes.storage}'
+  'privatelink.documents.azure.com'
+  'privatelink.search.windows.net'
   'privatelink.cognitiveservices.azure.com'
   'privatelink.openai.azure.com'
   'privatelink.services.ai.azure.com'
