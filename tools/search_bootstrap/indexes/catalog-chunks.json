@@ -1,0 +1,42 @@
+{
+  "name": "catalog-chunks",
+  "fields": [
+    { "name": "id", "type": "Edm.String", "key": true, "filterable": true },
+    { "name": "product_line", "type": "Edm.String", "filterable": true, "facetable": true, "searchable": true },
+    { "name": "model", "type": "Edm.String", "filterable": true, "searchable": true },
+    { "name": "materials", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "sizes", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "ratings", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "certifications", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "page", "type": "Edm.Int32", "filterable": true, "sortable": true },
+    { "name": "content", "type": "Edm.String", "searchable": true },
+    {
+      "name": "vector",
+      "type": "Collection(Edm.Single)",
+      "searchable": true,
+      "retrievable": false,
+      "dimensions": 1536,
+      "vectorSearchProfile": "chunks-profile"
+    }
+  ],
+  "vectorSearch": {
+    "algorithms": [
+      { "name": "chunks-hnsw", "kind": "hnsw", "hnswParameters": { "metric": "cosine" } }
+    ],
+    "profiles": [
+      { "name": "chunks-profile", "algorithm": "chunks-hnsw" }
+    ]
+  },
+  "semantic": {
+    "defaultConfiguration": "default",
+    "configurations": [
+      {
+        "name": "default",
+        "prioritizedFields": {
+          "contentFields": [{ "fieldName": "content" }],
+          "keywordsFields": [{ "fieldName": "model" }, { "fieldName": "product_line" }]
+        }
+      }
+    ]
+  }
+}
