@@ -117,17 +117,15 @@ resource modelDeployments 'Microsoft.CognitiveServices/accounts/deployments@2025
   ]
 }]
 
-// Metadata only: audit, request metadata and token usage. Never the Trace category, never prompts or completions.
+// Metrics only. Microsoft documents no metadata-only guarantee for any Microsoft.CognitiveServices/accounts
+// resource-log category (Audit, RequestResponse, AzureOpenAIRequestUsage, Trace), so none is enabled.
+// Platform metrics are numeric aggregates (tokens, requests, latency); the activity log is automatic.
 resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
   name: 'to-log-analytics'
   scope: account
   properties: {
     workspaceId: logAnalyticsWorkspaceId
-    logs: [
-      { category: 'Audit', enabled: true }
-      { category: 'RequestResponse', enabled: true }
-      { category: 'AzureOpenAIRequestUsage', enabled: true }
-    ]
+    logs: []
     metrics: [
       { category: 'AllMetrics', enabled: true }
     ]

@@ -57,10 +57,17 @@ Outputs: `accountName`, `accountId`, `accountPrincipalId`, `projectName`, `proje
   serially because one account cannot create them in parallel.
 - Guardrails: the text models use `textGuardrailPolicyName`; the embedding deployment gets no
   `raiPolicyName`. Guardrails are model specific; verify per deployment in the smoke test.
-- Telemetry: a diagnostic setting to Log Analytics with `Audit`, `RequestResponse` and
-  `AzureOpenAIRequestUsage` plus metrics. These are request metadata and token usage. The `Trace`
-  category is never enabled and the account is not connected to Application Insights, so no agent
-  tracing or prompt/completion capture. The smoke test asserts this.
+- Telemetry: a diagnostic setting to Log Analytics with **metrics only** (`AllMetrics`: request and
+  token counts, latency) and no resource-log categories. Evidence (checked 2026-12-09): the official
+  [supported log categories](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-cognitiveservices-accounts-logs)
+  and [Azure OpenAI monitoring reference](https://learn.microsoft.com/en-us/azure/foundry/openai/monitor-openai-reference)
+  list `Audit`, `AzureOpenAIRequestUsage`, `ManagedNetworkEvent`, `RequestResponse` and `Trace` as
+  names and cost only; they publish no column schema and no statement that these logs exclude
+  prompt or completion content. A category name is not a guarantee, so none is enabled
+  (`RequestResponse` and `Trace` in particular). The account is not connected to Application
+  Insights. Metrics are numeric aggregates. The activity log (control-plane operations) is
+  collected by Azure automatically. Add a log category later only after a documented metadata-only
+  schema exists, and with a test. The smoke test fails if any log category is enabled.
 
 ## Required workload roles
 

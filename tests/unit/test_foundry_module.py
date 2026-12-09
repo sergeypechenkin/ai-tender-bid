@@ -73,6 +73,13 @@ def test_source_has_no_unsafe_sample_settings() -> None:
     assert "'Trace'" not in source
 
 
+def test_diagnostics_enable_metrics_only() -> None:
+    resources = _flatten(_build(MODULE / "main.bicep"))
+    setting = next(r for r in resources if r["type"] == "Microsoft.Insights/diagnosticSettings")
+    assert setting["properties"]["logs"] == []
+    assert [m["category"] for m in setting["properties"]["metrics"]] == ["AllMetrics"]
+
+
 def test_account_compiles_with_identity_only_access() -> None:
     resources = _flatten(_build(MODULE / "main.bicep"))
     account = next(r for r in resources if r["type"] == "Microsoft.CognitiveServices/accounts")
@@ -166,9 +173,7 @@ def _deployments() -> list[dict[str, Any]]:
 
 
 def test_control_plane_accepts_compliant_configuration() -> None:
-    result = smoke.evaluate_control_plane(
-        _account(), _deployments(), ["Audit"], "public", "embedding"
-    )
+    result = smoke.evaluate_control_plane(_account(), _deployments(), [], "public", "embedding")
     assert result == []
 
 
