@@ -35,12 +35,12 @@ jobs:
       - name: Build Bicep (public and private backend modes)
         shell: bash
         run: |
-          if [ ! -f infra/main.bicep ]; then
-            echo "infra/main.bicep not present yet; skipping."
-            exit 0
-          fi
+          set -euo pipefail
+          for f in infra/main.bicep infra/params/public.bicepparam infra/params/private.bicepparam; do
+            test -f "$f" || { echo "::error::Missing $f"; exit 1; }
+          done
           az bicep build --file infra/main.bicep --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
-            az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null
+            az bicep build-params --file "infra/params/$mode.bicepparam" --stdout > /dev/null
           done
