@@ -1,0 +1,36 @@
+name: Bicep
+
+# Runs when infrastructure changes (or manually via workflow_dispatch).
+# Build only: no Azure credentials, authenticated what-if or VNet-connected runner.
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+  push:
+    branches: [main]
+    paths:
+      - "infra/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bicep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bicep
+        run: az bicep install
+      - name: Build Bicep (public and private backend modes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in infra/main.bicep infra/main.public.bicepparam infra/main.private.bicepparam; do
+            test -f "$f" || { echo "::error::Missing $f"; exit 1; }
+          done
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          for mode in public private; do
+            echo "Building networkMode=$mode"
+            az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null
+          done
