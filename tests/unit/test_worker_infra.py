@@ -266,7 +266,11 @@ def test_deployment_is_manual_main_only_reviewed_commit_and_oidc_without_secret_
     assert deploy["uses"] == "Azure/functions-action@c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656"
     assert deploy["with"]["remote-build"] is True
     assert "publish-profile" not in source
-    assert '[[ "$basic_auth" == false ]]' in source
+    assert "--query properties.outputs -o json" in source
+    assert "python tools/resolve_worker.py name" in source
+    assert "python tools/resolve_worker.py policy" in source
+    assert "Microsoft.Web/sites/$name/basicPublishingCredentialsPolicies/scm?" in source
+    assert "az rest --method get" in source
     assert ".head_sha == $sha" in source
     assert '"Deploy reviewed commit" and .conclusion == "success"' in source
     assert ".cost_review == $cost" in source
