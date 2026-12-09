@@ -9,10 +9,22 @@ client secrets.
 Run from the repository root, against the explicitly selected subscription:
 
 ```powershell
+$repository = gh repo view --json nameWithOwner --jq .nameWithOwner
+if ($LASTEXITCODE -ne 0) { throw 'Cannot determine repository' }
+$subjectPrefix = gh api "repos/$repository/actions/oidc/customization/sub" --jq .sub_claim_prefix
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($subjectPrefix) -or $subjectPrefix -eq 'null') {
+  throw 'Cannot determine the exact GitHub OIDC subject prefix; inspect repository OIDC settings'
+}
 az deployment sub create --name tender-dev-access --location swedencentral `
   --template-file infra\bootstrap\main.bicep `
-  --parameters repository=<owner/repository>
+  --parameters githubSubjectPrefix=$subjectPrefix
 ```
+
+Do not construct a subject from the repository name alone. Repositories using
+immutable subjects include owner and repository IDs in the prefix. The credential
+must match the exact emitted subject with `:environment:azure-dev` appended.
+For customized subjects without a reported prefix, inspect the emitted claims
+and adapt the credential explicitly; never silently fall back to a guessed subject.
 
 This creates only `rg-tender-dev`, `rg-tender-bootstrap`, the deployment identity,
 its GitHub environment federation, and scoped role assignments. It does not
