@@ -98,4 +98,5 @@ output WEB_IDENTITY_CLIENT_ID string = identity.outputs.webClientId
 output WORKER_IDENTITY_ID string = identity.outputs.workerId
 output WORKER_IDENTITY_CLIENT_ID string = identity.outputs.workerClientId
 output APP_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.appEgressSubnetId : ''
+output WORKER_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
 output PRIVATE_ENDPOINT_SUBNET_ID string = networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''

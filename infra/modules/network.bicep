@@ -6,6 +6,7 @@ param resourceToken string
 param addressPrefix string = '10.20.0.0/16'
 param appEgressPrefix string = '10.20.0.0/24'
 param privateEndpointPrefix string = '10.20.1.0/24'
+param workerEgressPrefix string = '10.20.2.0/24'
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
   name: 'vnet-${resourceToken}'
@@ -15,7 +16,6 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
     addressSpace: { addressPrefixes: [addressPrefix] }
     subnets: [
       {
-        // Shared by web app and Functions VNet integration (private egress).
         name: 'snet-app-egress'
         properties: {
           addressPrefix: appEgressPrefix
@@ -32,6 +32,18 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
         properties: {
           addressPrefix: privateEndpointPrefix
           privateEndpointNetworkPolicies: 'Disabled'
+        }
+      }
+      {
+        name: 'snet-worker-egress'
+        properties: {
+          addressPrefix: workerEgressPrefix
+          delegations: [
+            {
+              name: 'flex-environments'
+              properties: { serviceName: 'Microsoft.App/environments' }
+            }
+          ]
         }
       }
     ]
@@ -59,4 +71,5 @@ resource keyVaultZoneLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks
 output vnetId string = vnet.id
 output appEgressSubnetId string = vnet.properties.subnets[0].id
 output privateEndpointSubnetId string = vnet.properties.subnets[1].id
+output workerEgressSubnetId string = vnet.properties.subnets[2].id
 output keyVaultDnsZoneId string = keyVaultZone.id
