@@ -23,8 +23,7 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 - No keys, connection strings with secrets or SAS tokens anywhere; managed identity for every service call.
 
 ## Quick start
-Commands are added here when the owning issue is validated.
-- Local setup, lint, type-check, unit tests (validated by FND-01 in a fresh venv; PowerShell, Python 3.12 per architecture):
+**Available:** local setup, lint, type-check, unit tests and pre-commit hooks (PowerShell; Python 3.12 minimum):
   ```powershell
   python -m venv .venv
   .venv\Scripts\Activate.ps1
@@ -33,8 +32,10 @@ Commands are added here when the owning issue is validated.
   ruff format --check .
   mypy
   pytest
+  pre-commit run --all-files
   ```
-  Current limitations: only a placeholder test exists; `pre-commit install` is optional setup guidance and the hooks are not yet validated; the scaffold's declared minimum Python is being aligned to 3.12; GitHub Actions and Bicep builds are not yet validated.
+  Current limitations: only a placeholder test exists; Python 3.12 is the declared minimum and CI target. Local validation used Python 3.13 with lint/type-check targets set to 3.12; execution on Python 3.12 and GitHub Actions remains unverified. Bicep builds are validated locally without Azure credentials.
+  Optionally run `pre-commit install` to run hooks on future commits.
 - Deploy `dev`: foundation Bicep builds are validated (see [runbook §3](docs/runbook.md) and `infra/README.md`); end-to-end deployment and `azd up` are **Planned** [INF-02..INF-05].
 
 ## Data handling

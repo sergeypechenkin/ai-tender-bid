@@ -13,7 +13,7 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 ```
 - `dev`: backend services have public endpoints; access is Entra ID + RBAC only, keys disabled.
 - `demo`: only the web ingress is public. Backends use private endpoints and private DNS, public network access disabled where supported. This is a fresh deployment, not an in-place switch from `dev`.
-- Mode is selected by the Bicep `networkMode` parameter (`public` | `private`). **Planned [INF-01]**
+- Mode is selected by the available Bicep `networkMode` parameter (`public` | `private`). Only foundation resources exist so far [INF-01]; the complete topology remains planned.
 
 ## 2. Prerequisites (Planned [INF-01..INF-05])
 - Azure subscription with quota for the Foundry model deployments in `swedencentral` (Data Zone Standard EU, never Global Standard); validate per [INF-06].
