@@ -8,8 +8,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
-import subprocess
-import sys
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -46,18 +45,21 @@ def _http_transport(
         return error.code, error.read().decode("utf-8")
 
 
-def default_token() -> str:
-    """Entra token via azure-identity if installed, else the Azure CLI session."""
-    try:
-        from azure.identity import DefaultAzureCredential  # type: ignore[import-not-found,unused-ignore]
-    except ImportError:
-        result = subprocess.run(  # noqa: S603
-            ["az", "account", "get-access-token", "--resource", "https://search.azure.com",
-             "--query", "accessToken", "-o", "tsv"],
-            capture_output=True, text=True, check=True, shell=sys.platform == "win32",
+def default_token(client_id: str | None = None) -> str:
+    """Entra token for the user-assigned managed identity; no CLI fallback."""
+    client_id = client_id or os.environ.get("AZURE_CLIENT_ID")
+    if not client_id:
+        raise RuntimeError(
+            "Managed identity client ID required: use "
+            "--managed-identity-client-id or AZURE_CLIENT_ID."
         )
-        return result.stdout.strip()
-    return str(DefaultAzureCredential().get_token(SEARCH_SCOPE).token)
+    try:
+        from azure.identity import ManagedIdentityCredential  # type: ignore[import-not-found,unused-ignore]
+    except ImportError as error:
+        raise RuntimeError(
+            "azure-identity is required for index bootstrap but is not installed."
+        ) from error
+    return str(ManagedIdentityCredential(client_id=client_id).get_token(SEARCH_SCOPE).token)
 
 
 def ensure_indexes(
@@ -88,8 +90,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--endpoint", required=True, help="https://<search-service>.search.windows.net")
     parser.add_argument("--vector-dimensions", type=int, default=DEFAULT_VECTOR_DIMENSIONS,
                         help="Must match the embedding deployment (text-embedding-3-small = 1536).")
+    parser.add_argument("--managed-identity-client-id",
+                        help="User-assigned managed identity client ID (or AZURE_CLIENT_ID).")
     args = parser.parse_args(argv)
-    for name in ensure_indexes(args.endpoint, default_token(), args.vector_dimensions):
+    token = default_token(args.managed_identity_client_id)
+    for name in ensure_indexes(args.endpoint, token, args.vector_dimensions):
         print(f"ensured index {name}")
     return 0
 

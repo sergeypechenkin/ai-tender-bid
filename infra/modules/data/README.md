@@ -74,22 +74,23 @@ Definitions: `tools/search_bootstrap/indexes/{package-chunks,catalog-chunks}.jso
 python -m tools.search_bootstrap.bootstrap --endpoint https://<search>.search.windows.net [--vector-dimensions 1536]
 ```
 
-Uses `azure-identity` if installed, else `az account get-access-token`. It PUTs both indexes (create-or-update), so reruns converge. In private mode run it from a VNet-integrated host. Dependency note: the script has no required third-party packages; shared-client integration can replace the token helper later.
+Requires `azure-identity` and a user-assigned managed identity: pass `--managed-identity-client-id <client id>` (or set `AZURE_CLIENT_ID`) and run on a host where that identity is attached (the identity needs Search Service Contributor, e.g. via `bootstrapPrincipalId`). There is no Azure CLI or developer-credential fallback. If `azure-identity` is missing the script exits with an explicit error; the dependency must be added to the project manifest by FND-02. It PUTs both indexes (create-or-update), so reruns converge. In private mode run it from a VNet-integrated host.
 
 ## Estimated costs (assumptions, not totals)
 
-Pay-as-you-go list prices; verify in the Azure pricing calculator for `swedencentral` before approval:
+No totals are given. The official pages render prices client-side per region/currency, so Sweden Central figures could not be read from them here; verify in the Azure pricing calculator for `swedencentral` before approval.
 
-- AI Search Basic: about $73.73/month per search unit in East US, billed hourly even when idle (third-party summaries of list price: https://leanopstech.com/blog/azure-ai-search-pricing/). One replica, one partition = 1 unit. This is the dominant fixed cost. Free tier is excluded because it has no private endpoint support. Semantic ranker: first 1,000 requests/month free, then $1 per 1,000 (same source; official: https://azure.microsoft.com/pricing/details/search/).
-- Cosmos DB serverless: $0.25 per 1M request units plus per-GB transactional storage (https://azure.microsoft.com/en-us/pricing/details/cosmos-db/serverless/). No idle compute charge. Free tier cannot be combined with serverless.
-- Storage Standard LRS and private endpoints: per-GB/transaction and hourly endpoint pricing, small for a demo (https://azure.microsoft.com/pricing/details/storage/blobs/, https://azure.microsoft.com/pricing/details/private-link/). Private mode adds 5 private endpoints.
-- Document Intelligence S0: per-page pay-as-you-go (https://azure.microsoft.com/pricing/details/ai-document-intelligence/); cost scales with pages analysed, no fixed charge.
+- AI Search Basic (dedicated, one scale unit, one replica): hourly base price, billed even when idle; regional price **unverified**, no numerical estimate (https://azure.microsoft.com/en-us/pricing/details/search/). Basic is the lowest dedicated tier with private endpoints; this is the dominant fixed cost. The Free tier is excluded because it has no private endpoint support.
+- Semantic ranker, plan `free` (default): per Microsoft Learn (https://learn.microsoft.com/en-us/azure/search/semantic-how-to-enable-disable) the free plan gives a monthly request allowance at no charge, and after it is consumed requests return a billing error; paid usage starts only if the service is switched to the `standard` plan (`semanticRankerPlan` parameter). Allowance size and standard rate: see the pricing page, unverified for the region.
+- Cosmos DB serverless: pay per request unit consumed plus transactional storage (https://azure.microsoft.com/en-us/pricing/details/cosmos-db/serverless/; the page lists $0.25 per 1M RU, region not verified). No idle compute charge. Free tier cannot be combined with serverless.
+- Storage Standard LRS and private endpoints: per-GB/transaction and hourly endpoint pricing (https://azure.microsoft.com/pricing/details/storage/blobs/, https://azure.microsoft.com/pricing/details/private-link/). Private mode adds 5 private endpoints.
+- Document Intelligence S0: per-page pay-as-you-go (https://azure.microsoft.com/pricing/details/ai-document-intelligence/); no fixed charge.
 
 ## Live validation (human or deployed environment)
 
 Offline tests and compile do not prove these acceptance criteria. After deployment and bootstrap:
 
-1. Package isolation: obtain a Search token (`az account get-access-token --resource https://search.azure.com`) as the worker identity and as the web identity, then:
+1. Package isolation: obtain Search/Cosmos tokens for the worker identity and the web identity by your own approved means (this is test input only, unrelated to the bootstrap), then:
    ```
    $env:DATA_LIVE_ENDPOINTS=1; $env:DATA_SEARCH_ENDPOINT='https://<search>.search.windows.net'
    $env:DATA_COSMOS_ENDPOINT='https://<cosmos>.documents.azure.com'
