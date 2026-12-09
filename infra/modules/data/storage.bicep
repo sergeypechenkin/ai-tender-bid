@@ -184,8 +184,9 @@ resource blobDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-previ
   scope: blobService
   properties: {
     workspaceId: logAnalyticsWorkspaceId
-    logs: [
-      { categoryGroup: 'audit', enabled: true }
+    metrics: [
+      { category: 'Transaction', enabled: true }
+      { category: 'Capacity', enabled: true }
     ]
   }
 }
@@ -195,8 +196,8 @@ resource queueDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-prev
   scope: queueService
   properties: {
     workspaceId: logAnalyticsWorkspaceId
-    logs: [
-      { categoryGroup: 'audit', enabled: true }
+    metrics: [
+      { category: 'Transaction', enabled: true }
     ]
   }
 }

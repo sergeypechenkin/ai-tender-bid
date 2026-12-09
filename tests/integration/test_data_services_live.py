@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.parse
 from email.utils import formatdate
 
@@ -41,15 +42,23 @@ def test_package_filter_returns_only_that_package() -> None:
     try:
         status, text = _search("POST", "/indexes/package-chunks/docs/index", token, {"value": docs})
         assert status in (200, 207), text
+        results = json.loads(text)["value"]
+        assert {r["key"] for r in results} == {d["id"] for d in docs}
+        assert all(r["status"] for r in results), results
         query = {
             "search": "synthetic",
             "filter": "package_id eq 'inf03-pkg-a'",
             "select": "package_id",
         }
-        status, text = _search("POST", "/indexes/package-chunks/docs/search", token, query)
-        assert status == 200, text
-        hits = json.loads(text)["value"]
-        assert hits
+        hits: list[dict[str, str]] = []
+        deadline = time.monotonic() + 60
+        while not hits and time.monotonic() < deadline:
+            status, text = _search("POST", "/indexes/package-chunks/docs/search", token, query)
+            assert status == 200, text
+            hits = json.loads(text)["value"]
+            if not hits:
+                time.sleep(3)
+        assert hits, "indexed document not visible within 60 s"
         assert {h["package_id"] for h in hits} == {"inf03-pkg-a"}
     finally:
         cleanup = [{"@search.action": "delete", "id": d["id"]} for d in docs]
@@ -59,11 +68,21 @@ def test_package_filter_returns_only_that_package() -> None:
 def test_web_identity_cannot_write_indexes() -> None:
     token = os.environ["DATA_WEB_SEARCH_TOKEN"]
     index = bootstrap.load_index("package-chunks")
+    status, _ = _search("POST", "/indexes/package-chunks/docs/search", token,
+                        {"search": "*", "top": 1, "select": "id"})
+    assert status == 200, f"positive control failed (token invalid or read missing): {status}"
     status, _ = _search("PUT", "/indexes/package-chunks", token, index)
-    assert status in (401, 403)
-    doc = {"value": [{"@search.action": "mergeOrUpload", "id": "inf03-denied", "package_id": "x"}]}
-    status, _ = _search("POST", "/indexes/package-chunks/docs/index", token, doc)
-    assert status in (401, 403)
+    assert status == 403
+    doc_id = "inf03-denied"
+    doc = {"value": [{"@search.action": "mergeOrUpload", "id": doc_id, "package_id": "x"}]}
+    status, text = _search("POST", "/indexes/package-chunks/docs/index", token, doc)
+    try:
+        assert status == 403, text
+    finally:
+        if status in (200, 201, 207):
+            worker = os.environ["DATA_WORKER_SEARCH_TOKEN"]
+            cleanup = {"value": [{"@search.action": "delete", "id": doc_id}]}
+            _search("POST", "/indexes/package-chunks/docs/index", worker, cleanup)
 
 
 def test_web_identity_cannot_read_results_container() -> None:
@@ -79,5 +98,8 @@ def test_web_identity_cannot_read_results_container() -> None:
     }
     url = f"{COSMOS}/dbs/{DATABASE}/colls/results/docs"
     query = json.dumps({"query": "SELECT TOP 1 c.id FROM c", "parameters": []}).encode()
+    control = f"{COSMOS}/dbs/{DATABASE}/colls/packages/docs"
+    status, text = bootstrap._http_transport("POST", control, headers, query)
+    assert status == 200, f"positive control failed (token invalid or read missing): {status}"
     status, _ = bootstrap._http_transport("POST", url, headers, query)
-    assert status in (401, 403)
+    assert status == 403

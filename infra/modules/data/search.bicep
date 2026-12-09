@@ -69,9 +69,6 @@ resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
   scope: search
   properties: {
     workspaceId: logAnalyticsWorkspaceId
-    logs: [
-      { categoryGroup: 'audit', enabled: true }
-    ]
     metrics: [
       { category: 'AllMetrics', enabled: true }
     ]

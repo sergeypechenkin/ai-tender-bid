@@ -17,7 +17,7 @@ az bicep build --file infra/modules/data/fixtures/private.bicep --stdout
 | `location`, `tags`, `resourceToken` | required | `resourceToken` 1-22 chars (storage name is `st<token>`). |
 | `networkMode` | `public` | `private`: public access off, private endpoints and DNS groups created. |
 | `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time) and Cosmos container `defaultTtl`. |
-| `logAnalyticsWorkspaceId` | required | Diagnostics (audit log groups + metrics only; no content). |
+| `logAnalyticsWorkspaceId` | required | Diagnostics (content-safe categories only, see Diagnostics notes). |
 | `webPrincipalId`, `workerPrincipalId` | required | Principal IDs of `id-web-*` / `id-worker-*` from `identity.bicep`. |
 | `bootstrapPrincipalId` | empty | Optional; gets Search Service Contributor to run the index bootstrap. |
 | `deployAzureRbac` | `true` | Azure RBAC assignments (needs parent-approved delegation for each role below). |
@@ -35,7 +35,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 ## Resources
 
 - Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`; queue `package-jobs`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` is persistent.
-- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/packageId`); `defaultTtl = retentionDays * 86400` on all three.
+- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = retentionDays * 86400` on all three.
 - AI Search `basic` (lowest tier with private endpoints), local auth off, semantic ranker on.
 - Document Intelligence (`FormRecognizer`, `S0`) in the deployment region (`swedencentral`), local auth off.
 - Private endpoints (private mode): blob, queue, Cosmos `Sql`, `searchService`, DI `account`.
@@ -64,7 +64,7 @@ Azure RBAC roles needed by the deployer delegation: Storage Blob Data Contributo
 - Web has Blob Data Contributor (includes delete) on `packages` because it uploads; Azure has no create-only blob data role.
 - Container TTL applies to every item; items need no per-item `ttl`.
 - Bootstrap (index create/update) requires Search Service Contributor; no workload gets it by default.
-- Diagnostics use `audit` log groups and metrics only because query/request logs may include content. Group/metric category names were validated by compile only, not what-if.
+- Diagnostics send only categories documented as supported by Microsoft Learn (supported-logs/supported-metrics pages) and content-safe. Enabled: Search `AllMetrics` only; Cosmos log `ControlPlaneRequests` + metric `Requests`; Document Intelligence log `Audit` + `AllMetrics`; Storage metrics `Transaction` (account, blob, queue) and `Capacity` (blob). Omitted on purpose: Search `OperationLogs` (records query requests), Cosmos `DataPlaneRequests`/`QueryRuntimeStatistics`/`PartitionKeyStatistics` (query text, partition key values), Document Intelligence `RequestResponse`, Storage `StorageRead/Write/Delete` (object names). Search and Document Intelligence metric category `AllMetrics` is the conventional diagnostic-settings name and is not listed on the supported-metrics pages. Compile cannot verify diagnostics support; confirm on first deployment.
 
 ## Search indexes and bootstrap
 
@@ -100,5 +100,6 @@ Offline tests and compile do not prove these acceptance criteria. After deployme
    ```
    It seeds two synthetic documents, checks a `package_id` filter returns only one, then deletes them.
 2. Negative RBAC: the same file asserts the web identity gets 401/403 writing indexes and querying Cosmos `results`.
-3. Also confirm manually: web can create/read `packages` and `jobs` items but not replace/delete; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not read `catalog` or receive queue messages; Document Intelligence rejects the web identity.
+3. Negative tests require an authenticated positive control first (a permitted call with the same token must succeed), then the denied call must return 403; 401 is a failure (invalid token). Search isolation retries the filtered query for a bounded time to allow indexing visibility and checks per-document upload results; unexpected denied-write successes are cleaned up.
+4. Also confirm manually: web can create/read `packages` and `jobs` items but not replace/delete; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not read `catalog` or receive queue messages; Document Intelligence rejects the web identity.
 4. Private mode: repeat from the VNet-integrated app/worker; confirm public access is rejected and DNS resolves to private IPs.

@@ -14,8 +14,8 @@ param cosmosDnsZoneId string
 var ttlSeconds = retentionDays * 86400
 var containerNames = [
   { name: 'packages', partitionKey: '/id' }
-  { name: 'jobs', partitionKey: '/packageId' }
-  { name: 'results', partitionKey: '/packageId' }
+  { name: 'jobs', partitionKey: '/package_id' }
+  { name: 'results', partitionKey: '/package_id' }
 ]
 
 // Serverless: lowest cost for a demo workload and supports private endpoints.
@@ -138,7 +138,7 @@ resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
   properties: {
     workspaceId: logAnalyticsWorkspaceId
     logs: [
-      { categoryGroup: 'audit', enabled: true }
+      { category: 'ControlPlaneRequests', enabled: true }
     ]
     metrics: [
       { category: 'Requests', enabled: true }
