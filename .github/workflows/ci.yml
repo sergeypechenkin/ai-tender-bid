@@ -36,11 +36,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for f in infra/main.bicep infra/params/public.bicepparam infra/params/private.bicepparam; do
+          for f in infra/main.bicep infra/main.public.bicepparam infra/main.private.bicepparam; do
             test -f "$f" || { echo "::error::Missing $f"; exit 1; }
           done
           az bicep build --file infra/main.bicep --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
-            az bicep build-params --file "infra/params/$mode.bicepparam" --stdout > /dev/null
+            az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null
           done
