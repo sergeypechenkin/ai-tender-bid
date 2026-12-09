@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -328,7 +328,7 @@ class ManufacturerProfile(ContractModel):
     standard_payment_terms: str
     standard_incoterms: str
     standard_warranty: str
-    standard_quote_validity_days: int | str
+    standard_quote_validity_days: Annotated[int, Field(strict=True, gt=0)] | Literal["[TBD]"]
 
     @classmethod
     def tbd(cls) -> ManufacturerProfile:
@@ -353,11 +353,6 @@ class ManufacturerProfile(ContractModel):
 
     @model_validator(mode="after")
     def _check_values(self) -> ManufacturerProfile:
-        days = self.standard_quote_validity_days
-        if isinstance(days, bool) or (isinstance(days, int) and days <= 0):
-            raise ValueError("standard_quote_validity_days must be a positive integer or [TBD]")
-        if isinstance(days, str) and days != TBD:
-            raise ValueError("standard_quote_validity_days must be a positive integer or [TBD]")
         for name, value in self:
             if name == "schema_version":
                 continue

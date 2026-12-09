@@ -58,9 +58,11 @@
     "standard_quote_validity_days": {
       "anyOf": [
         {
+          "exclusiveMinimum": 0,
           "type": "integer"
         },
         {
+          "const": "[TBD]",
           "type": "string"
         }
       ],
