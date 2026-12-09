@@ -54,7 +54,8 @@ class Settings(BaseSettings):
     cosmos_packages_container: str = "packages"
     cosmos_jobs_container: str = "jobs"
     cosmos_results_container: str = "results"
-    search_index: str = "tender-chunks"
+    search_index: str = "package-chunks"
+    catalog_search_index: str = "catalog-chunks"
 
     # Manufacturer profile location only (never its contents). Unset blob = no profile.
     profile_container: str = "config"

@@ -9,6 +9,7 @@ from src.shared.config import Settings
 def test_defaults_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     s = Settings()
     assert (s.region, s.retention_days, s.profile_blob) == ("swedencentral", 30, None)
+    assert (s.search_index, s.catalog_search_index) == ("package-chunks", "catalog-chunks")
     monkeypatch.setenv("TRA_RETENTION_DAYS", "7")
     monkeypatch.setenv("TRA_PROFILE_BLOB", "  ")
     s = Settings()
