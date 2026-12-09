@@ -50,12 +50,35 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-01-01' = {
   }
 }
 
-// Key Vault zone only; later issues add zones for the services they deploy.
+// Key Vault zone, plus centrally linked backend zones. Each service module creates its own private endpoint.
 resource keyVaultZone 'Microsoft.Network/privateDnsZones@2020-06-01' = {
   name: 'privatelink.vaultcore.azure.net'
   location: 'global'
   tags: tags
 }
+
+var backendZoneNames = [
+  'privatelink.cognitiveservices.azure.com'
+  'privatelink.openai.azure.com'
+  'privatelink.services.ai.azure.com'
+]
+
+resource backendZones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for name in backendZoneNames: {
+  name: name
+  location: 'global'
+  tags: tags
+}]
+
+resource backendZoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = [for (name, i) in backendZoneNames: {
+  parent: backendZones[i]
+  name: 'link-${resourceToken}'
+  location: 'global'
+  tags: tags
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: { id: vnet.id }
+  }
+}]
 
 resource keyVaultZoneLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = {
   parent: keyVaultZone
@@ -73,3 +96,4 @@ output appEgressSubnetId string = vnet.properties.subnets[0].id
 output privateEndpointSubnetId string = vnet.properties.subnets[1].id
 output workerEgressSubnetId string = vnet.properties.subnets[2].id
 output keyVaultDnsZoneId string = keyVaultZone.id
+output backendPrivateDnsZoneIds object = toObject(backendZoneNames, name => name, name => resourceId('Microsoft.Network/privateDnsZones', name))

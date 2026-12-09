@@ -1,0 +1,23 @@
+{
+  "reasoning": {
+    "name": "reasoning",
+    "modelName": "gpt-5.4",
+    "modelVersion": "2026-03-05",
+    "skuName": "DataZoneStandard",
+    "capacity": 50
+  },
+  "classifier": {
+    "name": "classifier",
+    "modelName": "gpt-5.4-mini",
+    "modelVersion": "2026-03-17",
+    "skuName": "DataZoneStandard",
+    "capacity": 50
+  },
+  "embeddings": {
+    "name": "embeddings",
+    "modelName": "text-embedding-3-small",
+    "modelVersion": "1",
+    "skuName": "DataZoneStandard",
+    "capacity": 50
+  }
+}

@@ -1,6 +1,8 @@
-// INF-01 core platform: resource group, monitoring, Key Vault, workload identities,
-// and (private mode only) VNet, private DNS and Key Vault private endpoint.
+// Shared platform: monitoring, Key Vault, workload identities, Foundry, and (private mode only)
+// VNet, private DNS and private endpoints.
 targetScope = 'resourceGroup'
+
+import { modelDeploymentType } from 'modules/foundry/account.bicep'
 
 @description('Short environment name, used in resource names and tags.')
 @minLength(2)
@@ -22,6 +24,10 @@ param allowedGroupObjectId string = ''
 
 @description('Extra tags merged into the standard tags.')
 param tags object = {}
+
+param reasoningDeployment modelDeploymentType = loadJsonContent('model-deployments.json').reasoning
+param smallDeployment modelDeploymentType = loadJsonContent('model-deployments.json').classifier
+param embeddingDeployment modelDeploymentType = loadJsonContent('model-deployments.json').embeddings
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var allTags = union({
@@ -76,6 +82,27 @@ module keyVault 'modules/keyvault.bicep' = {
   }
 }
 
+module foundry 'modules/foundry/main.bicep' = {
+  name: 'foundry'
+  params: {
+    location: location
+    tags: allTags
+    resourceToken: resourceToken
+    networkMode: networkMode
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    reasoningDeployment: reasoningDeployment
+    smallDeployment: smallDeployment
+    embeddingDeployment: embeddingDeployment
+    inferenceUserPrincipalIds: [
+      identity.outputs.webPrincipalId
+      identity.outputs.workerPrincipalId
+    ]
+    vnetId: networkMode == 'private' ? network!.outputs.vnetId : ''
+    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+    existingPrivateDnsZoneIds: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds : {}
+  }
+}
+
 output AZURE_LOCATION string = location
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output NETWORK_MODE string = networkMode
@@ -90,3 +117,6 @@ output WORKER_IDENTITY_CLIENT_ID string = identity.outputs.workerClientId
 output APP_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.appEgressSubnetId : ''
 output WORKER_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
 output PRIVATE_ENDPOINT_SUBNET_ID string = networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+output FOUNDRY_ACCOUNT_NAME string = foundry.outputs.accountName
+output FOUNDRY_PROJECT_ENDPOINT string = foundry.outputs.projectEndpoint
+output MODEL_DEPLOYMENT_NAMES object = foundry.outputs.deploymentNames
