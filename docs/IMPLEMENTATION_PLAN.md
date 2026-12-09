@@ -10,7 +10,7 @@
 - Read `.github/copilot-instructions.md`, the matching `.github/instructions/*.instructions.md`, and `docs/architecture.md` before implementation.
 
 ## 1. Scope
-**Input:** a tender package (PDF text or scanned, DOCX, XLSX, images, ZIP). ZIP preparation and classification run in the background before the user assigns source/template roles to files. XLSX and DOCX are the only fillable formats in the MVP; other marked formats are rejected clearly. The Manufacturer product catalog (PDF/Word/Excel) is ingested once. No populated Manufacturer profile is available for the MVP; the app supports `[TBD]` values and a future profile upload.
+**Input:** a tender package (PDF text or scanned, DOCX, XLSX, images, ZIP). ZIP preparation and classification run in the background before the user assigns source/template roles to files. XLSX and DOCX are the only fillable formats in the MVP; other marked formats are rejected clearly. The Manufacturer product catalog (PDF/Word/Excel) is ingested once. No populated Manufacturer profile is available for the MVP; the app supports `[TBD]` values and a future profile provisioned out of band in access-controlled Blob Storage (no profile-upload feature in the MVP).
 
 **Output per package:** (1) filled XLSX and DOCX forms in their original format with provenance and colour-coded statuses; (2) tender summary and risk report (DOCX); (3) draft answers in Contractor forms, including deviations/alternatives tables; (4) chat with citations.
 
@@ -396,5 +396,5 @@
 
 ## 5. Open items
 - Validate candidate model versions, quota and deployable capacity in the target Azure subscription in INF-06. Initial candidates: GPT-5.4 for reasoning, GPT-5.4-mini for classification/vision fallback, and text-embedding-3-small for embeddings. These are candidates, not a deployment guarantee.
-- The Manufacturer may later upload an approved sample package and populated profile through the authenticated app; neither is required for MVP completion.
+- The Manufacturer may later upload an approved sample package through the authenticated app, and a populated profile may be provisioned out of band in access-controlled Blob Storage (no profile-upload feature); neither is required for MVP completion.
 - No authenticated private-network CI runner or expensive always-on hosting tier is assumed.
