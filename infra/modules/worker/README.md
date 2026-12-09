@@ -22,13 +22,15 @@ AVM wrappers and reuse the repository's identities, monitoring, data queue, shar
 private DNS and endpoint helper. No optional dashboard/developer roles, extra
 identity, resource group or monitoring stack are copied. The sample's HTTP
 starter and URL-fetch activity are replaced by an ID-only queue and pure synthetic
-hello. Python 3.12 and FC1 are retained; scaling limits stay at platform defaults.
+hello. Python 3.12 and FC1 are retained; `maximumInstanceCount` explicitly retains
+the documented platform default of 100 because the Functions API rejects omission.
 
 ## Resources and identity
 
 `platform.bicep` wires this module into both root entry points:
 
-- Linux Functions Flex Consumption `FC1`, 2048 MB, zero always-ready instances.
+- Linux Functions Flex Consumption `FC1`, maximum 100 instances, 2048 MB, zero
+  always-ready instances. This configuration is not proof of available execution quota.
 - A separate keyless `Standard_LRS` account, `sthost<token>`, for host operations
   and the private `deploymentpackage` container. It is not tender storage.
 - Durable Task Scheduler Consumption, one task hub (`worker`), **no Azure Storage

@@ -54,7 +54,11 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
     assert "parameters('workerIdentityId')" in identity
     config = app["properties"]["functionAppConfig"]
     assert config["runtime"] == {"name": "python", "version": "3.12"}
-    assert config["scaleAndConcurrency"] == {"instanceMemoryMB": 2048, "alwaysReady": []}
+    assert config["scaleAndConcurrency"] == {
+        "maximumInstanceCount": 100,
+        "instanceMemoryMB": 2048,
+        "alwaysReady": [],
+    }
     assert config["deployment"]["storage"]["authentication"] == {
         "type": "UserAssignedIdentity",
         "userAssignedIdentityResourceId": "[parameters('workerIdentityId')]",
