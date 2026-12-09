@@ -3,6 +3,7 @@
 Skipped unless DATA_LIVE_ENDPOINTS=1. Tokens come from the identity under test.
 Never run in CI. See infra/modules/data/README.md ("Live validation").
 """
+
 from __future__ import annotations
 
 import json
@@ -35,8 +36,13 @@ def _search(method: str, path: str, token: str, body: object | None = None) -> t
 def test_package_filter_returns_only_that_package() -> None:
     token = os.environ["DATA_WORKER_SEARCH_TOKEN"]
     docs = [
-        {"@search.action": "mergeOrUpload", "id": f"inf03-{p}", "package_id": p,
-         "file_id": "f", "content": "synthetic relief valve text"}
+        {
+            "@search.action": "mergeOrUpload",
+            "id": f"inf03-{p}",
+            "package_id": p,
+            "file_id": "f",
+            "content": "synthetic relief valve text",
+        }
         for p in ("inf03-pkg-a", "inf03-pkg-b")
     ]
     try:
@@ -68,8 +74,12 @@ def test_package_filter_returns_only_that_package() -> None:
 def test_web_identity_cannot_write_indexes() -> None:
     token = os.environ["DATA_WEB_SEARCH_TOKEN"]
     index = bootstrap.load_index("package-chunks")
-    status, _ = _search("POST", "/indexes/package-chunks/docs/search", token,
-                        {"search": "*", "top": 1, "select": "id"})
+    status, _ = _search(
+        "POST",
+        "/indexes/package-chunks/docs/search",
+        token,
+        {"search": "*", "top": 1, "select": "id"},
+    )
     assert status == 200, f"positive control failed (token invalid or read missing): {status}"
     status, _ = _search("PUT", "/indexes/package-chunks", token, index)
     assert status == 403

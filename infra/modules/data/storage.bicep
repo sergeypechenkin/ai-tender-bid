@@ -58,6 +58,21 @@ resource catalog 'Microsoft.Storage/storageAccounts/blobServices/containers@2023
   name: 'catalog'
 }
 
+resource config 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'config'
+}
+
+resource workerProfileReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureRbac) {
+  name: guid(config.id, workerPrincipalId, blobReaderRoleId)
+  scope: config
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobReaderRoleId)
+    principalId: workerPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' = {
   parent: account
   name: 'default'

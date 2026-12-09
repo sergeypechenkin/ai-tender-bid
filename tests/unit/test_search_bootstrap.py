@@ -8,12 +8,26 @@ import pytest
 from tools.search_bootstrap import bootstrap
 
 PACKAGE_FIELDS = {
-    "package_id", "file_id", "doc_type", "document_number", "revision",
-    "page", "line_item_keys", "content", "vector",
+    "package_id",
+    "file_id",
+    "doc_type",
+    "document_number",
+    "revision",
+    "page",
+    "line_item_keys",
+    "content",
+    "vector",
 }
 CATALOG_FIELDS = {
-    "product_line", "model", "materials", "sizes", "ratings",
-    "certifications", "page", "content", "vector",
+    "product_line",
+    "model",
+    "materials",
+    "sizes",
+    "ratings",
+    "certifications",
+    "page",
+    "content",
+    "vector",
 }
 
 

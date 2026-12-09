@@ -3,6 +3,7 @@
 Standalone on purpose: shared client factories (src/shared) can wrap this later.
 Uses Entra ID tokens only (no keys). In private mode run it from a VNet-integrated host.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -54,7 +55,9 @@ def default_token(client_id: str | None = None) -> str:
             "--managed-identity-client-id or AZURE_CLIENT_ID."
         )
     try:
-        from azure.identity import ManagedIdentityCredential  # type: ignore[import-not-found,unused-ignore]
+        from azure.identity import (
+            ManagedIdentityCredential,  # type: ignore[import-not-found,unused-ignore]
+        )
     except ImportError as error:
         raise RuntimeError(
             "azure-identity is required for index bootstrap but is not installed."
@@ -87,11 +90,19 @@ def ensure_indexes(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", required=True, help="https://<search-service>.search.windows.net")
-    parser.add_argument("--vector-dimensions", type=int, default=DEFAULT_VECTOR_DIMENSIONS,
-                        help="Must match the embedding deployment (text-embedding-3-small = 1536).")
-    parser.add_argument("--managed-identity-client-id",
-                        help="User-assigned managed identity client ID (or AZURE_CLIENT_ID).")
+    parser.add_argument(
+        "--endpoint", required=True, help="https://<search-service>.search.windows.net"
+    )
+    parser.add_argument(
+        "--vector-dimensions",
+        type=int,
+        default=DEFAULT_VECTOR_DIMENSIONS,
+        help="Must match the embedding deployment (text-embedding-3-small = 1536).",
+    )
+    parser.add_argument(
+        "--managed-identity-client-id",
+        help="User-assigned managed identity client ID (or AZURE_CLIENT_ID).",
+    )
     args = parser.parse_args(argv)
     token = default_token(args.managed_identity_client_id)
     for name in ensure_indexes(args.endpoint, token, args.vector_dimensions):

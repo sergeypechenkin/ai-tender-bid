@@ -1,6 +1,6 @@
 # Data and AI services module (INF-03)
 
-Storage, Cosmos DB, AI Search and Document Intelligence. One module for `networkMode` `public` (dev) and `private` (demo). Entry point: `main.bicep`. Not wired into `infra/main.bicep`/`platform.bicep`; the parent owns that.
+Storage, Cosmos DB, AI Search and Document Intelligence. One module for `networkMode` `public` (dev) and `private` (demo). Entry point: `main.bicep`, wired into `infra/main.bicep`/`platform.bicep`.
 
 Compile fixtures (not deployed): `fixtures/public.bicep`, `fixtures/private.bicep`.
 
@@ -27,14 +27,14 @@ az bicep build --file infra/modules/data/fixtures/private.bicep --stdout
 | `privateEndpointSubnetId` | empty | Required in private mode: `network.outputs.privateEndpointSubnetId`. |
 | `blobDnsZoneId`, `queueDnsZoneId`, `cosmosDnsZoneId`, `searchDnsZoneId`, `cognitiveDnsZoneId` | empty | Required in private mode. |
 
-Private DNS zones the parent network module must add and link to the VNet (this module does not create them, so INF-02 can share the Cognitive Services zone):
+Private DNS zones the platform network module creates and links to the VNet (this module does not create them, so INF-02 shares the Cognitive Services zone):
 `privatelink.blob.core.windows.net`, `privatelink.queue.core.windows.net`, `privatelink.documents.azure.com`, `privatelink.search.windows.net`, `privatelink.cognitiveservices.azure.com`.
 
 Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOINT`, `COSMOS_ACCOUNT_NAME`, `COSMOS_ENDPOINT`, `COSMOS_DATABASE_NAME`, `SEARCH_SERVICE_NAME`, `SEARCH_ENDPOINT`, `DOCUMENT_INTELLIGENCE_NAME`, `DOCUMENT_INTELLIGENCE_ENDPOINT`.
 
 ## Resources
 
-- Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`; queue `package-jobs`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` is persistent.
+- Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`, `config`; queue `package-jobs`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` and the out-of-band Manufacturer profile in `config` are persistent.
 - Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = retentionDays * 86400` on all three.
 - AI Search `basic` (lowest tier with private endpoints), local auth off, semantic ranker on.
 - Document Intelligence (`FormRecognizer`, `S0`) in the deployment region (`swedencentral`), local auth off.
@@ -47,6 +47,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 | Blob container `packages` | Storage Blob Data Contributor | Storage Blob Data Contributor |
 | Blob container `outputs` | Storage Blob Data Reader | Storage Blob Data Contributor |
 | Blob container `catalog` | none | Storage Blob Data Contributor |
+| Blob container `config` | none | Storage Blob Data Reader |
 | Queue `package-jobs` | Storage Queue Data Message Sender | Storage Queue Data Contributor |
 | Cosmos `packages`, `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
 | Cosmos `results` | **none** | `tender-worker-items` |
@@ -64,7 +65,7 @@ Azure RBAC roles needed by the deployer delegation: Storage Blob Data Contributo
 - Web has Blob Data Contributor (includes delete) on `packages` because it uploads; Azure has no create-only blob data role.
 - Container TTL applies to every item; items need no per-item `ttl`.
 - Bootstrap (index create/update) requires Search Service Contributor; no workload gets it by default.
-- Diagnostics send only categories documented as supported by Microsoft Learn (supported-logs/supported-metrics pages) and content-safe. Enabled: Search `AllMetrics` only; Cosmos log `ControlPlaneRequests` + metric `Requests`; Document Intelligence log `Audit` + `AllMetrics`; Storage metrics `Transaction` (account, blob, queue) and `Capacity` (blob). Omitted on purpose: Search `OperationLogs` (records query requests), Cosmos `DataPlaneRequests`/`QueryRuntimeStatistics`/`PartitionKeyStatistics` (query text, partition key values), Document Intelligence `RequestResponse`, Storage `StorageRead/Write/Delete` (object names). Search and Document Intelligence metric category `AllMetrics` is the conventional diagnostic-settings name and is not listed on the supported-metrics pages. Compile cannot verify diagnostics support; confirm on first deployment.
+- Diagnostics export Search and Document Intelligence `AllMetrics`; Cosmos log `ControlPlaneRequests` + metric `Requests`; Storage metrics `Transaction` (account, blob, queue) and `Capacity` (blob). Omitted on purpose: Search `OperationLogs` (records query requests), Cosmos `DataPlaneRequests`/`QueryRuntimeStatistics`/`PartitionKeyStatistics` (query text, partition key values), all Document Intelligence resource logs (no documented content-exclusion guarantee, as for Foundry), Storage `StorageRead/Write/Delete` (object names). Compile cannot verify diagnostics support; confirm category availability at the deployment preflight.
 
 ## Search indexes and bootstrap
 
@@ -74,7 +75,7 @@ Definitions: `tools/search_bootstrap/indexes/{package-chunks,catalog-chunks}.jso
 python -m tools.search_bootstrap.bootstrap --endpoint https://<search>.search.windows.net [--vector-dimensions 1536]
 ```
 
-Requires `azure-identity` and a user-assigned managed identity: pass `--managed-identity-client-id <client id>` (or set `AZURE_CLIENT_ID`) and run on a host where that identity is attached (the identity needs Search Service Contributor, e.g. via `bootstrapPrincipalId`). There is no Azure CLI or developer-credential fallback. If `azure-identity` is missing the script exits with an explicit error; the dependency must be added to the project manifest by FND-02. It PUTs both indexes (create-or-update), so reruns converge. In private mode run it from a VNet-integrated host.
+Requires `azure-identity` (declared by FND-02) and a user-assigned managed identity: pass `--managed-identity-client-id <client id>` (or set `AZURE_CLIENT_ID`) and run on a host where that identity is attached (the identity needs Search Service Contributor, e.g. via `bootstrapPrincipalId`). There is no Azure CLI or developer-credential fallback. If `azure-identity` is missing the script exits with an explicit error. It PUTs both indexes (create-or-update), so reruns converge. In private mode run it from a VNet-integrated application/worker, not a CI runner.
 
 ## Estimated costs (assumptions, not totals)
 
@@ -99,7 +100,7 @@ Offline tests and compile do not prove these acceptance criteria. After deployme
    python -m pytest tests/integration/test_data_services_live.py -m integration
    ```
    It seeds two synthetic documents, checks a `package_id` filter returns only one, then deletes them.
-2. Negative RBAC: the same file asserts the web identity gets 401/403 writing indexes and querying Cosmos `results`.
+2. Negative RBAC: the same file asserts the web identity gets 403 writing indexes and querying Cosmos `results`.
 3. Negative tests require an authenticated positive control first (a permitted call with the same token must succeed), then the denied call must return 403; 401 is a failure (invalid token). Search isolation retries the filtered query for a bounded time to allow indexing visibility and checks per-document upload results; unexpected denied-write successes are cleaned up.
 4. Also confirm manually: web can create/read `packages` and `jobs` items but not replace/delete; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not read `catalog` or receive queue messages; Document Intelligence rejects the web identity.
-4. Private mode: repeat from the VNet-integrated app/worker; confirm public access is rejected and DNS resolves to private IPs.
+5. Private mode: repeat from the VNet-integrated app/worker; confirm public access is rejected and DNS resolves to private IPs.
