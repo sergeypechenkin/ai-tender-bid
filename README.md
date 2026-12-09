@@ -35,7 +35,7 @@ Commands are added here when the owning issue is validated.
   pytest
   ```
   Current limitations: only a placeholder test exists; `pre-commit install` is optional setup guidance and the hooks are not yet validated; the scaffold's declared minimum Python is being aligned to 3.12; GitHub Actions and Bicep builds are not yet validated.
-- Deploy `dev`: **Planned** [INF-01..INF-05]; see the runbook for the intended flow.
+- Deploy `dev`: foundation Bicep builds are validated (see [runbook §3](docs/runbook.md) and `infra/README.md`); end-to-end deployment and `azd up` are **Planned** [INF-02..INF-05].
 
 ## Data handling
 Never commit tender documents, tender data, generated outputs or a populated Manufacturer profile. Fixtures are synthetic. Treat all package content as confidential.
