@@ -1,0 +1,73 @@
+"""Settings from environment variables. Defaults live here; no secrets, no profile contents."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_REGION = "swedencentral"
+DEFAULT_RETENTION_DAYS = 30
+
+
+class Settings(BaseSettings):
+    """Environment variables use the ``TRA_`` prefix (for example ``TRA_REGION``).
+
+    Only endpoints, names and identifiers are configuration. Authentication is always Entra ID
+    / managed identity; there is deliberately no setting for keys, SAS tokens or connection
+    strings with secrets.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="TRA_", extra="ignore")
+
+    environment: str = "dev"
+    region: str = DEFAULT_REGION
+    retention_days: int = Field(default=DEFAULT_RETENTION_DAYS, gt=0)
+
+    # User-assigned managed identity client id; None lets DefaultAzureCredential choose.
+    managed_identity_client_id: str | None = None
+
+    # Service endpoints.
+    storage_blob_endpoint: str | None = None
+    storage_queue_endpoint: str | None = None
+    cosmos_endpoint: str | None = None
+    search_endpoint: str | None = None
+    document_intelligence_endpoint: str | None = None
+    foundry_project_endpoint: str | None = None
+    # Application Insights connection string (no secret when Entra auth is enforced).
+    applicationinsights_connection_string: str | None = Field(
+        default=None, validation_alias="APPLICATIONINSIGHTS_CONNECTION_STRING"
+    )
+
+    # Model deployment names.
+    reasoning_deployment: str = "reasoning"
+    classifier_deployment: str = "classifier"
+    embeddings_deployment: str = "embeddings"
+
+    # Blob containers, queue, Cosmos and search names.
+    packages_container: str = "packages"
+    outputs_container: str = "outputs"
+    catalog_container: str = "catalog"
+    job_queue: str = "package-jobs"
+    cosmos_database: str = "tender"
+    cosmos_packages_container: str = "packages"
+    cosmos_jobs_container: str = "jobs"
+    cosmos_results_container: str = "results"
+    search_index: str = "package-chunks"
+    catalog_search_index: str = "catalog-chunks"
+
+    # Manufacturer profile location only (never its contents). Unset blob = no profile.
+    profile_container: str = "config"
+    profile_blob: str | None = None
+
+    @model_validator(mode="after")
+    def _normalise(self) -> Settings:
+        if self.profile_blob is not None and not self.profile_blob.strip():
+            self.profile_blob = None
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

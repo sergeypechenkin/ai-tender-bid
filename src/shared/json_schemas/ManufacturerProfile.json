@@ -1,0 +1,103 @@
+{
+  "additionalProperties": false,
+  "description": "Static company data. All fields are required so a malformed profile never defaults.",
+  "properties": {
+    "bank_details": {
+      "title": "Bank Details",
+      "type": "string"
+    },
+    "company_registration_no": {
+      "title": "Company Registration No",
+      "type": "string"
+    },
+    "contact_email": {
+      "title": "Contact Email",
+      "type": "string"
+    },
+    "contact_name": {
+      "title": "Contact Name",
+      "type": "string"
+    },
+    "contact_phone": {
+      "title": "Contact Phone",
+      "type": "string"
+    },
+    "country_of_origin": {
+      "title": "Country Of Origin",
+      "type": "string"
+    },
+    "legal_name": {
+      "title": "Legal Name",
+      "type": "string"
+    },
+    "quality_certifications": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Quality Certifications",
+      "type": "array"
+    },
+    "registered_address": {
+      "title": "Registered Address",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "standard_incoterms": {
+      "title": "Standard Incoterms",
+      "type": "string"
+    },
+    "standard_payment_terms": {
+      "title": "Standard Payment Terms",
+      "type": "string"
+    },
+    "standard_quote_validity_days": {
+      "anyOf": [
+        {
+          "exclusiveMinimum": 0,
+          "type": "integer"
+        },
+        {
+          "const": "[TBD]",
+          "type": "string"
+        }
+      ],
+      "title": "Standard Quote Validity Days"
+    },
+    "standard_warranty": {
+      "title": "Standard Warranty",
+      "type": "string"
+    },
+    "trading_name": {
+      "title": "Trading Name",
+      "type": "string"
+    },
+    "vat_no": {
+      "title": "Vat No",
+      "type": "string"
+    }
+  },
+  "required": [
+    "legal_name",
+    "trading_name",
+    "registered_address",
+    "contact_name",
+    "contact_email",
+    "contact_phone",
+    "company_registration_no",
+    "vat_no",
+    "bank_details",
+    "quality_certifications",
+    "country_of_origin",
+    "standard_payment_terms",
+    "standard_incoterms",
+    "standard_warranty",
+    "standard_quote_validity_days"
+  ],
+  "title": "ManufacturerProfile",
+  "type": "object"
+}
