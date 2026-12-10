@@ -7,8 +7,14 @@ by ``field_id``. Rules:
 - Tables, rows, columns and styles are never added, removed or reordered. Status colour is cell
   (or paragraph) shading from ``STATUS_COLOURS``; provenance is a Word comment per written
   position plus a ``Sources & Issues`` appendix appended after the last original element.
-- Choice rows (Yes/No columns) get an ``X`` in the matching column for a yes/no value. Other
-  statuses write their text into the row's comment column only when one exists and is empty.
+- Choice rows (Yes/No columns) get an ``X`` in the matching column for a yes/no value, unless any
+  choice cell already holds an answer (refused) or an original VTA/VTC marker is present (marker
+  kept, proposed value reported as an open issue). Other statuses write their text into the
+  row's comment column only when one exists and is empty.
+- A value whose unit differs from the field's unit hint is not written or converted; it is
+  reported as an issue.
+- Each field is planned and validated first, so it is written completely or not at all. A
+  refused field is not shaded or commented.
 - Blank multi-column rows take one value split on tab characters, one segment per column.
 - Fields without a value are left untouched and listed in the appendix issues.
 
@@ -161,7 +167,7 @@ def write_docx_form(
 def _display(fd: FieldDef, v: FieldValue) -> str:
     if v.value is not None and v.value != "":
         text = v.value
-        if v.unit and v.unit.lower() != (fd.unit_hint or "").lower():
+        if v.unit and not fd.unit_hint:
             text = f"{text} {v.unit}"
         return text
     return _PLACEHOLDERS.get(v.status, "")
@@ -233,13 +239,16 @@ def _is_marker(text: str) -> bool:
     return bool(_MARKER_RE.match(text.strip()))
 
 
-def _put(cell: _Cell, text: str) -> Run | None:
-    """Write into an empty cell or after an original marker; never replace other text."""
+def _writable(cell: _Cell) -> bool:
+    """A position the writer may use: empty, or holding only an original VTA/VTC marker."""
+    text = _cell_text(cell)
+    return not text or _is_marker(text)
+
+
+def _put(cell: _Cell, text: str) -> Run:
+    """Append text to a writable cell; an original marker is kept and the text follows it."""
     existing = _cell_text(cell)
-    if existing and not _is_marker(existing):
-        return None
-    par = cell.paragraphs[0]
-    run: Run = par.add_run(f" | {text}" if existing else text)
+    run: Run = cell.paragraphs[0].add_run(f" | {text}" if existing else text)
     return run
 
 
@@ -251,6 +260,20 @@ def _anchor_run(cell: _Cell) -> Run | None:
     return None
 
 
+def _norm_unit(unit: str) -> str:
+    return unit.strip().lower().removesuffix("s")
+
+
+@dataclass
+class _Plan:
+    """Fully validated work for one field; nothing is touched until the plan is committed."""
+
+    writes: list[tuple[_Cell, str]] = field(default_factory=list)
+    shade: list[_Cell] = field(default_factory=list)
+    note: str | None = None  # extra comment text, e.g. a proposed value that was not written
+    withheld: bool = False  # an original VTA/VTC marker stands; shade as open
+
+
 def _fill(
     doc: DocxDocument,
     fd: FieldDef,
@@ -258,113 +281,135 @@ def _fill(
     marker_locs: list[str],
     result: DocxWriteResult,
 ) -> None:
-    target = resolve_location(doc, fd.location)
-    text = _display(fd, v)
-    comment_on: Run | None = None
-    shade: list[_Cell] = []
-    wrote = False
-
     def issue(msg: str) -> None:
         result.issues.append(WriteIssue(fd.field_id, fd.location, msg))
 
-    if isinstance(target, Paragraph):
-        if text and not target.text.strip():
-            comment_on = target.add_run(text)
-            wrote = True
-        elif text:
-            issue("target paragraph is not empty; not written")
-        if wrote or not target.text.strip():
-            _shade_paragraph(target, v.status)
-    elif fd.expected_type is ExpectedType.CHOICE:
-        wrote, comment_on, shade = _fill_choice(fd, v, text, target, issue)
-    elif len(target) > 1:
-        wrote, comment_on, shade = _fill_row(v, text, target, issue)
-    else:
-        cell = target[0]
-        if text:
-            comment_on = _put(cell, text)
-            wrote = comment_on is not None
-            if not wrote:
-                issue("target cell has prefilled content; not written")
-        shade = [cell]
-
-    for loc in marker_locs:
-        marker_cells = resolve_location(doc, loc)
-        if isinstance(marker_cells, list):
-            shade.extend(marker_cells)
-            if comment_on is None and marker_cells and (r := _anchor_run(marker_cells[0])):
-                comment_on = r
-    for cell in {id(c._tc): c for c in shade}.values():
-        _shade_cell(cell, v.status)
-
-    if comment_on is not None:
-        doc.add_comment(
-            comment_on, text=provenance(v), author=COMMENT_AUTHOR, initials=COMMENT_INITIALS
+    if v.unit and fd.unit_hint and _norm_unit(v.unit) != _norm_unit(fd.unit_hint):
+        issue(
+            f"unit mismatch: field expects '{fd.unit_hint}' but value is "
+            f"'{v.value} {v.unit}'; not written and not converted"
         )
-    if wrote:
+        return
+
+    target = resolve_location(doc, fd.location)
+    text = _display(fd, v)
+    marker_cells: list[_Cell] = []
+    for loc in marker_locs:
+        found = resolve_location(doc, loc)
+        if isinstance(found, list):
+            marker_cells.extend(found)
+
+    if isinstance(target, Paragraph):
+        if text and target.text.strip():
+            issue("target paragraph is not empty; not written")
+            return
+        comment_on: Run | None = target.add_run(text) if text else None
+        _shade_paragraph(target, v.status)
+        _comment(doc, comment_on, v, None)
+        if comment_on is not None:
+            result.written.append(fd.field_id)
+        return
+
+    plan = (
+        _plan_choice(fd, v, text, target, marker_cells, issue)
+        if fd.expected_type is ExpectedType.CHOICE
+        else _plan_row(v, text, target, issue)
+        if len(target) > 1
+        else _plan_cell(v, text, target[0], issue)
+    )
+    if plan is None:
+        return
+
+    runs = [_put(cell, t) for cell, t in plan.writes]
+    comment_on = runs[0] if runs else None
+    marker_ids = {id(c._tc) for c in marker_cells}
+    shade_status = Status.VTA if plan.withheld else v.status
+    for cell in {id(c._tc): c for c in [*plan.shade, *marker_cells]}.values():
+        is_marker = id(cell._tc) in marker_ids
+        _shade_cell(cell, shade_status if is_marker else v.status)
+        if comment_on is None and is_marker:
+            comment_on = _anchor_run(cell)
+    _comment(doc, comment_on, v, plan.note)
+    if runs:
         result.written.append(fd.field_id)
 
 
-def _fill_choice(
+def _comment(doc: DocxDocument, run: Run | None, v: FieldValue, note: str | None) -> None:
+    if run is None:
+        return
+    body = provenance(v) + (f"; {note}" if note else "")
+    doc.add_comment(run, text=body, author=COMMENT_AUTHOR, initials=COMMENT_INITIALS)
+
+
+def _plan_cell(v: FieldValue, text: str, cell: _Cell, issue: Callable[[str], None]) -> _Plan | None:
+    if not _writable(cell):
+        if text:
+            issue("target cell has prefilled content; not written")
+        return None
+    return _Plan(writes=[(cell, text)] if text else [], shade=[cell])
+
+
+def _plan_choice(
     fd: FieldDef,
     v: FieldValue,
     text: str,
     cells: list[_Cell],
+    marker_cells: list[_Cell],
     issue: Callable[[str], None],
-) -> tuple[bool, Run | None, list[_Cell]]:
+) -> _Plan | None:
     m = _LOC_RE.fullmatch(fd.location)
     if not m:
         issue("unsupported choice location")
-        return False, None, []
+        return None
     table = cast(Table, cells[0]._parent)
-    row = int(m[2]) - 1
     c1 = int(m[3]) - 1
     header = [_cell_text(c) for c in table.rows[0].cells]
-    row_cells = list(table.rows[row].cells)
     choice = (v.value or "").strip().lower()
     if v.status in (Status.EXTRACTED, Status.SUGGESTED, Status.PROFILE) and choice:
+        if any(not _writable(c) for c in cells):
+            issue("choice cells already contain an answer; not written")
+            return None
+        if marker_cells or any(_cell_text(c) for c in cells):
+            issue(
+                f"original VTA/VTC marker requests advice or confirmation; proposed choice "
+                f"'{v.value}' ({v.status.value}) left as an open issue, marker preserved"
+            )
+            return _Plan(note=f"proposed choice not written: {v.value}", withheld=True)
         for offset, cell in enumerate(cells):
             if header[c1 + offset].lower() == choice:
-                run = _put(cell, "X")
-                if run is None:
-                    issue("choice cell has prefilled content; not written")
-                    return False, None, [cell]
-                return True, run, [cell]
+                return _Plan(writes=[(cell, "X")], shade=[cell])
         issue("value matches no choice column; not written")
-        return False, None, []
+        return None
+    row_cells = list(table.rows[int(m[2]) - 1].cells)
     comment_idx = next(
         (i for i, h in enumerate(header) if any(w in h.lower() for w in _COMMENT_WORDS)), None
     )
     if comment_idx is None or not text:
-        return False, None, []
-    run = _put(row_cells[comment_idx], text) if not _cell_text(row_cells[comment_idx]) else None
-    return run is not None, run, [row_cells[comment_idx]]
+        return _Plan()
+    target = row_cells[comment_idx]
+    if _cell_text(target):
+        if _is_marker(_cell_text(target)):
+            return _Plan(shade=[target])
+        issue("comment cell has prefilled content; not written")
+        return None
+    return _Plan(writes=[(target, text)], shade=[target])
 
 
-def _fill_row(
-    v: FieldValue,
-    text: str,
-    cells: list[_Cell],
-    issue: Callable[[str], None],
-) -> tuple[bool, Run | None, list[_Cell]]:
-    if not text:
-        return False, None, list(cells)
-    if v.status in _PLACEHOLDERS and not v.value:
-        return False, None, list(cells)
+def _plan_row(
+    v: FieldValue, text: str, cells: list[_Cell], issue: Callable[[str], None]
+) -> _Plan | None:
+    free = [c for c in cells if _writable(c)]
+    if not text or (v.status in _PLACEHOLDERS and not v.value):
+        return _Plan(shade=free)
     parts = text.split(ROW_SEPARATOR)
     if len(parts) != len(cells):
         issue(f"row has {len(cells)} columns but value has {len(parts)} tab-separated segments")
-        return False, None, []
-    first: Run | None = None
-    for cell, part in zip(cells, parts, strict=True):
-        if not part:
-            continue
-        run = _put(cell, part)
-        if run is None:
-            issue("row cell has prefilled content; not written")
-            return False, None, []
-        first = first or run
-    return first is not None, first, list(cells)
+        return None
+    if any(p and not _writable(c) for c, p in zip(cells, parts, strict=True)):
+        issue("row cell has prefilled content; whole row not written")
+        return None
+    writes = [(c, p) for c, p in zip(cells, parts, strict=True) if p]
+    return _Plan(writes=writes, shade=free)
 
 
 # --- appendix -----------------------------------------------------------------------------

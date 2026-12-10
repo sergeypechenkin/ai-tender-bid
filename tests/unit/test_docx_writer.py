@@ -1,5 +1,7 @@
+import hashlib
 import io
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 from xml.etree import ElementTree as etree
@@ -109,7 +111,7 @@ def test_status_colours_comments_and_appendix(parsed: DocxFormParse) -> None:
     assert any("no value supplied" in c.text for r in last_tables[2].rows for c in r.cells)
 
 
-def test_original_marker_is_preserved_when_suggesting(parsed: DocxFormParse) -> None:
+def test_marker_withholds_suggested_choice(parsed: DocxFormParse) -> None:
     fid = _id(parsed, "table2/row5/col2:3")
     suggestion = FieldValue(
         field_id=fid,
@@ -117,13 +119,64 @@ def test_original_marker_is_preserved_when_suggesting(parsed: DocxFormParse) -> 
         status=Status.SUGGESTED,
         catalog_reference=CatalogReference(document="catalog.xlsx", locator="Sheet1!B4"),
     )
-    _, out = _fill(parsed, [suggestion])
-    yes, no = cells(out, "table2/row5/col2:3")
-    assert (yes.text, no.text) == ("X", "")
+    result = write_docx_form(FIXTURE, parsed, [suggestion])
+    out = Document(io.BytesIO(result.content))
+    assert [c.text for c in cells(out, "table2/row5/col2:3")] == ["", ""]
     marker = cells(out, "table2/row5/col4")[0]
     assert marker.text == "VTA"
-    assert _shading(marker) == STATUS_COLOURS[Status.SUGGESTED]
-    assert any("catalog.xlsx" in c.text and "Sheet1!B4" in c.text for c in out.comments)
+    assert _shading(marker) == STATUS_COLOURS[Status.VTA]
+    assert any("catalog.xlsx" in c.text and "proposed choice" in c.text for c in out.comments)
+    assert any("proposed choice 'Yes'" in i.message for i in result.issues)
+    assert fid not in result.written
+
+
+def _modified(
+    parsed: DocxFormParse, edit: Callable[[DocxDocument], None]
+) -> tuple[bytes, DocxFormParse]:
+    doc = Document(str(FIXTURE))
+    edit(doc)
+    buf = io.BytesIO()
+    doc.save(buf)
+    data = buf.getvalue()
+    schema = parsed.schema.model_copy(update={"template_hash": hashlib.sha256(data).hexdigest()})
+    return data, DocxFormParse(schema=schema, markers=parsed.markers, skipped=parsed.skipped)
+
+
+def test_existing_choice_answer_refuses_whole_field(parsed: DocxFormParse) -> None:
+    data, p = _modified(parsed, lambda d: d.tables[1].cell(1, 2).paragraphs[0].add_run("X"))
+    fid = _id(p, "table2/row2/col2:3")
+    value = _extracted(fid, "Yes")
+    result = write_docx_form(data, p, [value])
+    out = Document(io.BytesIO(result.content))
+    assert [c.text for c in cells(out, "table2/row2/col2:3")] == ["", "X"]
+    assert all(_shading(c) is None for c in cells(out, "table2/row2/col2:3"))
+    assert not list(out.comments)
+    assert any("already contain an answer" in i.message for i in result.issues)
+
+
+def test_row_with_prefilled_cell_is_written_atomically(parsed: DocxFormParse) -> None:
+    data, p = _modified(parsed, lambda d: d.tables[3].cell(1, 2).paragraphs[0].add_run("Pre"))
+    fid = _id(p, "table4/row2/col1:4")
+    result = write_docx_form(data, p, [_extracted(fid, "1\t2\t3\t4")])
+    out = Document(io.BytesIO(result.content))
+    assert [c.text for c in out.tables[3].rows[1].cells] == ["", "", "Pre", ""]
+    assert all(_shading(c) is None for c in out.tables[3].rows[1].cells)
+    assert not list(out.comments)
+    assert fid not in result.written
+    assert any("whole row not written" in i.message for i in result.issues)
+
+
+def test_unit_mismatch_is_not_written_or_converted(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table3/row2/col2")
+    result = write_docx_form(
+        FIXTURE, parsed, [_extracted(fid, "84").model_copy(update={"unit": "days"})]
+    )
+    out = Document(io.BytesIO(result.content))
+    assert cells(out, "table3/row2/col2")[0].text == ""
+    assert any("unit mismatch" in i.message and "84 days" in i.message for i in result.issues)
+    matching = _extracted(fid, "12").model_copy(update={"unit": "weeks"})
+    out = Document(io.BytesIO(write_docx_form(FIXTURE, parsed, [matching]).content))
+    assert cells(out, "table3/row2/col2")[0].text == "12"
 
 
 def test_marker_cell_text_is_appended_not_replaced(parsed: DocxFormParse) -> None:
