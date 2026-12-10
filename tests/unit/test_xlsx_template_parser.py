@@ -250,3 +250,32 @@ def test_independent_tables_with_equal_keys_get_distinct_item_identities() -> No
 def test_single_table_keys_stay_plain() -> None:
     parsed = parse_xlsx_template(PACKAGE_A / "template" / "quote_template.xlsx", "tpl-a")
     assert [i.key for i in parsed.schema.line_items] == ["PSV-101", "PSV-102", "PSV-103"]
+
+
+def test_oversized_sheets_are_rejected_not_truncated() -> None:
+    from src.templates.xlsx_parser import MAX_COLS, MAX_ROWS
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"], ws["B1"] = "Tag", "Value"
+    ws[f"A{MAX_ROWS + 1}"] = "Late field"
+    with pytest.raises(TemplateParseError, match="rows"):
+        parse_xlsx_template(_to_bytes(wb), "tall")
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.cell(row=1, column=MAX_COLS + 1, value="Far field")
+    with pytest.raises(TemplateParseError, match="columns"):
+        parse_xlsx_template(_to_bytes(wb), "wide")
+
+
+def test_huge_merged_range_is_rejected() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = "Title"
+    ws.merge_cells("A1:Z5000")
+    with pytest.raises(TemplateParseError):
+        parse_xlsx_template(_to_bytes(wb), "merge")

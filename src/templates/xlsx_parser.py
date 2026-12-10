@@ -311,13 +311,23 @@ class _SheetParser:
     def __init__(self, ws: Worksheet, builder: _Builder) -> None:
         self.ws = ws
         self.b = builder
-        self.max_row = min(ws.max_row or 0, MAX_ROWS)
-        self.max_col = min(ws.max_column or 0, MAX_COLS)
+        self.max_row = ws.max_row or 0
+        self.max_col = ws.max_column or 0
+        if self.max_row > MAX_ROWS or self.max_col > MAX_COLS:
+            raise TemplateParseError(
+                f"sheet {ws.title!r} spans {self.max_row} rows x {self.max_col} columns, "
+                f"beyond the supported {MAX_ROWS} rows x {MAX_COLS} columns"
+            )
         self.merge_top: dict[
             tuple[int, int], tuple[int, int]
         ] = {}  # top-left -> (max_col, max_row)
         self.merge_inner: set[tuple[int, int]] = set()
         for rng in ws.merged_cells.ranges:
+            if rng.max_row > MAX_ROWS or rng.max_col > MAX_COLS:
+                raise TemplateParseError(
+                    f"sheet {ws.title!r} has merged range {rng.coord} beyond the supported "
+                    f"{MAX_ROWS} rows x {MAX_COLS} columns"
+                )
             self.merge_top[(rng.min_row, rng.min_col)] = (rng.max_col, rng.max_row)
             for r in range(rng.min_row, rng.max_row + 1):
                 for c in range(rng.min_col, rng.max_col + 1):
