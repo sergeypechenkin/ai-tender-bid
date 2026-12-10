@@ -48,7 +48,7 @@ COMMENT_AUTHOR = "Tender Response Assistant"
 COMMENT_INITIALS = "TRA"
 ROW_SEPARATOR = "\t"
 
-_MARKER_RE = re.compile(r"^(VTA|VTC)\b", re.IGNORECASE)
+_MARKER_RE = re.compile(r"(VTA|VTC)", re.IGNORECASE)
 _COMMENT_WORDS = ("comment", "remark", "note", "justification", "explanation")
 _LOC_RE = re.compile(r"table(\d+)/row(\d+)(?::\d+)?/col(\d+)(?::(\d+))?")
 _PLACEHOLDERS = {
@@ -236,7 +236,11 @@ def _cell_text(cell: _Cell) -> str:
 
 
 def _is_marker(text: str) -> bool:
-    return bool(_MARKER_RE.match(text.strip()))
+    return bool(_MARKER_RE.fullmatch(text.strip()))
+
+
+def _marker_status(cell: _Cell) -> Status:
+    return Status.VTC if _cell_text(cell).upper() == "VTC" else Status.VTA
 
 
 def _writable(cell: _Cell) -> bool:
@@ -260,8 +264,13 @@ def _anchor_run(cell: _Cell) -> Run | None:
     return None
 
 
+# Explicit aliases only; any other difference (e.g. ms vs m) is a mismatch.
+_UNIT_ALIASES = {"week": "weeks", "day": "days", "month": "months", "year": "years"}
+
+
 def _norm_unit(unit: str) -> str:
-    return unit.strip().lower().removesuffix("s")
+    u = unit.strip().lower()
+    return _UNIT_ALIASES.get(u, u)
 
 
 @dataclass
@@ -271,7 +280,7 @@ class _Plan:
     writes: list[tuple[_Cell, str]] = field(default_factory=list)
     shade: list[_Cell] = field(default_factory=list)
     note: str | None = None  # extra comment text, e.g. a proposed value that was not written
-    withheld: bool = False  # an original VTA/VTC marker stands; shade as open
+    withheld: bool = False  # an original marker stands; shade it with its own VTA/VTC status
 
 
 def _fill(
@@ -297,7 +306,7 @@ def _fill(
     for loc in marker_locs:
         found = resolve_location(doc, loc)
         if isinstance(found, list):
-            marker_cells.extend(found)
+            marker_cells.extend(c for c in found if _is_marker(_cell_text(c)))
 
     if isinstance(target, Paragraph):
         if text and target.text.strip():
@@ -323,10 +332,9 @@ def _fill(
     runs = [_put(cell, t) for cell, t in plan.writes]
     comment_on = runs[0] if runs else None
     marker_ids = {id(c._tc) for c in marker_cells}
-    shade_status = Status.VTA if plan.withheld else v.status
     for cell in {id(c._tc): c for c in [*plan.shade, *marker_cells]}.values():
         is_marker = id(cell._tc) in marker_ids
-        _shade_cell(cell, shade_status if is_marker else v.status)
+        _shade_cell(cell, _marker_status(cell) if is_marker and plan.withheld else v.status)
         if comment_on is None and is_marker:
             comment_on = _anchor_run(cell)
     _comment(doc, comment_on, v, plan.note)
@@ -370,8 +378,9 @@ def _plan_choice(
             issue("choice cells already contain an answer; not written")
             return None
         if marker_cells or any(_cell_text(c) for c in cells):
+            kinds = "/".join(sorted({_marker_status(c).value.upper() for c in marker_cells}))
             issue(
-                f"original VTA/VTC marker requests advice or confirmation; proposed choice "
+                f"original {kinds} marker requests advice or confirmation; proposed choice "
                 f"'{v.value}' ({v.status.value}) left as an open issue, marker preserved"
             )
             return _Plan(note=f"proposed choice not written: {v.value}", withheld=True)

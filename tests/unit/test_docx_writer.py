@@ -179,6 +179,52 @@ def test_unit_mismatch_is_not_written_or_converted(parsed: DocxFormParse) -> Non
     assert cells(out, "table3/row2/col2")[0].text == "12"
 
 
+def test_vtc_marker_withholds_choice_and_is_reported_as_vtc(parsed: DocxFormParse) -> None:
+    def to_vtc(d: DocxDocument) -> None:
+        cell = d.tables[1].cell(4, 3)
+        cell.paragraphs[0].runs[0].text = "VTC"
+
+    data, p = _modified(parsed, to_vtc)
+    fid = _id(p, "table2/row5/col2:3")
+    result = write_docx_form(data, p, [_extracted(fid, "Yes")])
+    out = Document(io.BytesIO(result.content))
+    marker = cells(out, "table2/row5/col4")[0]
+    assert marker.text == "VTC"
+    assert _shading(marker) == STATUS_COLOURS[Status.VTC]
+    assert [c.text for c in cells(out, "table2/row5/col2:3")] == ["", ""]
+    assert any("original VTC marker" in i.message for i in result.issues)
+    assert not any("VTA" in i.message for i in result.issues)
+
+
+def test_marker_with_extra_text_is_prefilled_content(parsed: DocxFormParse) -> None:
+    def prefill(d: DocxDocument) -> None:
+        d.tables[1].cell(4, 3).paragraphs[0].runs[0].text = "VTA REF-123"
+
+    data, p = _modified(parsed, prefill)
+    fid = _id(p, "table2/row5/col2:3")
+    summary = FieldValue(field_id=fid, status=Status.NOT_SPECIFIED, value="n/a")
+    result = write_docx_form(data, p, [summary])
+    out = Document(io.BytesIO(result.content))
+    assert cells(out, "table2/row5/col4")[0].text == "VTA REF-123"
+    assert _shading(cells(out, "table2/row5/col4")[0]) is None
+    assert not list(out.comments)
+    assert any("prefilled" in i.message for i in result.issues)
+
+
+def test_unit_ms_is_not_m(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table3/row2/col2")
+    p = parsed.schema.model_copy(deep=True)
+    for f in p.fields:
+        if f.field_id == fid:
+            f.unit_hint = "m"
+    patched = DocxFormParse(schema=p, markers=parsed.markers, skipped=parsed.skipped)
+    value = _extracted(fid, "5").model_copy(update={"unit": "ms"})
+    result = write_docx_form(FIXTURE, patched, [value])
+    out = Document(io.BytesIO(result.content))
+    assert cells(out, "table3/row2/col2")[0].text == ""
+    assert any("unit mismatch" in i.message for i in result.issues)
+
+
 def test_marker_cell_text_is_appended_not_replaced(parsed: DocxFormParse) -> None:
     fid = _id(parsed, "table2/row5/col2:3")
     vta = FieldValue(field_id=fid, status=Status.VTA)
