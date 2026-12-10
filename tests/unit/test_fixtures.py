@@ -8,12 +8,12 @@ import re
 from pathlib import Path
 from typing import Any
 
-import pymupdf
 import pytest
 import yaml
 from docx import Document
 from docx.document import Document as DocxDocument
 from openpyxl import load_workbook
+from pypdf import PdfReader
 
 from src.shared.profile import PROFILE_ATTRIBUTES, parse_profile
 from src.shared.schemas import (
@@ -40,8 +40,7 @@ def _load(package: str) -> dict[str, Any]:
 
 
 def _pdf_page(path: Path, page: int) -> str:
-    with pymupdf.open(path) as doc:  # type: ignore[no-untyped-call]
-        return _norm(doc[page - 1].get_text())
+    return _norm(PdfReader(path).pages[page - 1].extract_text())
 
 
 def _locate(path: Path, page: int | None, locator: str | None) -> str:
@@ -164,9 +163,9 @@ def test_package_a_seeded_scenarios() -> None:
         assert _sha(root / dup["file"]) == _sha(root / dup["duplicate_of"])
     assert _sha(root / "sources/rfq_a_rev_a.pdf") != _sha(root / "sources/rfq_a_rev_b.pdf")
     scan = root / "sources/datasheet_addendum_scan.pdf"
-    with pymupdf.open(scan) as doc:  # type: ignore[no-untyped-call]
-        assert doc[0].get_text().strip() == ""
-        assert doc[0].get_images()
+    scan_page = PdfReader(scan).pages[0]
+    assert scan_page.extract_text().strip() == ""
+    assert scan_page.images
     injection = expected["adversarial"]["injections"][0]
     assert injection["text"] in _locate(root / injection["file"], None, injection["locator"])
     assert not any(f.get("source_document") == injection["file"] for f in expected["fields"])

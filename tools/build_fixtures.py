@@ -7,17 +7,17 @@ committed, so this script only needs to run when the fixture text below changes.
 
 from __future__ import annotations
 
-import io
 from pathlib import Path
 from typing import Any
 
-import pymupdf
 from docx import Document
 from openpyxl import Workbook
 from openpyxl.styles import Font
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
 ROOT = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
@@ -81,12 +81,9 @@ def _scanned_page(path: Path) -> None:
     draw.text((60, 80), "Datasheet addendum for PSV-103", fill=0, font=font)
     draw.text((60, 200), "Fluid: Saturated steam", fill=0, font=font)
     draw.text((60, 320), "Operating temperature: 180 C", fill=0, font=font)
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    doc = pymupdf.open()
-    page = doc.new_page(width=595, height=340)
-    page.insert_image(page.rect, stream=buffer.getvalue())
-    doc.save(str(path))
+    pdf = canvas.Canvas(str(path), pagesize=(595, 340), invariant=1)
+    pdf.drawImage(ImageReader(image), 0, 0, width=595, height=340)
+    pdf.save()
 
 
 def _general_notes(path: Path) -> None:
