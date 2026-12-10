@@ -1,0 +1,167 @@
+import io
+import zipfile
+from pathlib import Path
+from typing import cast
+from xml.etree import ElementTree as etree
+
+import pytest
+from docx import Document
+from docx.document import Document as DocxDocument
+from docx.table import _Cell
+
+from src.shared.schemas import STATUS_COLOURS, Candidate, CatalogReference, FieldValue, Status
+from src.templates.docx_parser import DocxFormParse, parse_docx_form, resolve_location
+from src.writers.docx_writer import APPENDIX_TITLE, DocxWriteError, write_docx_form
+
+FIXTURE = (
+    Path(__file__).parents[1] / "fixtures" / "package_b_docx_form" / "template" / "bid_form.docx"
+)
+W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+@pytest.fixture(scope="module")
+def parsed() -> DocxFormParse:
+    return parse_docx_form(FIXTURE, "tpl-1")
+
+
+def _id(parsed: DocxFormParse, location: str) -> str:
+    return next(f.field_id for f in parsed.schema.fields if f.location == location)
+
+
+def _extracted(fid: str, value: str) -> FieldValue:
+    return FieldValue(
+        field_id=fid,
+        value=value,
+        status=Status.EXTRACTED,
+        source_document="rfq.pdf",
+        page=3,
+        quote=f"quote {value}",
+        quote_verified=True,
+    )
+
+
+def _fill(parsed: DocxFormParse, values: list[FieldValue]) -> tuple[bytes, DocxDocument]:
+    result = write_docx_form(FIXTURE, parsed, values)
+    return result.content, Document(io.BytesIO(result.content))
+
+
+def cells(doc: DocxDocument, location: str) -> list[_Cell]:
+    return cast(list[_Cell], resolve_location(doc, location))
+
+
+def _shading(cell: _Cell) -> str | None:
+    shd = cell._tc.tcPr.find(f"{W}shd") if cell._tc.tcPr is not None else None
+    return None if shd is None else shd.get(f"{W}fill")
+
+
+def test_round_trip_preserves_structure_and_labels(parsed: DocxFormParse) -> None:
+    values = [
+        _extracted(_id(parsed, "table1/row1/col2"), "Acme Valves"),
+        _extracted(_id(parsed, "table3/row2/col2"), "12"),
+    ]
+    content, out = _fill(parsed, values)
+    orig = Document(str(FIXTURE))
+    assert len(out.tables) == len(orig.tables) + 3  # legend, sources and issues appendix tables
+    for t_o, t_n in zip(orig.tables, out.tables, strict=False):
+        assert [r.cells[0].text for r in t_o.rows] == [r.cells[0].text for r in t_n.rows][
+            : len(t_o.rows)
+        ]
+        assert len(t_n.rows) == len(t_o.rows) and len(t_n.columns) == len(t_o.columns)
+    assert [p.text for p in orig.paragraphs] == [
+        p.text for p in out.paragraphs[: len(orig.paragraphs)]
+    ]
+    assert cells(out, "table1/row1/col2")[0].text == "Acme Valves"
+    assert cells(out, "table3/row2/col2")[0].text == "12"
+    # second reader: raw XML parts are well-formed and the original body order is kept
+    with zipfile.ZipFile(io.BytesIO(content)) as z:
+        assert z.testzip() is None
+        body = etree.fromstring(z.read("word/document.xml")).find(f"{W}body")
+        assert body is not None
+        tags = [el.tag.removeprefix(W) for el in body][:8]
+        assert tags == ["p", "tbl", "p", "tbl", "p", "tbl", "p", "tbl"]
+        assert b"w:comment " in z.read("word/comments.xml")
+
+
+def test_status_colours_comments_and_appendix(parsed: DocxFormParse) -> None:
+    name = _id(parsed, "table1/row1/col2")
+    email = _id(parsed, "table1/row3/col2")
+    delivery = _id(parsed, "table3/row3/col2")
+    values = [
+        _extracted(name, "Acme Valves"),
+        FieldValue(
+            field_id=email,
+            value="sales@example.test",
+            status=Status.PROFILE,
+            profile_reference="profile.contact_email",
+        ),
+        FieldValue(field_id=delivery, status=Status.NOT_SPECIFIED),
+    ]
+    _, out = _fill(parsed, values)
+    assert _shading(cells(out, "table1/row1/col2")[0]) == STATUS_COLOURS[Status.EXTRACTED]
+    assert _shading(cells(out, "table1/row3/col2")[0]) == STATUS_COLOURS[Status.PROFILE]
+    assert cells(out, "table3/row3/col2")[0].text == "[Not specified]"
+    texts = [c.text for c in out.comments]
+    assert any('Quote: "quote Acme Valves"' in t and "page 3" in t for t in texts)
+    assert any("profile.contact_email" in t for t in texts)
+    last_tables = out.tables[-3:]
+    assert any(p.text == APPENDIX_TITLE for p in out.paragraphs)
+    assert any("profile.contact_email" in c.text for r in last_tables[1].rows for c in r.cells)
+    assert any("no value supplied" in c.text for r in last_tables[2].rows for c in r.cells)
+
+
+def test_original_marker_is_preserved_when_suggesting(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table2/row5/col2:3")
+    suggestion = FieldValue(
+        field_id=fid,
+        value="Yes",
+        status=Status.SUGGESTED,
+        catalog_reference=CatalogReference(document="catalog.xlsx", locator="Sheet1!B4"),
+    )
+    _, out = _fill(parsed, [suggestion])
+    yes, no = cells(out, "table2/row5/col2:3")
+    assert (yes.text, no.text) == ("X", "")
+    marker = cells(out, "table2/row5/col4")[0]
+    assert marker.text == "VTA"
+    assert _shading(marker) == STATUS_COLOURS[Status.SUGGESTED]
+    assert any("catalog.xlsx" in c.text and "Sheet1!B4" in c.text for c in out.comments)
+
+
+def test_marker_cell_text_is_appended_not_replaced(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table2/row5/col2:3")
+    vta = FieldValue(field_id=fid, status=Status.VTA)
+    _, out = _fill(parsed, [vta])
+    assert cells(out, "table2/row5/col4")[0].text == "VTA"
+    assert _shading(cells(out, "table2/row5/col4")[0]) == STATUS_COLOURS[Status.VTA]
+
+
+def test_conflict_lists_all_candidates_and_blank_row_split(parsed: DocxFormParse) -> None:
+    cand = [
+        Candidate(value="10", source_document="rev0.docx", locator="s1", revision="0"),
+        Candidate(value="12", source_document="rev1.docx", locator="s2", revision="1"),
+    ]
+    conflict = FieldValue(
+        field_id=_id(parsed, "table3/row2/col2"), status=Status.CONFLICT, candidates=cand
+    )
+    row = _extracted(_id(parsed, "table4/row2/col1:4"), "1\t4.2\tNo fire-safe\tAs offered")
+    bad = _extracted(_id(parsed, "table4/row3/col1:4"), "only one")
+    result = write_docx_form(FIXTURE, parsed, [conflict, row, bad])
+    out = Document(io.BytesIO(result.content))
+    assert [c.text for c in out.tables[3].rows[1].cells] == [
+        "1",
+        "4.2",
+        "No fire-safe",
+        "As offered",
+    ]
+    assert [c.text for c in out.tables[3].rows[2].cells] == ["", "", "", ""]
+    assert any("rev0.docx" in c.text and "rev1.docx" in c.text for c in out.comments)
+    assert any("tab-separated" in i.message for i in result.issues)
+
+
+def test_rejects_wrong_template_unknown_and_duplicate(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table1/row1/col2")
+    with pytest.raises(DocxWriteError):
+        write_docx_form(FIXTURE.read_bytes() + b"x", parsed, [])
+    with pytest.raises(DocxWriteError):
+        write_docx_form(FIXTURE, parsed, [_extracted("nope", "1")])
+    with pytest.raises(DocxWriteError):
+        write_docx_form(FIXTURE, parsed, [_extracted(fid, "1"), _extracted(fid, "2")])
