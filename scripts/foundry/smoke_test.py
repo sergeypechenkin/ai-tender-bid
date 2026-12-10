@@ -55,7 +55,9 @@ def evaluate_control_plane(
         if sku != "DataZoneStandard":
             problems.append(f"deployment {name} is {sku}, expected DataZoneStandard")
         policy = deployment.get("properties", {}).get("raiPolicyName")
-        if name == embedding_name and policy:
+        # The service attaches its default policy to every deployment when none is requested, so
+        # only a policy other than that default indicates an explicit attachment.
+        if name == embedding_name and policy and policy != default_policy:
             problems.append(f"embedding deployment {name} has a text content filter ({policy})")
         if name != embedding_name and not policy:
             problems.append(f"text deployment {name} has no guardrail policy")
@@ -167,6 +169,7 @@ def main() -> int:
     parser.add_argument("--network-mode", choices=["public", "private"], default="public")
     parser.add_argument("--mode", choices=["all", "control-plane", "data-plane"], default="all")
     parser.add_argument("--location", default="swedencentral")
+    parser.add_argument("--default-policy", default="Microsoft.DefaultV2")
     parser.add_argument("--require-managed-identity", action="store_true")
     parser.add_argument("--expect-principal-id")
     parser.add_argument("--reasoning-deployment", default="reasoning")

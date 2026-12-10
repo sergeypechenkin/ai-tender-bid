@@ -233,3 +233,11 @@ def test_describe_deployments_emits_metadata_only() -> None:
         ]
     )[0]
     assert "m 1 DataZoneStandard capacity=50 state=Succeeded" in line
+
+
+def test_embedding_service_default_policy_is_not_a_violation() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding") == []
+    deployments[1]["properties"] = {"raiPolicyName": "custom"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding")
