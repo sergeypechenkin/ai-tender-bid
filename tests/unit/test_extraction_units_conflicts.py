@@ -85,6 +85,15 @@ def test_range_checks_never_approve_without_supplied_bounds() -> None:
     assert check_range("-2", "barg").outcome is RangeOutcome.UNVERIFIED  # no ambient reference
 
 
+def test_empty_bounds_are_unverified_and_inverted_bounds_rejected() -> None:
+    empty = {"pressure_gauge": Bounds()}
+    assert check_range("12.5", "barg", empty).outcome is RangeOutcome.UNVERIFIED
+    assert check_range("-5", "weeks", {"duration": Bounds()}).outcome is RangeOutcome.OUT_OF_RANGE
+    with pytest.raises(ValueError, match="invalid bounds"):
+        Bounds(minimum=Fraction(10), maximum=Fraction(1))
+    assert Bounds(minimum=Fraction(5), maximum=Fraction(5)).minimum == 5
+
+
 def test_range_checks_against_supplied_bounds() -> None:
     bounds = {"pressure_gauge": Bounds(minimum=Fraction(0), maximum=Fraction(100))}
     assert check_range("12.5", "barg", bounds).outcome is RangeOutcome.WITHIN_BOUNDS

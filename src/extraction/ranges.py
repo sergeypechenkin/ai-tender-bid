@@ -27,6 +27,10 @@ class Bounds:
     minimum: Fraction | None = None
     maximum: Fraction | None = None
 
+    def __post_init__(self) -> None:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("invalid bounds: minimum exceeds maximum")
+
 
 @dataclass(frozen=True)
 class RangeResult:
@@ -66,7 +70,7 @@ def check_range(
     if physical is not None and _outside(quantity.value, physical):
         return RangeResult(RangeOutcome.OUT_OF_RANGE, quantity, "physically impossible value")
     supplied = None if bounds is None else bounds.get(quantity.dimension)
-    if supplied is None:
+    if supplied is None or (supplied.minimum is None and supplied.maximum is None):
         return RangeResult(RangeOutcome.UNVERIFIED, quantity, "no bounds supplied")
     if _outside(quantity.value, supplied):
         return RangeResult(RangeOutcome.OUT_OF_RANGE, quantity, "outside supplied bounds")
