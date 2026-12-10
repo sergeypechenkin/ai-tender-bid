@@ -7,6 +7,7 @@ from xml.etree import ElementTree
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Border, Font, PatternFill, Side
 
 from src.shared.schemas import STATUS_COLOURS, Candidate, CatalogReference, FieldValue, Status
@@ -64,7 +65,8 @@ def _template() -> tuple[bytes, ParsedXlsxTemplate]:
         ws[f"C{r}"].border = BOX
     ws.column_dimensions["A"].width = 30
     ws.freeze_panes = "A2"
-    ws["B3"].comment = None
+    ws["B3"].comment = Comment("Contractor note", "C")
+    ws["B10"].comment = Comment("Prefill note", "C")
     other = wb.create_sheet("Notes")
     other["A1"] = "Keep"
     data = _bytes(wb)
@@ -224,28 +226,41 @@ def test_sources_sheet_lists_every_value_with_legend() -> None:
     assert by_loc["Quote!B11"]["Written to cell"] == "no"
 
 
-def test_prefilled_content_is_never_overwritten() -> None:
+def test_refused_cells_stay_completely_unchanged() -> None:
     template, parsed = _template()
-    # B5 (prefilled) is not a parsed field, so force a clash through a stale/foreign schema slot
-    parsed.slots[_fid(parsed, "Orifice")]["PSV-1"] = "B10"
-    value = FieldValue(
-        field_id=_fid(parsed, "Orifice"), line_item_key="PSV-1", value="K", status=Status.PROFILE,
-        profile_reference="p",
-    )  # fmt: skip
-    result = write_xlsx(template, parsed, [value])
-    q = load_workbook(io.BytesIO(result.content))["Quote"]
-    assert q["B10"].value == "J"
-    assert [i.location for i in result.issues] == ["Quote!B10"]
-    assert "not overwritten" in result.issues[0].message
+    orifice = _fid(parsed, "Orifice")
+    # force clashes with a prefilled cell (B10) and a formula cell (B14) via stale-looking slots
+    parsed.slots[orifice]["PSV-1"] = "B10"
+    parsed.slots[_fid(parsed, "Fluid")]["PSV-2"] = "B14"
+    values = [
+        FieldValue(field_id=orifice, line_item_key="PSV-1", value="K", status=Status.PROFILE,
+                   profile_reference="p"),
+        FieldValue(field_id=_fid(parsed, "Fluid"), line_item_key="PSV-2",
+                   status=Status.NOT_SPECIFIED),
+    ]  # fmt: skip
+    result = write_xlsx(template, parsed, values)
+    before = load_workbook(io.BytesIO(template))["Quote"]
+    after = load_workbook(io.BytesIO(result.content))["Quote"]
+    for ref in ("B10", "B14"):
+        assert after[ref].value == before[ref].value
+        assert after[ref].fill.start_color.rgb == before[ref].fill.start_color.rgb
+        assert (after[ref].comment.text if after[ref].comment else None) == (
+            before[ref].comment.text if before[ref].comment else None
+        )
+    assert after["B14"].value == "=SUM(B15:C15)"
+    assert sorted(i.location for i in result.issues) == ["Quote!B10", "Quote!B14"]
+    assert all("not overwritten" in i.message for i in result.issues)
+    rows = [
+        r
+        for r in load_workbook(io.BytesIO(result.content))[SOURCES_SHEET].iter_rows(
+            values_only=True
+        )
+    ]
+    assert sum(1 for r in rows if r[0] in ("Quote!B10", "Quote!B14") and r[6] == "no") == 2
 
 
 def test_existing_comment_is_kept_and_duplicates_or_unknown_slots_fail() -> None:
     template, parsed = _template()
-    wb = load_workbook(io.BytesIO(template))
-    from openpyxl.comments import Comment
-
-    wb["Quote"]["B3"].comment = Comment("Contractor note", "C")
-    template = _bytes(wb)
     one = _values(parsed)[0]
     q = load_workbook(io.BytesIO(write_xlsx(template, parsed, [one]).content))["Quote"]
     assert q["B3"].comment.text.startswith("Contractor note\n---\nStatus: extracted")
@@ -260,6 +275,79 @@ def test_existing_comment_is_kept_and_duplicates_or_unknown_slots_fail() -> None
         )
     with pytest.raises(XlsxWriteError, match="not a per-line-item"):
         write_xlsx(template, parsed, [one.model_copy(update={"line_item_key": "PSV-1"})])
+
+
+def test_stale_schema_for_a_different_workbook_is_rejected() -> None:
+    template, parsed = _template()
+    wb = load_workbook(io.BytesIO(template))
+    wb["Quote"]["A3"] = "Something else"  # same layout, different workbook
+    with pytest.raises(XlsxWriteError, match="hash mismatch"):
+        write_xlsx(_bytes(wb), parsed, _values(parsed)[:1])
+
+
+def test_unit_mismatch_is_reported_never_written_with_the_wrong_label() -> None:
+    template, parsed = _template()
+    pressure = _fid(parsed, "Set pressure (barg)")
+
+    def value(unit: str | None, key: str) -> FieldValue:
+        return FieldValue(
+            field_id=pressure, line_item_key=key, value="10", unit=unit, status=Status.EXTRACTED,
+            source_document="d.pdf", page=1, quote="10", quote_verified=True,
+        )  # fmt: skip
+
+    result = write_xlsx(template, parsed, [value("psig", "PSV-1"), value("BARG", "PSV-2")])
+    q = load_workbook(io.BytesIO(result.content))["Quote"]
+    assert q["B9"].value is None and q["B9"].comment is None  # untouched
+    assert [i.location for i in result.issues] == ["Quote!B9"]
+    assert "unit mismatch" in result.issues[0].message
+    assert q["C9"].value == 10  # same unit (case-insensitive) is written plain
+
+    unitless = write_xlsx(template, parsed, [value(None, "PSV-1")])
+    assert load_workbook(io.BytesIO(unitless.content))["Quote"]["B9"].value == 10
+    # a field without a unit hint keeps the unit visible in the cell
+    colour = FieldValue(field_id=_fid(parsed, "Colour"), line_item_key="ACC-1", value="5",
+                        unit="mm", status=Status.PROFILE, profile_reference="p")  # fmt: skip
+    out = write_xlsx(template, parsed, [colour])
+    assert load_workbook(io.BytesIO(out.content))["Quote"]["B18"].value == "5 mm"
+
+
+def test_marker_disagreement_is_reported_not_presented_as_original() -> None:
+    template, parsed = _template()
+    outlet = _fid(parsed, "Outlet size")  # PSV-1 cell holds VTA
+    vtc = FieldValue(field_id=outlet, line_item_key="PSV-1", status=Status.VTC)
+    vta = FieldValue(field_id=outlet, line_item_key="PSV-1", status=Status.VTA)
+    bad = write_xlsx(template, parsed, [vtc])
+    q = load_workbook(io.BytesIO(bad.content))["Quote"]
+    assert q["B11"].value == "VTA"
+    assert q["B11"].comment.text.startswith("Status: vta (original Contractor marker preserved)")
+    assert "Proposed status (not written): vtc" in q["B11"].comment.text
+    assert "Status: vtc" not in q["B11"].comment.text
+    assert (
+        "differs" not in bad.issues[0].message and "VTA marker preserved" in bad.issues[0].message
+    )
+
+    ok = write_xlsx(template, parsed, [vta])
+    assert ok.issues == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("12.5", 12.5),
+        ("15", 15),
+        ("-3", -3),
+        ("12345678901234567890", "12345678901234567890"),
+        ("0.1234567890123456789", "0.1234567890123456789"),
+        ("007", "007"),
+        ("1,5", "1,5"),
+    ],
+)
+def test_numbers_are_converted_only_when_exact(text: str, expected: object) -> None:
+    template, parsed = _template()
+    v = FieldValue(field_id=_fid(parsed, "Set pressure (barg)"), line_item_key="PSV-1",
+                   value=text, status=Status.PROFILE, profile_reference="p")  # fmt: skip
+    q = load_workbook(io.BytesIO(write_xlsx(template, parsed, [v]).content))["Quote"]
+    assert q["B9"].value == expected and type(q["B9"].value) is type(expected)
 
 
 def test_fixture_package_round_trip_opens_with_two_readers() -> None:

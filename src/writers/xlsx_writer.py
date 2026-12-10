@@ -8,9 +8,15 @@ Rules (see ``.github/instructions/forms.instructions.md``):
 
 * Rows, columns, sheets, formulas, merged cells and number formats are never touched. Only the
   target cell's value, fill and comment change; one ``Sources & Issues`` sheet is appended.
-* A target that already holds Contractor text or a formula is never overwritten.
-* A ``VTA``/``VTC`` marker in a target cell is always kept. Any other value proposed for it
-  (for example a catalog suggestion) is recorded in the cell comment and the sources sheet.
+* A target that already holds Contractor text or a formula is left completely unchanged (value,
+  style and comment); the refusal is reported in ``issues`` and on the sources sheet only.
+* A ``VTA``/``VTC`` marker in a target cell is always kept. Any other value or a differing
+  marker proposed for it is recorded in the cell comment (labelled as proposed, not original),
+  the sources sheet and ``issues``.
+* A value whose unit differs from the field's unit hint is not converted or written; the cell
+  stays unchanged and the mismatch is reported. Numbers are stored as numbers only when that is
+  exact (no float rounding of long or high-precision values); otherwise they stay text.
+* The workbook must match ``parsed.schema.template_hash``; otherwise ``XlsxWriteError``.
 * ``conflict`` and ``not_specified`` values leave the cell empty; ``vta``/``vtc`` write the
   marker only into an empty cell.
 * Every touched cell gets a fill from ``STATUS_COLOURS`` and a comment with status-appropriate
@@ -22,9 +28,11 @@ extension-based conditional formats may be dropped on save).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
@@ -81,6 +89,8 @@ def write_xlsx(
     except Exception as exc:
         raise TemplateParseError("not a readable XLSX workbook") from exc
 
+    if hashlib.sha256(template).hexdigest() != parsed.schema.template_hash:
+        raise XlsxWriteError("template does not match the parsed schema (hash mismatch)")
     defs = {f.field_id: f for f in parsed.schema.fields}
     targets = [(v, *_resolve(v, defs, parsed)) for v in values]
     seen: set[tuple[str, str]] = set()
@@ -95,7 +105,7 @@ def write_xlsx(
         if sheet not in wb.sheetnames:
             raise XlsxWriteError(f"sheet {sheet!r} not found in workbook")
         cell = wb[sheet][cell_ref]
-        written, issue = _fill_cell(cell, fdef, value)
+        written, issue, _ = _fill_cell(cell, fdef, value)
         location = f"{sheet}!{cell_ref}"
         if issue:
             issues.append(WriteIssue(location, value.field_id, value.line_item_key, issue))
@@ -153,53 +163,88 @@ def _marker(cell: Cell) -> str | None:
     return None
 
 
-def _display_value(fdef: FieldDef, value: FieldValue) -> str | int | float | None:
-    if value.value is None:
+def _number(text: str) -> int | float | None:
+    """A numeric cell value only when it represents ``text`` exactly; otherwise keep text."""
+    s = text.strip()
+    if not _NUMBER.fullmatch(s) or re.match(r"-?0\d", s):
         return None
+    if "." not in s:
+        n = int(s)
+        return n if abs(n) < 10**15 else None
+    f = float(s)
+    return f if Decimal(repr(f)) == Decimal(s) else None
+
+
+def _display_value(
+    fdef: FieldDef, value: FieldValue
+) -> tuple[str | int | float | None, str | None]:
+    """Return (cell value, problem). A unit that cannot be shown or matched is a problem."""
+    if value.value is None:
+        return None, None
     text = value.value
-    if value.unit and not fdef.unit_hint:
-        return f"{text} {value.unit}"
-    if fdef.expected_type is ExpectedType.NUMBER and _NUMBER.fullmatch(text.strip()):
-        number = float(text)
-        return int(number) if number.is_integer() and "." not in text else number
-    return text
+    if value.unit and fdef.unit_hint:
+        if value.unit.strip().lower() != fdef.unit_hint.strip().lower():
+            return None, (
+                f"unit mismatch: value is in {value.unit!r} but the field expects "
+                f"{fdef.unit_hint!r}; not written"
+            )
+    elif value.unit:
+        return f"{text} {value.unit}", None
+    if fdef.expected_type is ExpectedType.NUMBER:
+        number = _number(text)
+        if number is not None:
+            return number, None
+    return text, None
 
 
-def _fill_cell(cell: Cell, fdef: FieldDef, value: FieldValue) -> tuple[bool, str | None]:
-    """Write one value. Returns (value written to the cell, issue message)."""
+_REFUSED = "cell already holds Contractor content; not overwritten"
+
+
+def _fill_cell(cell: Cell, fdef: FieldDef, value: FieldValue) -> tuple[bool, str | None, bool]:
+    """Write one value. Returns (value written, issue message, cell touched).
+
+    A refused cell is left completely unchanged (value, style, comment).
+    """
     marker = _marker(cell)
     status = value.status
-    proposed = _display_value(fdef, value)
     written = False
     issue: str | None = None
 
-    if status in (Status.VTA, Status.VTC):
-        if marker:
-            issue = None
-        elif _is_empty(cell):
+    if marker:
+        lines_head = [f"Status: {marker.lower()} (original Contractor marker preserved)"]
+        if status.value.upper() != marker:
+            issue = (
+                f"{marker} marker preserved; incoming status {status.value} "
+                "was not written to the cell"
+            )
+            lines_head.append(f"Proposed status (not written): {status.value}")
+        fill_status = Status(marker.lower())
+    else:
+        if not _is_empty(cell):
+            return False, _REFUSED, False
+        if status in (Status.VTA, Status.VTC):
             _set_text(cell, (value.value or status.value).strip().upper())
             written = True
-        else:
-            issue = "cell already holds Contractor content; not overwritten"
-    elif status in (Status.CONFLICT, Status.NOT_SPECIFIED) or proposed is None:
-        if not _is_empty(cell) and not marker:
-            issue = "cell already holds Contractor content; not overwritten"
-    elif marker:
-        issue = f"{marker} marker preserved; proposed value recorded in comment only"
-    elif not _is_empty(cell):
-        issue = "cell already holds Contractor content; not overwritten"
-    elif isinstance(proposed, str):
-        _set_text(cell, proposed)
-        written = True
-    else:
-        cell.value = proposed
-        written = True
+        elif status not in (Status.CONFLICT, Status.NOT_SPECIFIED) and value.value is not None:
+            proposed, problem = _display_value(fdef, value)
+            if problem:
+                return False, problem, False
+            if isinstance(proposed, str):
+                _set_text(cell, proposed)
+            else:
+                cell.value = proposed
+            written = True
+        lines_head = []
+        fill_status = status
 
-    cell.fill = PatternFill(
-        "solid", start_color=STATUS_COLOURS[status], end_color=STATUS_COLOURS[status]
-    )
-    _set_comment(cell, _provenance_lines(fdef, value, issue))
-    return written, issue
+    colour = STATUS_COLOURS[fill_status]
+    cell.fill = PatternFill("solid", start_color=colour, end_color=colour)
+    lines = _provenance_lines(fdef, value, issue)
+    if lines_head:
+        # drop the incoming "Status:" line so it is never read as the original status
+        lines = [*lines_head, *lines[1:]]
+    _set_comment(cell, lines)
+    return written, issue, True
 
 
 def _provenance_lines(fdef: FieldDef, v: FieldValue, issue: str | None) -> list[str]:
