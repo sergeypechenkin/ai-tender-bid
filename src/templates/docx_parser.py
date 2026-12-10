@@ -5,6 +5,10 @@ Location convention (all indices 1-based, stable for a given file, never hard-co
 - ``tableN/rowR/colA:B``      a column range in one row (e.g. Yes/No choice cells)
 - ``tableN/rowR/colA:B``      also one field per blank row of free-form tables
 - ``paragraphN``              the Nth body-level paragraph (free-text answer block)
+A blank-row block (e.g. deviations) is represented as one field per row, never as a single
+row-range field: an expected range `tableN/rowA:B/colC:D` corresponds to the fields at
+`tableN/rowR/colC:D` for R in A..B. `resolve_location` still accepts range locations.
+Rows with prefilled non-marker content and no writable cell are listed in `DocxFormParse.skipped`.
 Tables and paragraphs are counted in document order among body-level elements only.
 
 The parser never modifies the document. Pre-filled marker text inside a fill position
@@ -62,10 +66,20 @@ class Marker:
     text: str
 
 
+@dataclass(frozen=True)
+class SkippedRow:
+    """A labelled row with no writable cell; its content is preserved, never overwritten."""
+
+    location: str
+    label: str
+    reason: str
+
+
 @dataclass
 class DocxFormParse:
     schema: FieldSchema
     markers: list[Marker] = field(default_factory=list)
+    skipped: list[SkippedRow] = field(default_factory=list)
 
 
 def parse_docx_form(source: bytes | str | Path, template_file_id: str) -> DocxFormParse:
@@ -155,6 +169,7 @@ class _Parser:
         self.sections: list[Section] = []
         self.fields: list[FieldDef] = []
         self.markers: list[Marker] = []
+        self.skipped: list[SkippedRow] = []
         self._ids: set[str] = set()
         self._section_ids: set[str] = set()
         self.template_file_id = template_file_id
@@ -190,7 +205,7 @@ class _Parser:
             line_items=line_items,
             fields=self.fields,
         )
-        return DocxFormParse(schema=schema, markers=self.markers)
+        return DocxFormParse(schema=schema, markers=self.markers, skipped=self.skipped)
 
     # --- helpers -----------------------------------------------------------------
 
@@ -240,7 +255,7 @@ class _Parser:
         first = [_text(c) for c in _row_cells(table, 0)]
         n_cols = len(first)
         has_header = (
-            n_cols >= 2
+            n_cols >= 3  # two-column tables are key/value; a prefilled row is reported as skipped
             and all(first)
             and not any(_is_marker(h) for h in first)
             and self._looks_like_header(table, first)
@@ -276,7 +291,15 @@ class _Parser:
         nxt = [_text(c) for c in _row_cells(table, 1)]
         return not all(nxt[1:]) or not any(nxt)
 
-    def _questionnaire(self, t_no, table, header, choice_cols, rows, section_id) -> None:
+    def _questionnaire(
+        self,
+        t_no: int,
+        table: Table,
+        header: list[str],
+        choice_cols: list[int],
+        rows: list[int],
+        section_id: str | None,
+    ) -> None:
         c1, c2 = choice_cols[0] + 1, choice_cols[-1] + 1
         comment_col = next((i for i, h in enumerate(header) if _is_comment(h)), None)
         for r in rows:
@@ -293,7 +316,9 @@ class _Parser:
                 cloc = f"table{t_no}/row{r + 1}/col{comment_col + 1}"
                 self._marker(fd.field_id, cloc, [cells[comment_col]])
 
-    def _free_rows(self, t_no, table, header, rows, section_id) -> None:
+    def _free_rows(
+        self, t_no: int, table: Table, header: list[str], rows: list[int], section_id: str | None
+    ) -> None:
         """One field per blank row so every row is addressable; rows are never added or removed."""
         title = self._table_label(t_no, section_id)
         for n, r in enumerate(rows, start=1):
@@ -307,7 +332,14 @@ class _Parser:
                 return s.title
         return f"Table {t_no}"
 
-    def _label_value(self, t_no, table, header, rows, section_id) -> None:
+    def _label_value(
+        self,
+        t_no: int,
+        table: Table,
+        header: list[str] | None,
+        rows: list[int],
+        section_id: str | None,
+    ) -> None:
         """Rows with a filled label cell followed by empty cells: one field per row."""
         for r in rows:
             cells = _row_cells(table, r)
@@ -317,6 +349,13 @@ class _Parser:
                 continue
             target = self._value_col(texts, header)
             if target is None:
+                self.skipped.append(
+                    SkippedRow(
+                        f"table{t_no}/row{r + 1}/col1:{len(texts)}",
+                        label,
+                        "no empty or VTA/VTC cell; row has prefilled content",
+                    )
+                )
                 continue
             etype, unit = ExpectedType.TEXT, None
             if header and header[target]:
