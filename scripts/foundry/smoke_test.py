@@ -2,7 +2,7 @@
 
 Verifies with Entra ID credentials only (no keys exist on the account):
   * control plane: local auth disabled, network mode, Data Zone Standard deployments, text guardrail
-    policy on text models and none on embeddings, metrics-only diagnostics (no log category);
+    policy on text models and no embeddings policy other than the service default (the default itself is\n    reported UNVERIFIED, not passed), metrics-only diagnostics (no log category);
   * data plane: structured output, image input and embeddings, using synthetic inputs.
 
 Output contains statuses, token counts and vector sizes only, never prompts or completions.
@@ -59,7 +59,7 @@ def evaluate_control_plane(
         # ARM metadata cannot tell an explicit default attachment from a service-inherited one, so
         # the default value is reported as unverified (see unverified_notes), not as a violation.
         if name == embedding_name and policy and policy != default_policy:
-            problems.append(f"embedding deployment {name} has a text content filter ({policy})")
+            problems.append(f"embedding deployment {name} has a non-default policy ({policy})")
         if name != embedding_name and not policy:
             problems.append(f"text deployment {name} has no guardrail policy")
     if diagnostic_categories:
