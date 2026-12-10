@@ -353,7 +353,7 @@ class _Parser:
                     SkippedRow(
                         f"table{t_no}/row{r + 1}/col1:{len(texts)}",
                         label,
-                        "no empty or VTA/VTC cell; row has prefilled content",
+                        "no unambiguous writable cell; row has prefilled content",
                     )
                 )
                 continue
@@ -376,6 +376,14 @@ class _Parser:
         Other prefilled text is never a write target. Comment columns are used last.
         """
         candidates = [i for i in range(1, len(texts)) if not texts[i] or _is_marker(texts[i])]
+        prefilled = [
+            i
+            for i in range(1, len(texts))
+            if texts[i] and not _is_marker(texts[i]) and not (header and _is_comment(header[i]))
+        ]
+        if prefilled:
+            # Structure cannot say whether the prefilled cell or an empty one is the answer.
+            return None
         if not candidates:
             return None
         if header:

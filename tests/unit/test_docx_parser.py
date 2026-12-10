@@ -164,3 +164,14 @@ def test_prefilled_rows_are_reported_not_silently_dropped() -> None:
         ("table1/row1/col1:2", "Contractor ref")
     ]
     assert "prefilled" in result.skipped[0].reason
+
+
+def test_ambiguous_unheaded_row_is_skipped_not_assigned_to_blank_neighbour() -> None:
+    def build(doc: DocxDocument) -> None:
+        t = doc.add_table(rows=2, cols=3)
+        t.cell(0, 0).text, t.cell(0, 1).text = "Contractor ref", "REF-123"
+        t.cell(1, 0).text = "Contact"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.label for f in result.schema.fields] == ["Contact"]
+    assert [s.label for s in result.skipped] == ["Contractor ref"]
