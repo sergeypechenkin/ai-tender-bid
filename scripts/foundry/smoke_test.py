@@ -3,7 +3,8 @@
 Verifies with Entra ID credentials only (no keys exist on the account):
   * control plane: local auth disabled, network mode, Data Zone Standard deployments, text guardrail
     policy on text models and no embeddings policy other than the service default
-    (the default itself is reported UNVERIFIED, not passed), metrics-only diagnostics (no log category);
+    (the default itself is reported UNVERIFIED, not passed),
+    metrics-only diagnostics (no log category);
   * data plane: structured output, image input and embeddings, using synthetic inputs.
 
 Output contains statuses, token counts and vector sizes only, never prompts or completions.
