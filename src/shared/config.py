@@ -57,6 +57,14 @@ class Settings(BaseSettings):
     search_index: str = "package-chunks"
     catalog_search_index: str = "catalog-chunks"
 
+    # Content extraction (ING-02): a page is sent to the vision fallback when OCR returns fewer
+    # characters than the minimum or a lower mean word confidence than the threshold.
+    # The vision fallback uses the small `classifier_deployment` model.
+    extract_min_page_chars: int = Field(default=20, ge=0)
+    extract_min_confidence: float = Field(default=0.5, ge=0, le=1)
+    extract_vision_max_pages: int = Field(default=20, ge=0)
+    extract_output_prefix: str = "extracted"
+
     # Manufacturer profile location only (never its contents). Unset blob = no profile.
     profile_container: str = "config"
     profile_blob: str | None = None
