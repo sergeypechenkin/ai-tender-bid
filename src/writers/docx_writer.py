@@ -3,7 +3,8 @@
 Inputs are the original bytes, the `DocxFormParse` of those bytes and `FieldValue` records keyed
 by ``field_id``. Rules:
 - Only empty fill positions (or ones holding an original VTA/VTC marker) are written. Existing
-  text is never replaced; an original marker stays and the new text is appended after it.
+  text is never replaced. An original marker stays the operative status: nothing is appended to
+  it, and incoming values for that position are reported as proposals (open issues).
 - Tables, rows, columns and styles are never added, removed or reordered. Status colour is cell
   (or paragraph) shading from ``STATUS_COLOURS``; provenance is a Word comment per written
   position plus a ``Sources & Issues`` appendix appended after the last original element.
@@ -333,9 +334,9 @@ def _fill(
     comment_on = runs[0] if runs else None
     marker_ids = {id(c._tc) for c in marker_cells}
     for cell in {id(c._tc): c for c in [*plan.shade, *marker_cells]}.values():
-        is_marker = id(cell._tc) in marker_ids
-        _shade_cell(cell, _marker_status(cell) if is_marker and plan.withheld else v.status)
-        if comment_on is None and is_marker:
+        keeps_marker = plan.withheld and _is_marker(_cell_text(cell))
+        _shade_cell(cell, _marker_status(cell) if keeps_marker else v.status)
+        if comment_on is None and (keeps_marker or id(cell._tc) in marker_ids):
             comment_on = _anchor_run(cell)
     _comment(doc, comment_on, v, plan.note)
     if runs:
@@ -349,11 +350,28 @@ def _comment(doc: DocxDocument, run: Run | None, v: FieldValue, note: str | None
     doc.add_comment(run, text=body, author=COMMENT_AUTHOR, initials=COMMENT_INITIALS)
 
 
+def _withhold(v: FieldValue, text: str, cells: list[_Cell], issue: Callable[[str], None]) -> _Plan:
+    """An original VTA/VTC marker stays the operative status; incoming values are proposals."""
+    kinds = {_marker_status(c) for c in cells}
+    if v.status in kinds and not v.value:
+        return _Plan(shade=cells, withheld=True)
+    label = "/".join(sorted(k.value.upper() for k in kinds))
+    issue(
+        f"original {label} marker stands; proposed {v.status.value} value '{text}' "
+        "not written, left as an open issue"
+    )
+    return _Plan(
+        shade=cells, withheld=True, note=f"proposed {v.status.value} value not written: {text}"
+    )
+
+
 def _plan_cell(v: FieldValue, text: str, cell: _Cell, issue: Callable[[str], None]) -> _Plan | None:
     if not _writable(cell):
         if text:
             issue("target cell has prefilled content; not written")
         return None
+    if text and _is_marker(_cell_text(cell)):
+        return _withhold(v, text, [cell], issue)
     return _Plan(writes=[(cell, text)] if text else [], shade=[cell])
 
 
@@ -398,7 +416,7 @@ def _plan_choice(
     target = row_cells[comment_idx]
     if _cell_text(target):
         if _is_marker(_cell_text(target)):
-            return _Plan(shade=[target])
+            return _withhold(v, text, [target], issue)
         issue("comment cell has prefilled content; not written")
         return None
     return _Plan(writes=[(target, text)], shade=[target])
@@ -417,6 +435,9 @@ def _plan_row(
     if any(p and not _writable(c) for c, p in zip(cells, parts, strict=True)):
         issue("row cell has prefilled content; whole row not written")
         return None
+    marked = [c for c, p in zip(cells, parts, strict=True) if p and _is_marker(_cell_text(c))]
+    if marked:
+        return _withhold(v, text.replace(ROW_SEPARATOR, " / "), marked, issue)
     writes = [(c, p) for c, p in zip(cells, parts, strict=True) if p]
     return _Plan(writes=writes, shade=free)
 

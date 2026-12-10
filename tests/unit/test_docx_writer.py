@@ -225,6 +225,59 @@ def test_unit_ms_is_not_m(parsed: DocxFormParse) -> None:
     assert any("unit mismatch" in i.message for i in result.issues)
 
 
+def _marked_cell(parsed: DocxFormParse, marker: str) -> tuple[bytes, DocxFormParse, str]:
+    def put(d: DocxDocument) -> None:
+        d.tables[0].cell(0, 1).paragraphs[0].add_run(marker)
+
+    data, p = _modified(parsed, put)
+    return data, p, _id(p, "table1/row1/col2")
+
+
+@pytest.mark.parametrize(
+    ("original", "incoming", "issue_expected"),
+    [
+        ("VTC", Status.VTA, True),
+        ("VTA", Status.VTC, True),
+        ("VTA", Status.VTA, False),
+        ("VTC", Status.VTC, False),
+    ],
+)
+def test_single_cell_marker_stays_operative(
+    parsed: DocxFormParse, original: str, incoming: Status, issue_expected: bool
+) -> None:
+    data, p, fid = _marked_cell(parsed, original)
+    result = write_docx_form(data, p, [FieldValue(field_id=fid, status=incoming)])
+    out = Document(io.BytesIO(result.content))
+    cell = cells(out, "table1/row1/col2")[0]
+    assert cell.text == original
+    assert _shading(cell) == STATUS_COLOURS[Status(original.lower())]
+    assert fid not in result.written
+    flagged = [i for i in result.issues if i.field_id == fid and "marker stands" in i.message]
+    assert bool(flagged) is issue_expected
+
+
+def test_single_cell_marker_turns_values_into_proposals(parsed: DocxFormParse) -> None:
+    data, p, fid = _marked_cell(parsed, "VTC")
+    suggestion = FieldValue(
+        field_id=fid,
+        value="Acme Valves",
+        status=Status.SUGGESTED,
+        catalog_reference=CatalogReference(document="catalog.xlsx", locator="Sheet1!B4"),
+    )
+    result = write_docx_form(data, p, [suggestion])
+    out = Document(io.BytesIO(result.content))
+    assert cells(out, "table1/row1/col2")[0].text == "VTC"
+    assert fid not in result.written
+    assert any("original VTC marker stands" in i.message for i in result.issues)
+    assert any("catalog.xlsx" in c.text and "proposed suggested" in c.text for c in out.comments)
+
+    data, p, fid = _marked_cell(parsed, "VTA")
+    result = write_docx_form(data, p, [_extracted(fid, "Acme Valves")])
+    out = Document(io.BytesIO(result.content))
+    assert cells(out, "table1/row1/col2")[0].text == "VTA"
+    assert any("quote Acme Valves" in c.text for c in out.comments)
+
+
 def test_marker_cell_text_is_appended_not_replaced(parsed: DocxFormParse) -> None:
     fid = _id(parsed, "table2/row5/col2:3")
     vta = FieldValue(field_id=fid, status=Status.VTA)
