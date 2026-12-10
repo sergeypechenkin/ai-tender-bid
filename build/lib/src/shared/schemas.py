@@ -1,0 +1,374 @@
+"""Core data contracts (docs/architecture.md section 7). Implement once, reuse everywhere.
+
+Every model carries ``schema_version`` and is JSON-serialisable. JSON Schemas are generated
+from these models into ``src/shared/json_schemas/`` (see ``schema_export``).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Annotated, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+SCHEMA_VERSION: Final = 1
+SchemaVersion = Literal[1]
+
+TBD: Final = "[TBD]"
+
+
+class ContractModel(BaseModel):
+    """Base for all contracts: strict fields (no silent extras) and an explicit version."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: SchemaVersion = SCHEMA_VERSION
+
+
+class Status(StrEnum):
+    EXTRACTED = "extracted"
+    SUGGESTED = "suggested"
+    PROFILE = "profile"
+    VTA = "vta"
+    VTC = "vtc"
+    NOT_SPECIFIED = "not_specified"
+    CONFLICT = "conflict"
+    MANUFACTURER_DECISION = "manufacturer_decision"
+
+
+# Single status-to-colour mapping (RRGGBB). Writers and UI legends must use this.
+STATUS_COLOURS: Final[dict[Status, str]] = {
+    Status.EXTRACTED: "C6EFCE",  # green
+    Status.SUGGESTED: "BDD7EE",  # blue
+    Status.PROFILE: "D9D9D9",  # grey
+    Status.VTA: "FFC000",  # amber
+    Status.VTC: "FFC000",  # amber
+    Status.NOT_SPECIFIED: "FFFF99",  # yellow
+    Status.CONFLICT: "FF9999",  # red
+    Status.MANUFACTURER_DECISION: "F4B183",  # orange
+}
+
+
+class FileRole(StrEnum):
+    SOURCE = "source"
+    TEMPLATE_TO_FILL = "template_to_fill"
+
+
+class JobStatus(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class ExpectedType(StrEnum):
+    TEXT = "text"
+    NUMBER = "number"
+    BOOLEAN = "boolean"
+    DATE = "date"
+    CHOICE = "choice"
+
+
+def _has_location(page: int | None, locator: str | None) -> bool:
+    return page is not None or bool(locator)
+
+
+# --- Package -----------------------------------------------------------------------------
+
+
+class PackageFile(ContractModel):
+    id: str
+    name: str
+    sha256: str
+    mime_type: str
+    role: FileRole = FileRole.SOURCE
+    doc_type: str | None = None
+    document_number: str | None = None
+    revision: str | None = None
+    revision_status: str | None = None
+    duplicate_of: str | None = None
+
+
+class Package(ContractModel):
+    id: str
+    name: str
+    uploaded_by: str
+    created_at: datetime
+    retention_until: datetime
+    files: list[PackageFile] = Field(default_factory=list)
+
+
+# --- Template field schema -----------------------------------------------------------------
+
+
+class Section(ContractModel):
+    section_id: str
+    title: str
+
+
+class LineItem(ContractModel):
+    key: str
+    label: str
+
+
+class FieldDef(ContractModel):
+    field_id: str
+    label: str
+    # Stable structural locator inside the template (e.g. sheet/cell or table/row/column).
+    location: str
+    expected_type: ExpectedType = ExpectedType.TEXT
+    unit_hint: str | None = None
+    synonyms: list[str] = Field(default_factory=list)
+    per_line_item: bool = False
+    section_id: str | None = None
+
+
+class FieldSchema(ContractModel):
+    template_file_id: str
+    template_hash: str
+    sections: list[Section] = Field(default_factory=list)
+    line_items: list[LineItem] = Field(default_factory=list)
+    fields: list[FieldDef] = Field(default_factory=list)
+
+
+# --- Field values with status-specific provenance ----------------------------------------------
+
+
+class CatalogReference(ContractModel):
+    document: str
+    page: int | None = None
+    locator: str | None = None
+
+    @model_validator(mode="after")
+    def _require_location(self) -> CatalogReference:
+        if not _has_location(self.page, self.locator):
+            raise ValueError("catalog reference needs a page or a structural locator")
+        return self
+
+
+class Candidate(ContractModel):
+    """One competing value for a `conflict`, with its own source."""
+
+    value: str
+    unit: str | None = None
+    source_document: str
+    page: int | None = None
+    locator: str | None = None
+    quote: str | None = None
+    revision: str | None = None
+
+    @model_validator(mode="after")
+    def _require_location(self) -> Candidate:
+        if not _has_location(self.page, self.locator):
+            raise ValueError("candidate needs a page or a structural locator")
+        return self
+
+
+class FieldValue(ContractModel):
+    """A value for one template field.
+
+    Provenance by status:
+    - ``extracted``: ``source_document``, ``quote`` verified verbatim (``quote_verified``), and
+      ``page`` or ``locator`` (structural location where pages do not apply).
+    - ``suggested``: ``catalog_reference`` (document and page/locator).
+    - ``profile``: ``profile_reference`` and a real (non-``[TBD]``) value.
+    - ``conflict``: at least two ``candidates``, each with its own source.
+    - ``vta``/``vtc``/``not_specified``/``manufacturer_decision``: no source required; never
+      invented.
+    """
+
+    field_id: str
+    line_item_key: str | None = None
+    value: str | None = None
+    unit: str | None = None
+    status: Status
+    source_document: str | None = None
+    page: int | None = None
+    locator: str | None = None
+    quote: str | None = None
+    quote_verified: bool = False
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    catalog_reference: CatalogReference | None = None
+    profile_reference: str | None = None
+    candidates: list[Candidate] = Field(default_factory=list)
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def _check_provenance(self) -> FieldValue:
+        status = self.status
+        if status is Status.EXTRACTED:
+            if not self.source_document or not _has_location(self.page, self.locator):
+                raise ValueError("extracted requires source_document and a page or locator")
+            if not self.quote or not self.quote_verified:
+                raise ValueError("extracted requires a verified verbatim quote")
+        elif status is Status.SUGGESTED:
+            if self.catalog_reference is None:
+                raise ValueError("suggested requires catalog_reference")
+        elif status is Status.PROFILE:
+            if not self.profile_reference:
+                raise ValueError("profile requires profile_reference")
+            if self.value is None or self.value == TBD:
+                raise ValueError(
+                    "profile requires a populated value; [TBD] is manufacturer_decision"
+                )
+        elif status is Status.CONFLICT:
+            if len(self.candidates) < 2:
+                raise ValueError("conflict requires at least two candidates")
+        if status is not Status.CONFLICT and self.candidates:
+            raise ValueError("candidates are only valid for conflict")
+        return self
+
+
+# --- Tender summary --------------------------------------------------------------------------
+
+
+class SummaryItem(ContractModel):
+    label: str
+    text: str
+    source_document: str
+    page: int | None = None
+    locator: str | None = None
+    quote: str | None = None
+
+    @model_validator(mode="after")
+    def _require_location(self) -> SummaryItem:
+        if not _has_location(self.page, self.locator):
+            raise ValueError("summary item needs a page or a structural locator")
+        return self
+
+
+class Risk(ContractModel):
+    title: str
+    description: str
+    severity: Literal["low", "medium", "high"]
+    source_document: str | None = None
+    page: int | None = None
+    locator: str | None = None
+    quote: str | None = None
+
+
+class Conflict(ContractModel):
+    label: str
+    candidates: list[Candidate] = Field(min_length=2)
+    # A latest-revision pick is only ever a labelled recommendation, never a resolution.
+    recommendation: str | None = None
+
+
+class TenderSummary(ContractModel):
+    key_dates: list[SummaryItem] = Field(default_factory=list)
+    validity: SummaryItem | None = None
+    guarantees: list[SummaryItem] = Field(default_factory=list)
+    tc_highlights: list[SummaryItem] = Field(default_factory=list)
+    liquidated_damages: list[SummaryItem] = Field(default_factory=list)
+    incoterms: SummaryItem | None = None
+    delivery: SummaryItem | None = None
+    sdrl_items: list[SummaryItem] = Field(default_factory=list)
+    vta_vtc: list[SummaryItem] = Field(default_factory=list)
+    risks: list[Risk] = Field(default_factory=list)
+    conflicts: list[Conflict] = Field(default_factory=list)
+    manufacturer_decisions: list[SummaryItem] = Field(default_factory=list)
+
+
+# --- Jobs ------------------------------------------------------------------------------------
+
+
+class TokenUsage(ContractModel):
+    deployment: str
+    prompt_version: str | None = None
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+
+
+class JobError(ContractModel):
+    step: str
+    message: str  # user-readable; never document content
+
+
+class Job(ContractModel):
+    job_id: str
+    package_id: str
+    status: JobStatus = JobStatus.QUEUED
+    current_step: str | None = None
+    completed_steps: list[str] = Field(default_factory=list)
+    progress_percent: int = Field(default=0, ge=0, le=100)
+    attempt: int = Field(default=1, ge=1)
+    cancel_requested: bool = False
+    timings: dict[str, float] = Field(default_factory=dict)  # step -> seconds
+    token_usage: list[TokenUsage] = Field(default_factory=list)
+    cost_estimate: float | None = Field(default=None, ge=0)
+    errors: list[JobError] = Field(default_factory=list)
+
+
+class JobMessage(ContractModel):
+    """Queue message: IDs only, never content."""
+
+    job_id: str
+    package_id: str
+
+
+# --- Manufacturer profile (architecture section 8) -------------------------------------------
+
+
+class ManufacturerProfile(ContractModel):
+    """Static company data. All fields are required so a malformed profile never defaults."""
+
+    legal_name: str
+    trading_name: str
+    registered_address: str
+    contact_name: str
+    contact_email: str
+    contact_phone: str
+    company_registration_no: str
+    vat_no: str
+    bank_details: str
+    quality_certifications: list[str]
+    country_of_origin: str
+    standard_payment_terms: str
+    standard_incoterms: str
+    standard_warranty: str
+    standard_quote_validity_days: Annotated[int, Field(strict=True, gt=0)] | Literal["[TBD]"]
+
+    @classmethod
+    def tbd(cls) -> ManufacturerProfile:
+        """Explicit placeholder profile used when no profile blob is configured."""
+        return cls(
+            legal_name=TBD,
+            trading_name=TBD,
+            registered_address=TBD,
+            contact_name=TBD,
+            contact_email=TBD,
+            contact_phone=TBD,
+            company_registration_no=TBD,
+            vat_no=TBD,
+            bank_details=TBD,
+            quality_certifications=[TBD],
+            country_of_origin=TBD,
+            standard_payment_terms=TBD,
+            standard_incoterms=TBD,
+            standard_warranty=TBD,
+            standard_quote_validity_days=TBD,
+        )
+
+    @model_validator(mode="after")
+    def _check_values(self) -> ManufacturerProfile:
+        for name, value in self:
+            if name == "schema_version":
+                continue
+            items = value if isinstance(value, list) else [value]
+            if any(isinstance(i, str) and not i.strip() for i in items):
+                raise ValueError(f"{name} must not be blank; use {TBD} for unknown values")
+        return self
+
+
+ALL_CONTRACTS: Final[tuple[type[ContractModel], ...]] = (
+    Package,
+    PackageFile,
+    FieldSchema,
+    FieldValue,
+    TenderSummary,
+    Job,
+    JobMessage,
+    ManufacturerProfile,
+)
