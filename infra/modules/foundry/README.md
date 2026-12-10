@@ -233,11 +233,13 @@ OpenAI User assignment is missing or not yet propagated; fix via the access boot
 |---|---|
 | `check_model_availability.py`, `swedencentral`, intended subscription | User reported `OK` for `gpt-5.4` `2026-03-05`, `gpt-5.4-mini` `2026-03-17` and `text-embedding-3-small` `1`: listed with a `DataZoneStandard` SKU and at least 50K TPM quota remaining. Raw output not attached; attach it to the issue. |
 | Deployable capacity | **Not proven.** Remaining quota is an allowance, not a capacity guarantee. Only a deployment reaching `state=Succeeded` shows it. |
-| Control-plane smoke (guardrails, keys off, diagnostics, region) | Not run. |
-| Data-plane smoke (structured output, vision, embeddings) | Not run; no live smoke result exists. |
-| Managed-identity run | Not possible yet (missing MI-bound mechanism). |
+| Control-plane smoke (guardrails, keys off, diagnostics, region) | User reported the earlier smoke run's control-plane check failed solely because embeddings reported `Microsoft.DefaultV2` (the criterion was then corrected, see the embeddings finding); fresh read-only ARM metadata reportedly showed `Microsoft.DefaultV2` on all three deployments. Not re-run with the corrected script; other control-plane results (keys off, region, diagnostics) were not reported. Raw output not attached. |
+| Data-plane smoke (structured output, vision, embeddings) | User reported PASS for all three using a human (developer) identity. Raw output not attached; not independently verified. This is **not** managed-identity acceptance and does not show the workload identities hold the OpenAI User role. |
+| Managed-identity run | Not run; not possible yet (missing MI-bound mechanism). |
 
-So #5 acceptance and the INF-06 (#10) "tested capacity" and smoke criteria remain open. #10 may use the
+Embeddings policy: observed `Microsoft.DefaultV2`; origin and effective behavior unverified (see finding).
+So #5 acceptance and the INF-06 (#10) "tested capacity" and smoke criteria remain open; the human-identity data-plane
+result is partial evidence only. #10 may use the
 availability result above as its listing/quota input.
 
 ### Prerequisites for INF-06 (model validation)
