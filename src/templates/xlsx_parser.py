@@ -1,0 +1,624 @@
+"""Deterministic XLSX template parser: marked form -> dynamic ``FieldSchema``.
+
+Nothing about a particular template is hard-coded. The parser reads structure only
+(labels, emphasis, merged cells, empty/marker cells, borders, data validations, number formats):
+
+* **Headings** - a lone emphasised (bold/filled/merged) text cell in a row opens a section.
+  Headings with no fields below them (sheet titles) produce no section.
+* **Header fields** - a text label followed by an empty (or ``VTA``/``VTC`` marker) cell to its
+  right is one field; its location is that value cell.
+* **Line-item tables** - a header row whose cells sit above fillable cells is a table. The
+  orientation is inferred: identifier-like keys (``PSV-101``, ``Item 1``) across the header row
+  mean items are columns (labels down the left); identifier-like keys down the left column mean
+  items are rows (fields are the header columns). Each such field is ``per_line_item`` and its
+  location is the cell range across the items, e.g. ``Quote!B15:D15``.
+
+Location convention: ``Sheet!A1`` (single cell, merged cells use their top-left cell) or
+``Sheet!A1:D1`` (line-item range). Sheet names with spaces or punctuation are quoted:
+``'My Sheet'!A1``. See :func:`parse_location`.
+
+Cells that are already filled by the Contractor, or hold formulas, are never fields.
+Missing structure is a valid result: a workbook without detectable fields yields an empty schema.
+Semantics beyond structure (synonyms, richer typing) are left to a later LLM pass.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import BinaryIO
+
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter, range_boundaries
+from openpyxl.worksheet.worksheet import Worksheet
+
+from src.shared.schemas import ExpectedType, FieldDef, FieldSchema, LineItem, Section
+
+MARKERS = frozenset({"VTA", "VTC"})
+MAX_ROWS = 2000
+MAX_COLS = 100
+
+_NUMBER_UNITS = frozenset(
+    {
+        "days", "day", "weeks", "week", "months", "month", "years", "year", "hours", "hour",
+        "bar", "barg", "bara", "psi", "psig", "psia", "kpa", "mpa", "mm", "cm", "m", "inch",
+        "in", "kg", "g", "t", "ton", "tons", "%", "c", "°c", "f", "°f", "eur", "usd", "gbp",
+        "nos", "pcs", "qty", "kw", "mw", "l", "m3", "lb", "lbs",
+    }
+)  # fmt: skip
+_NUMBER_WORDS = re.compile(r"\b(qty|quantity|price|cost|amount|weight|total)\b", re.I)
+_IGNORED_PAREN = re.compile(r"^(optional|mandatory|required|if applicable|n/a)$", re.I)
+_ID_PREFIXED = re.compile(r"^(item|no|line|pos|position|tag|sl|s/n)[\s.#-]*\d+[a-z]?$", re.I)
+_ID_TOKEN = re.compile(r"^[\w./-]*\d[\w./-]*$")
+
+
+class TemplateParseError(ValueError):
+    """The file is not a readable XLSX workbook."""
+
+
+@dataclass(frozen=True)
+class SkippedField:
+    label: str
+    location: str  # the prefilled value cell, or the range of a fully prefilled row/column
+    reason: str
+
+
+@dataclass
+class ParsedXlsxTemplate:
+    schema: FieldSchema
+    # field_id -> {line_item_key: cell} for per-line-item fields (exact slot per item).
+    slots: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Labelled cells that were deliberately not made fields (already filled by the Contractor).
+    skipped: list[SkippedField] = field(default_factory=list)
+
+
+def parse_xlsx_template(
+    source: bytes | str | Path | BinaryIO, template_file_id: str
+) -> ParsedXlsxTemplate:
+    data = _read_bytes(source)
+    try:
+        wb = load_workbook(io.BytesIO(data))
+    except Exception as exc:  # openpyxl raises many types for bad input
+        raise TemplateParseError("not a readable XLSX workbook") from exc
+
+    sheets = [ws for ws in wb.worksheets if ws.sheet_state == "visible"]
+    builder = _Builder()
+    for ws in sheets:
+        _SheetParser(ws, builder).run()
+    return builder.finish(template_file_id, hashlib.sha256(data).hexdigest(), len(sheets) > 1)
+
+
+def parse_location(location: str) -> tuple[str, int, int, int, int]:
+    """Return ``(sheet, min_col, min_row, max_col, max_row)`` (1-based) for a location."""
+    sheet, _, cells = location.rpartition("!")
+    if not sheet or not cells:
+        raise ValueError(f"invalid location: {location!r}")
+    if sheet.startswith("'") and sheet.endswith("'"):
+        sheet = sheet[1:-1].replace("''", "'")
+    c1, r1, c2, r2 = (v or 1 for v in range_boundaries(cells))
+    return sheet, c1, r1, c2, r2
+
+
+def _read_bytes(source: bytes | str | Path | BinaryIO) -> bytes:
+    if isinstance(source, bytes):
+        return source
+    if isinstance(source, str | Path):
+        return Path(source).read_bytes()
+    return source.read()
+
+
+# --- text helpers ---------------------------------------------------------------------------
+
+
+def _norm(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def _label_text(value: object) -> str:
+    return _norm(value).rstrip(":").strip()
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+
+
+def _paren(label: str) -> str | None:
+    match = re.search(r"\(([^()]*)\)\s*$", label)
+    return match.group(1).strip() if match else None
+
+
+def _strip_paren(label: str) -> str:
+    return re.sub(r"\s*\([^()]*\)\s*$", "", label).strip()
+
+
+def _is_identifier(text: str) -> bool:
+    text = _norm(text)
+    return bool(text) and (
+        bool(_ID_PREFIXED.match(text)) or (" " not in text and bool(_ID_TOKEN.match(text)))
+    )
+
+
+def _is_placeholder(value: object) -> bool:
+    # blank-looking input boxes such as "____" or "..."; real text (even "TBD") is prefilled
+    return isinstance(value, str) and bool(re.fullmatch(r"[\s_.\-]+", value))
+
+
+def _is_note(text: str) -> bool:
+    return len(text.split()) >= 8 or text.endswith(".")
+
+
+def _infer_type(label: str) -> tuple[ExpectedType, str | None]:
+    hint = _paren(label)
+    unit: str | None = None
+    if hint and not _IGNORED_PAREN.match(hint):
+        lowered = hint.lower().replace(" ", "")
+        if lowered in {"yes/no", "y/n"}:
+            return ExpectedType.BOOLEAN, None
+        if "date" in lowered:
+            return ExpectedType.DATE, None
+        unit = hint.split()[0]
+        if unit.lower() in _NUMBER_UNITS:
+            return ExpectedType.NUMBER, unit
+        unit = None
+    base = _strip_paren(label)
+    if re.search(r"\bdate\b", base, re.I):
+        return ExpectedType.DATE, None
+    if _NUMBER_WORDS.search(base):
+        return ExpectedType.NUMBER, None
+    return ExpectedType.TEXT, None
+
+
+# --- result assembly ----------------------------------------------------------------------------
+
+
+@dataclass
+class _RawField:
+    sheet: str
+    label: str
+    location: str
+    section: tuple[str, str] | None  # (sheet, section key)
+    per_item: bool
+    expected_type: ExpectedType
+    unit_hint: str | None
+    table: str | None = None
+    items: dict[str, str] = field(default_factory=dict)  # display key -> cell
+
+
+class _Builder:
+    def __init__(self) -> None:
+        self.sections: list[tuple[str, str, str]] = []  # (key, sheet, title)
+        self.tables: dict[str, list[tuple[str, str]]] = {}  # table id -> (display key, label)
+        self.fields: list[_RawField] = []
+        self.skipped: list[SkippedField] = []
+
+    def add_table(self, table_id: str, items: list[tuple[str, str]]) -> None:
+        self.tables[table_id] = items
+
+    def add_section(self, sheet: str, title: str) -> tuple[str, str]:
+        key = f"{len(self.sections)}"
+        self.sections.append((key, sheet, title))
+        return (sheet, key)
+
+    def finish(self, file_id: str, digest: str, multi_sheet: bool) -> ParsedXlsxTemplate:
+        used_sections = {f.section for f in self.fields if f.section}
+        section_ids: dict[tuple[str, str], str] = {}
+        sections: list[Section] = []
+        taken: set[str] = set()
+        for key, sheet, title in self.sections:
+            if (sheet, key) not in used_sections:
+                continue
+            base = _slug(title) or "section"
+            sid = _unique(base, [_slug(sheet) + "_" + base], taken)
+            section_ids[(sheet, key)] = sid
+            sections.append(Section(section_id=sid, title=title))
+
+        field_ids: set[str] = set()
+        defs: list[FieldDef] = []
+        slots: dict[str, dict[str, str]] = {}
+        # Display keys shared by several tables become table-qualified so identities stay distinct.
+        counts: dict[str, int] = {}
+        for items in self.tables.values():
+            for display, _ in items:
+                counts[display] = counts.get(display, 0) + 1
+
+        def item_key(table_id: str, display: str) -> str:
+            return display if counts[display] == 1 else f"{table_id}:{display}"
+
+        line_items: list[LineItem] = []
+        for table_id, items in self.tables.items():
+            for display, label in items:
+                shared = counts[display] > 1
+                line_items.append(
+                    LineItem(
+                        key=item_key(table_id, display),
+                        label=f"{label} [{table_id}]" if shared else label,
+                    )
+                )
+        for raw in self.fields:
+            base = _slug(_strip_paren(raw.label)) or _slug(raw.label) or "field"
+            fid = _unique(base, [_slug(raw.sheet) + "_" + base] if multi_sheet else [], field_ids)
+            synonyms = [
+                s
+                for s in dict.fromkeys([_strip_paren(raw.label), raw.label.lower()])
+                if s and s != raw.label
+            ]
+            defs.append(
+                FieldDef(
+                    field_id=fid,
+                    label=raw.label,
+                    location=raw.location,
+                    expected_type=raw.expected_type,
+                    unit_hint=raw.unit_hint,
+                    synonyms=synonyms,
+                    per_line_item=raw.per_item,
+                    section_id=section_ids.get(raw.section) if raw.section else None,
+                )
+            )
+            if raw.per_item:
+                slots[fid] = {
+                    item_key(raw.table or "", display): cell for display, cell in raw.items.items()
+                }
+        schema = FieldSchema(
+            template_file_id=file_id,
+            template_hash=digest,
+            sections=sections,
+            line_items=line_items,
+            fields=defs,
+        )
+        return ParsedXlsxTemplate(schema=schema, slots=slots, skipped=self.skipped)
+
+
+def _unique(base: str, preferred: list[str], taken: set[str]) -> str:
+    for candidate in [base, *preferred]:
+        if candidate not in taken:
+            taken.add(candidate)
+            return candidate
+    n = 2
+    while f"{base}_{n}" in taken:
+        n += 1
+    taken.add(f"{base}_{n}")
+    return f"{base}_{n}"
+
+
+def _unique_keys(keys: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for key in keys:
+        seen[key] = seen.get(key, 0) + 1
+        out.append(key if seen[key] == 1 else f"{key} #{seen[key]}")
+    return out
+
+
+def _ref(sheet: str, cells: str) -> str:
+    quoted = sheet if re.fullmatch(r"\w+", sheet) else "'" + sheet.replace("'", "''") + "'"
+    return f"{quoted}!{cells}"
+
+
+# --- sheet parsing --------------------------------------------------------------------------------
+
+
+@dataclass
+class _Table:
+    header_row: int
+    cols: list[int]  # header cell columns (sorted)
+    rows: list[int]  # data rows
+
+
+class _SheetParser:
+    def __init__(self, ws: Worksheet, builder: _Builder) -> None:
+        self.ws = ws
+        self.b = builder
+        self.max_row = ws.max_row or 0
+        self.max_col = ws.max_column or 0
+        if self.max_row > MAX_ROWS or self.max_col > MAX_COLS:
+            raise TemplateParseError(
+                f"sheet {ws.title!r} spans {self.max_row} rows x {self.max_col} columns, "
+                f"beyond the supported {MAX_ROWS} rows x {MAX_COLS} columns"
+            )
+        self.merge_top: dict[
+            tuple[int, int], tuple[int, int]
+        ] = {}  # top-left -> (max_col, max_row)
+        self.merge_inner: set[tuple[int, int]] = set()
+        for rng in ws.merged_cells.ranges:
+            if rng.max_row > MAX_ROWS or rng.max_col > MAX_COLS:
+                raise TemplateParseError(
+                    f"sheet {ws.title!r} has merged range {rng.coord} beyond the supported "
+                    f"{MAX_ROWS} rows x {MAX_COLS} columns"
+                )
+            self.merge_top[(rng.min_row, rng.min_col)] = (rng.max_col, rng.max_row)
+            for r in range(rng.min_row, rng.max_row + 1):
+                for c in range(rng.min_col, rng.max_col + 1):
+                    if (r, c) != (rng.min_row, rng.min_col):
+                        self.merge_inner.add((r, c))
+        self.validations = self._validations()
+        self.section: tuple[str, str] | None = None
+        self.implicit_count = 0
+
+    # cell access
+    def val(self, r: int, c: int) -> object | None:
+        v = self.ws.cell(row=r, column=c).value
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    def text(self, r: int, c: int) -> str | None:
+        v = self.val(r, c)
+        return _norm(v) if isinstance(v, str) and not v.startswith("=") else None
+
+    def is_marker(self, r: int, c: int) -> bool:
+        v = self.val(r, c)
+        return isinstance(v, str) and _norm(v).upper() in MARKERS
+
+    def fillable(self, r: int, c: int) -> bool:
+        if (r, c) in self.merge_inner:
+            return False
+        v = self.val(r, c)
+        return v is None or self.is_marker(r, c) or _is_placeholder(v)
+
+    def bold(self, r: int, c: int) -> bool:
+        cell = self.ws.cell(row=r, column=c)
+        return bool(cell.font and cell.font.b)
+
+    def emphasised(self, r: int, c: int) -> bool:
+        cell = self.ws.cell(row=r, column=c)
+        span = self.merge_top.get((r, c))
+        # a wide merge counts only when nothing else in the row is merged (e.g. a value box)
+        merged_wide = (
+            span is not None
+            and span[0] - c >= 2
+            and not any(k[0] == r and k[1] != c for k in self.merge_top)
+        )
+        return self.bold(r, c) or cell.fill.fill_type == "solid" or merged_wide
+
+    def bordered(self, r: int, c: int) -> bool:
+        b = self.ws.cell(row=r, column=c).border
+        return any(
+            getattr(b, s) is not None and getattr(b, s).style
+            for s in ("left", "right", "top", "bottom")
+        )
+
+    def labels(self, r: int, c_from: int = 1, c_to: int | None = None) -> list[int]:
+        """Columns of non-marker text cells in a row."""
+        cols = range(c_from, (c_to or self.max_col) + 1)
+        return [
+            c
+            for c in cols
+            if (r, c) not in self.merge_inner
+            and self.text(r, c)
+            and not self.is_marker(r, c)
+            and not _is_placeholder(self.val(r, c))
+        ]
+
+    def row_has_content(self, r: int, c_from: int, c_to: int) -> bool:
+        return any(
+            self.val(r, c) is not None or self.bordered(r, c) for c in range(c_from, c_to + 1)
+        )
+
+    def _validations(self) -> dict[tuple[int, int], str]:
+        found: dict[tuple[int, int], str] = {}
+        for dv in self.ws.data_validations.dataValidation:
+            kind = {"list": "list", "date": "date", "decimal": "number", "whole": "number"}.get(
+                dv.type or ""
+            )
+            if not kind:
+                continue
+            label = kind
+            if kind == "list" and dv.formula1:
+                items = [i.strip().lower() for i in dv.formula1.strip('"').split(",")]
+                if sorted(items) == ["no", "yes"]:
+                    label = "boolean"
+            for rng in str(dv.sqref).split():
+                c1, r1, c2, r2 = (v or 1 for v in range_boundaries(rng))
+                for r in range(r1, min(r2, self.max_row) + 1):
+                    for c in range(c1, min(c2, self.max_col) + 1):
+                        found[(r, c)] = label
+        return found
+
+    # --- main scan -----------------------------------------------------------------------------
+
+    def run(self) -> None:
+        r = 1
+        while r <= self.max_row:
+            cols = self.labels(r)
+            heading = self._heading(r, cols)
+            if heading:
+                self.section = self.b.add_section(self.ws.title, heading)
+                r += 1
+                continue
+            table = self._table(r, cols)
+            if table:
+                self._emit_table(table)
+                r = table.rows[-1] + 1
+                continue
+            self._header_fields(r, cols)
+            r += 1
+
+    def _heading(self, r: int, cols: list[int]) -> str | None:
+        if len(cols) != 1:
+            return None
+        c = cols[0]
+        if any(self.val(r, x) is not None for x in range(1, self.max_col + 1) if x != c):
+            return None
+        if not self.emphasised(r, c):
+            return None
+        return _label_text(self.text(r, c))
+
+    def _table(self, r: int, cols: list[int]) -> _Table | None:
+        if len(cols) < 2 or r >= self.max_row:
+            return None
+        if len(cols) == 2 and not all(self.bold(r, c) for c in cols):
+            return None
+        # prefilled label/value rows are not headers: the row below must offer fillable cells
+        beneath = sum(1 for c in cols[1:] if self.fillable(r + 1, c))
+        if beneath * 2 < len(cols) - 1 or beneath == 0:
+            return None
+        c_from, c_to = cols[0], cols[-1]
+        rows: list[int] = []
+        rr = r + 1
+        while rr <= self.max_row and self.row_has_content(rr, c_from, c_to):
+            if self._heading(rr, self.labels(rr)) or self._is_header_like(rr):
+                break
+            rows.append(rr)
+            rr += 1
+        return _Table(r, cols, rows) if rows else None
+
+    def _is_header_like(self, r: int) -> bool:
+        cols = self.labels(r)
+        return len(cols) >= 3 and all(self.bold(r, c) for c in cols)
+
+    def _implicit_section(self) -> None:
+        # a table not directly under a heading gets its own section
+        self.implicit_count += 1
+        title = "Line items" if self.implicit_count == 1 else f"Line items {self.implicit_count}"
+        self.section = self.b.add_section(self.ws.title, title)
+
+    def _emit_table(self, t: _Table) -> None:
+        prev_is_heading = t.header_row > 1 and self._heading(
+            t.header_row - 1, self.labels(t.header_row - 1)
+        )
+        if not prev_is_heading:
+            self._implicit_section()
+        c0 = t.cols[0]
+        first_col = [self.text(rr, c0) for rr in t.rows]
+        header_ids = sum(_is_identifier(self.text(t.header_row, c) or "") for c in t.cols[1:])
+        left_ids = sum(_is_identifier(x or "") for x in first_col)
+        top_score = header_ids / max(len(t.cols) - 1, 1)
+        left_score = left_ids / max(len(t.rows), 1)
+        if top_score != left_score:
+            items_are_columns = top_score > left_score
+        else:
+            items_are_columns = any(first_col)
+        if items_are_columns:
+            self._columns_as_items(t)
+        else:
+            self._rows_as_items(t)
+
+    def _columns_as_items(self, t: _Table) -> None:
+        c0 = t.cols[0]
+        item_cols = t.cols[1:]
+        keys = dict(
+            zip(
+                item_cols,
+                _unique_keys([self.text(t.header_row, c) or "" for c in item_cols]),
+                strict=True,
+            )
+        )
+        table_id = self._table_id(t)
+        self.b.add_table(table_id, [(keys[c], keys[c]) for c in item_cols])
+        for rr in t.rows:
+            label = self.text(rr, c0)
+            if not label or self.is_marker(rr, c0):
+                continue
+            cells = [c for c in item_cols if self.fillable(rr, c)]
+            if not cells:
+                self._skip(label, rr, item_cols[0], rr, item_cols[-1], "row already filled")
+                continue
+            self._add_range_field(
+                label, table_id, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
+            )
+
+    def _rows_as_items(self, t: _Table) -> None:
+        c0 = t.cols[0]
+        keys: dict[int, str] = {}
+        raw_keys = _unique_keys(
+            [self.text(rr, c0) or str(i) for i, rr in enumerate(t.rows, start=1)]
+        )
+        table_id = self._table_id(t)
+        items: list[tuple[str, str]] = []
+        for index, (rr, key) in enumerate(zip(t.rows, raw_keys, strict=True), start=1):
+            keys[rr] = key
+            items.append((key, key if self.text(rr, c0) else f"Item {index}"))
+        self.b.add_table(table_id, items)
+        for c in t.cols[1:]:
+            label = self.text(t.header_row, c)
+            if not label:
+                continue
+            cells = [rr for rr in t.rows if self.fillable(rr, c)]
+            if not cells:
+                self._skip(label, t.rows[0], c, t.rows[-1], c, "column already filled")
+                continue
+            self._add_range_field(
+                label, table_id, [(keys[rr], rr, c) for rr in t.rows], [(rr, c) for rr in cells]
+            )
+
+    def _table_id(self, t: _Table) -> str:
+        first, last = get_column_letter(t.cols[0]), get_column_letter(t.cols[-1])
+        span = f"{first}{t.header_row}:{last}{t.header_row}"
+        return _ref(self.ws.title, span)
+
+    def _skip(self, label: str, r1: int, c1: int, r2: int, c2: int, reason: str) -> None:
+        a, b = f"{get_column_letter(c1)}{r1}", f"{get_column_letter(c2)}{r2}"
+        loc = _ref(self.ws.title, a if a == b else f"{a}:{b}")
+        self.b.skipped.append(SkippedField(_label_text(label), loc, reason))
+
+    def _add_range_field(
+        self,
+        label: str,
+        table_id: str,
+        slots: list[tuple[str, int, int]],
+        fillable: list[tuple[int, int]],
+    ) -> None:
+        label = _label_text(label)
+        rows = [r for _, r, _ in slots]
+        cols = [c for _, _, c in slots]
+        rng = f"{get_column_letter(min(cols))}{min(rows)}:{get_column_letter(max(cols))}{max(rows)}"
+        etype, unit = _infer_type(label)
+        etype = self._type_from_cells(etype, fillable)
+        raw = _RawField(
+            self.ws.title, label, _ref(self.ws.title, rng), self.section, True, etype, unit
+        )
+        raw.table = table_id
+        usable = set(fillable)
+        raw.items = {k: f"{get_column_letter(c)}{r}" for k, r, c in slots if (r, c) in usable}
+        self.b.fields.append(raw)
+
+    def _header_fields(self, r: int, cols: list[int]) -> None:
+        consumed: set[int] = set()
+        for c in cols:
+            if c in consumed:
+                continue
+            label = self.text(r, c)
+            if not label or _is_note(label):
+                continue
+            vc = self.merge_top.get((r, c), (c, r))[0] + 1
+            if vc > self.max_col + 1 or (r, vc) in self.merge_inner:
+                continue
+            if not self.fillable(r, vc):
+                consumed.add(vc)  # prefilled value of this label, not a label itself
+                self._skip(label, r, vc, r, vc, "value cell already filled")
+                continue
+            label = _label_text(label)
+            etype, unit = _infer_type(label)
+            etype = self._type_from_cells(etype, [(r, vc)])
+            self.b.fields.append(
+                _RawField(
+                    self.ws.title,
+                    label,
+                    _ref(self.ws.title, f"{get_column_letter(vc)}{r}"),
+                    self.section,
+                    False,
+                    etype,
+                    unit,
+                )
+            )
+
+    def _type_from_cells(self, etype: ExpectedType, cells: list[tuple[int, int]]) -> ExpectedType:
+        if etype is not ExpectedType.TEXT:
+            return etype
+        kinds = {self.validations.get(rc) for rc in cells}
+        if len(kinds) == 1:
+            kind = kinds.pop()
+            if kind == "list":
+                return ExpectedType.CHOICE
+            if kind == "boolean":
+                return ExpectedType.BOOLEAN
+            if kind == "date":
+                return ExpectedType.DATE
+            if kind == "number":
+                return ExpectedType.NUMBER
+        if all(getattr(self.ws.cell(row=r, column=c), "is_date", False) for r, c in cells):
+            return ExpectedType.DATE
+        return etype
