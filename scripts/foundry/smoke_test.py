@@ -67,6 +67,55 @@ def evaluate_control_plane(
     return problems
 
 
+def evaluate_account_state(account: dict[str, Any], location: str) -> list[str]:
+    """Pure check of region and provisioning state of the account."""
+    problems: list[str] = []
+    actual = str(account.get("location", "")).replace(" ", "").lower()
+    if actual != location:
+        problems.append(f"account location is {actual or 'unknown'}, expected {location}")
+    state = account.get("properties", {}).get("provisioningState")
+    if state != "Succeeded":
+        problems.append(f"account provisioningState is {state}")
+    return problems
+
+
+def describe_deployments(deployments: list[dict[str, Any]]) -> list[str]:
+    """Metadata lines (model, version, SKU, capacity, state) to record for INF-06."""
+    lines = []
+    for item in deployments:
+        model = item.get("properties", {}).get("model", {})
+        lines.append(
+            f"{item.get('name', '?')}: {model.get('name')} {model.get('version')} "
+            f"{item.get('sku', {}).get('name')} capacity={item.get('sku', {}).get('capacity')} "
+            f"state={item.get('properties', {}).get('provisioningState')}"
+        )
+    return lines
+
+
+def token_claims(token: str) -> dict[str, Any]:
+    """Decode (without verifying) the unsigned-readable claims of a JWT for attribution only."""
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        claims: dict[str, Any] = json.loads(base64.urlsafe_b64decode(payload))
+    except (IndexError, ValueError):
+        return {}
+    return claims
+
+
+def evaluate_identity(
+    claims: dict[str, Any], require_managed_identity: bool, expected_principal_id: str | None
+) -> list[str]:
+    """Pure check that the calling token belongs to the intended principal."""
+    problems: list[str] = []
+    is_mi = bool(claims.get("xms_mirid"))
+    if require_managed_identity and not is_mi:
+        problems.append("token is not a managed-identity token (developer or other credential)")
+    if expected_principal_id and claims.get("oid") != expected_principal_id:
+        problems.append("token object ID does not match --expect-principal-id")
+    return problems
+
+
 def _png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
@@ -116,6 +165,10 @@ def main() -> int:
     parser.add_argument("--resource-group", required=True)
     parser.add_argument("--account-name", required=True)
     parser.add_argument("--network-mode", choices=["public", "private"], default="public")
+    parser.add_argument("--mode", choices=["all", "control-plane", "data-plane"], default="all")
+    parser.add_argument("--location", default="swedencentral")
+    parser.add_argument("--require-managed-identity", action="store_true")
+    parser.add_argument("--expect-principal-id")
     parser.add_argument("--reasoning-deployment", default="reasoning")
     parser.add_argument("--small-deployment", default="classifier")
     parser.add_argument("--embedding-deployment", default="embeddings")
@@ -128,28 +181,54 @@ def main() -> int:
         return 2
 
     credential = DefaultAzureCredential()
-    arm_token = credential.get_token(ARM_SCOPE).token
+    ok = True
+    if args.mode in ("all", "control-plane"):
+        arm_token = credential.get_token(ARM_SCOPE).token
+        scope = (
+            f"{ARM}/subscriptions/{args.subscription_id}/resourceGroups/{args.resource_group}"
+            f"/providers/Microsoft.CognitiveServices/accounts/{args.account_name}"
+        )
+        try:
+            account = _request(f"{scope}?api-version={ARM_API}", arm_token)
+            deployments = _request(f"{scope}/deployments?api-version={ARM_API}", arm_token).get(
+                "value", []
+            )
+            diag = _request(
+                f"{scope}/providers/Microsoft.Insights/diagnosticSettings"
+                "?api-version=2021-05-01-preview",
+                arm_token,
+            ).get("value", [])
+        except (urllib.error.HTTPError, urllib.error.URLError) as error:
+            _report("control plane read", False, type(error).__name__)
+            return 1
+        categories = [
+            log["category"]
+            for setting in diag
+            for log in setting.get("properties", {}).get("logs", [])
+            if log.get("enabled") and log.get("category")
+        ]
+        problems = evaluate_control_plane(
+            account, deployments, categories, args.network_mode, args.embedding_deployment
+        ) + evaluate_account_state(account, args.location)
+        ok = _report(
+            "control plane configuration", not problems, "; ".join(problems) or "compliant"
+        )
+        for line in describe_deployments(deployments):
+            print(f"  deployment {line}")
+    if args.mode == "control-plane":
+        print("Control-plane only: data-plane and workload identity are NOT verified by this run.")
+        return 0 if ok else 1
+
     data_token = credential.get_token(DATA_SCOPE).token
-    scope = (
-        f"{ARM}/subscriptions/{args.subscription_id}/resourceGroups/{args.resource_group}"
-        f"/providers/Microsoft.CognitiveServices/accounts/{args.account_name}"
+    claims = token_claims(data_token)
+    identity_problems = evaluate_identity(
+        claims, args.require_managed_identity, args.expect_principal_id
     )
-    account = _request(f"{scope}?api-version={ARM_API}", arm_token)
-    deployments = _request(f"{scope}/deployments?api-version={ARM_API}", arm_token).get("value", [])
-    diag = _request(
-        f"{scope}/providers/Microsoft.Insights/diagnosticSettings?api-version=2021-05-01-preview",
-        arm_token,
-    ).get("value", [])
-    categories = [
-        log["category"]
-        for setting in diag
-        for log in setting.get("properties", {}).get("logs", [])
-        if log.get("enabled") and log.get("category")
-    ]
-    problems = evaluate_control_plane(
-        account, deployments, categories, args.network_mode, args.embedding_deployment
+    print(
+        f"INFO: data-plane principal oid={claims.get('oid')} idtyp={claims.get('idtyp')} "
+        f"managed_identity={bool(claims.get('xms_mirid'))}"
     )
-    ok = _report("control plane configuration", not problems, "; ".join(problems) or "compliant")
+    ok &= _report("calling identity", not identity_problems, "; ".join(identity_problems) or "ok")
 
     base = f"https://{args.account_name}.openai.azure.com/"
     schema = {
