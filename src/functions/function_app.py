@@ -41,5 +41,5 @@ def infra_hello_orchestrator(
 
 
 @app.activity_trigger(input_name="payload")
-def infra_hello_activity(payload: dict[str, str]) -> dict[str, str]:
+def infra_hello_activity(payload: object) -> dict[str, str]:
     return hello_activity(payload)
