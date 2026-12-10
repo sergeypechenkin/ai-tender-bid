@@ -6,6 +6,7 @@ import json
 import runpy
 import subprocess
 import sys
+import typing
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -160,6 +161,22 @@ def test_packaged_app_indexes_actual_bindings_without_network(
     queue = next(binding for binding in starter_bindings if binding["type"] == "queueTrigger")
     assert queue["queueName"] == "package-jobs"
     assert queue["connection"] == "PackageJobs"
+
+
+def test_handler_parameter_annotations_pass_azure_functions_worker_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # azure_functions_worker.functions.Registry.add_function rejects a bound parameter whose
+    # annotation is not a plain class (for example dict[str, str]) with FunctionLoadError.
+    monkeypatch.delenv("APPLICATIONINSIGHTS_CONNECTION_STRING", raising=False)
+    module = runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+    functions = module["app"].get_functions()
+    assert functions
+    for function in functions:
+        hints = typing.get_type_hints(function.get_user_function())
+        for name, annotation in hints.items():
+            if name != "return":
+                assert isinstance(annotation, type), (function.get_function_name(), name)
 
 
 def test_host_has_dts_without_content_tracing_or_legacy_provider() -> None:
