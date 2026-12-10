@@ -28,13 +28,14 @@ def test_fixture_locations_match_expected_convention(parsed):
     assert drawings.location == "table3/row2/col2"
     assert drawings.expected_type == ExpectedType.NUMBER
     assert drawings.unit_hint == "weeks"
-    assert by_label["Deviations"].location == "table4/row2:3/col1:4"
+    deviations = [f for f in parsed.schema.fields if f.location.startswith("table4/")]
+    assert [f.location for f in deviations] == ["table4/row2/col1:4", "table4/row3/col1:4"]
 
 
 def test_every_question_and_row_is_addressable(parsed):
     doc = Document(FIXTURE)
     fields = parsed.schema.fields
-    assert len(fields) == 4 + 5 + 3 + 1
+    assert len(fields) == 4 + 5 + 3 + 2
     assert len({f.field_id for f in fields}) == len(fields)
     for f in fields:
         assert resolve_location(doc, f.location)
@@ -82,3 +83,39 @@ def test_rejects_invalid_and_empty_documents():
         parse_docx_form(b"not a docx", "t")
     with pytest.raises(DocxFormError):
         parse_docx_form(_build(lambda d: d.add_paragraph("Just text.")), "t")
+
+
+def test_marker_cell_stays_the_write_target_and_is_preserved():
+    def build(doc):
+        t = doc.add_table(rows=3, cols=2)
+        t.cell(0, 0).text, t.cell(0, 1).text = "Fire standard", "VTA"
+        t.cell(1, 0).text, t.cell(1, 1).text = "Contact", ""
+        t.cell(2, 0).text, t.cell(2, 1).text = "Contractor ref", "REF-123"
+
+    result = parse_docx_form(_build(build), "t")
+    by_label = {f.label: f for f in result.schema.fields}
+    assert by_label["Fire standard"].location == "table1/row1/col2"
+    assert [(m.field_id, m.location, m.text) for m in result.markers] == [
+        (by_label["Fire standard"].field_id, "table1/row1/col2", "VTA")
+    ]
+    # Prefilled source text is not a writable target.
+    assert "Contractor ref" not in by_label
+
+
+def test_blank_rows_get_unique_stable_locations_without_touching_the_table():
+    def build(doc):
+        doc.add_paragraph("Deviations")
+        t = doc.add_table(rows=5, cols=3)
+        for i, h in enumerate(("Item", "Clause", "Deviation")):
+            t.cell(0, i).text = h
+        t.cell(3, 2).text = "VTC"
+
+    data = _build(build)
+    first = parse_docx_form(data, "t")
+    second = parse_docx_form(data, "t")
+    locs = [f.location for f in first.schema.fields]
+    assert locs == [f"table1/row{r}/col1:3" for r in (2, 3, 4, 5)]
+    assert locs == [f.location for f in second.schema.fields]
+    assert len({f.field_id for f in first.schema.fields}) == 4
+    assert [(m.location, m.text) for m in first.markers] == [("table1/row4/col1:3", "VTC")]
+    assert len(Document(io.BytesIO(data)).tables[0].rows) == 5

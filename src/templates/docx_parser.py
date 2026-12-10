@@ -3,7 +3,7 @@
 Location convention (all indices 1-based, stable for a given file, never hard-coded per form):
 - ``tableN/rowR/colC``        one table cell
 - ``tableN/rowR/colA:B``      a column range in one row (e.g. Yes/No choice cells)
-- ``tableN/rowA:B/colC:D``    a block of cells (free-form rows such as deviations)
+- ``tableN/rowR/colA:B``      also used per blank row of free-form tables (deviations): one field per row
 - ``paragraphN``              the Nth body-level paragraph (free-text answer block)
 Tables and paragraphs are counted in document order among body-level elements only.
 
@@ -42,6 +42,11 @@ _NUMBER_HINTS = (
 )
 _UNIT_RE = re.compile(r"\b(weeks?|days?|months?|years?|mm|kg|bar|barg|psig?|%)\b", re.IGNORECASE)
 _QUESTION_END = (":", "?")
+_MARKER_RE = re.compile(r"^(VTA|VTC)\b", re.IGNORECASE)
+
+
+def _is_marker(text: str) -> bool:
+    return bool(_MARKER_RE.match(text.strip()))
 
 
 class DocxFormError(ValueError):
@@ -222,7 +227,7 @@ class _Parser:
 
     def _marker(self, field_id: str, location: str, cells: list[_Cell]) -> None:
         for cell in cells:
-            if t := _text(cell):
+            if (t := _text(cell)) and _is_marker(t):
                 self.markers.append(Marker(field_id, location, t))
 
     # --- tables ------------------------------------------------------------------
@@ -234,7 +239,12 @@ class _Parser:
             return
         first = [_text(c) for c in _row_cells(table, 0)]
         n_cols = len(first)
-        has_header = n_cols >= 2 and all(first) and self._looks_like_header(table, first)
+        has_header = (
+            n_cols >= 2
+            and all(first)
+            and not any(_is_marker(h) for h in first)
+            and self._looks_like_header(table, first)
+        )
         body_rows = list(range(1 if has_header else 0, n_rows))
         if not body_rows:
             return
@@ -244,10 +254,15 @@ class _Parser:
             if len(choice_cols) >= 2 and self._contiguous(choice_cols):
                 self._questionnaire(t_no, table, first, choice_cols, body_rows, section_id)
                 return
-            if all(not any(_text(c) for c in _row_cells(table, r)) for r in body_rows):
+            if all(self._row_is_blank(table, r) for r in body_rows):
                 self._free_rows(t_no, table, first, body_rows, section_id)
                 return
         self._label_value(t_no, table, first if has_header else None, body_rows, section_id)
+
+    @staticmethod
+    def _row_is_blank(table: Table, r: int) -> bool:
+        """Blank = every cell empty or only an original VTA/VTC marker."""
+        return all(not (t := _text(c)) or _is_marker(t) for c in _row_cells(table, r))
 
     @staticmethod
     def _contiguous(cols: list[int]) -> bool:
@@ -279,9 +294,12 @@ class _Parser:
                 self._marker(fd.field_id, cloc, [cells[comment_col]])
 
     def _free_rows(self, t_no, table, header, rows, section_id) -> None:
-        label = self._table_label(t_no, section_id)
-        loc = f"table{t_no}/row{rows[0] + 1}:{rows[-1] + 1}/col1:{len(header)}"
-        self._add_field("rows_", label, location=loc, section_id=section_id)
+        """One field per blank row so every row is addressable; rows are never added or removed."""
+        title = self._table_label(t_no, section_id)
+        for n, r in enumerate(rows, start=1):
+            loc = f"table{t_no}/row{r + 1}/col1:{len(header)}"
+            fd = self._add_field("rows_", f"{title} row {n}", location=loc, section_id=section_id)
+            self._marker(fd.field_id, loc, _row_cells(table, r))
 
     def _table_label(self, t_no: int, section_id: str | None) -> str:
         for s in self.sections:
@@ -314,8 +332,11 @@ class _Parser:
 
     @staticmethod
     def _value_col(texts: list[str], header: list[str] | None) -> int | None:
-        """First non-label column that is empty and not a comment column; else a comment column."""
-        candidates = [i for i in range(1, len(texts)) if not texts[i]]
+        """First non-label column that is empty or holds only a VTA/VTC marker.
+
+        Other prefilled text is never a write target. Comment columns are used last.
+        """
+        candidates = [i for i in range(1, len(texts)) if not texts[i] or _is_marker(texts[i])]
         if not candidates:
             return None
         if header:
