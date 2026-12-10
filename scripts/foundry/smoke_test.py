@@ -38,6 +38,7 @@ def evaluate_control_plane(
     diagnostic_categories: list[str],
     network_mode: str,
     embedding_name: str,
+    default_policy: str = "Microsoft.DefaultV2",
 ) -> list[str]:
     """Pure check of ARM responses; returns problems, empty when compliant."""
     problems: list[str] = []
@@ -211,7 +212,12 @@ def main() -> int:
             if log.get("enabled") and log.get("category")
         ]
         problems = evaluate_control_plane(
-            account, deployments, categories, args.network_mode, args.embedding_deployment
+            account,
+            deployments,
+            categories,
+            args.network_mode,
+            args.embedding_deployment,
+            args.default_policy,
         ) + evaluate_account_state(account, args.location)
         ok = _report(
             "control plane configuration", not problems, "; ".join(problems) or "compliant"
