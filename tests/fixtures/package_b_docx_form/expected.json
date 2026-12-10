@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "package": "package_b_docx_form",
+  "template": "template/bid_form.docx",
+  "files": [
+    {"path": "sources/tender_conditions_rev0.docx", "role": "source", "doc_type": "tender_conditions", "document_number": "TB-0002", "revision": "0"},
+    {"path": "sources/tender_conditions_rev1.docx", "role": "source", "doc_type": "tender_conditions", "document_number": "TB-0002", "revision": "1"},
+    {"path": "sources/scope_of_supply.xlsx", "role": "source", "doc_type": "scope_of_supply"},
+    {"path": "template/bid_form.docx", "role": "template_to_fill", "doc_type": "template"}
+  ],
+  "line_items": [],
+  "field_schema": {
+    "sections": [
+      {"section_id": "bidder", "title": "Bidder details"},
+      {"section_id": "questionnaire", "title": "Questionnaire"},
+      {"section_id": "schedule", "title": "Delivery schedule"},
+      {"section_id": "deviations", "title": "Deviations"}
+    ],
+    "fields": [
+      {"field_id": "company_name", "label": "Company name", "location": "table1/row1/col2", "section_id": "bidder"},
+      {"field_id": "contact_name", "label": "Contact name", "location": "table1/row2/col2", "section_id": "bidder"},
+      {"field_id": "contact_email", "label": "Contact email", "location": "table1/row3/col2", "section_id": "bidder"},
+      {"field_id": "valves_in_scope", "label": "Valves in scope", "location": "table1/row4/col2", "expected_type": "number", "section_id": "bidder"},
+      {"field_id": "q_iso_9001", "label": "Does the Manufacturer hold ISO 9001 certification?", "location": "table2/row2/col2:3", "expected_type": "choice", "section_id": "questionnaire"},
+      {"field_id": "q_warranty_24m", "label": "Can the Manufacturer comply with the 24-month warranty requirement?", "location": "table2/row3/col2:3", "expected_type": "choice", "section_id": "questionnaire"},
+      {"field_id": "q_material_certs", "label": "Are material certificates to EN 10204 3.1 required?", "location": "table2/row4/col2:3", "expected_type": "choice", "section_id": "questionnaire"},
+      {"field_id": "q_fire_safe", "label": "Is the Manufacturer able to provide fire-safe certified valves?", "location": "table2/row5/col2:3", "expected_type": "choice", "section_id": "questionnaire"},
+      {"field_id": "q_spares", "label": "Are spare parts for two years of operation required?", "location": "table2/row6/col2:3", "expected_type": "choice", "section_id": "questionnaire"},
+      {"field_id": "schedule_drawings_weeks", "label": "Submission of drawings", "location": "table3/row2/col2", "expected_type": "number", "unit_hint": "weeks", "section_id": "schedule"},
+      {"field_id": "schedule_delivery_weeks", "label": "Delivery of goods", "location": "table3/row3/col2", "expected_type": "number", "unit_hint": "weeks", "section_id": "schedule"},
+      {"field_id": "schedule_inspection_weeks", "label": "Inspection and testing", "location": "table3/row4/col2", "expected_type": "number", "unit_hint": "weeks", "section_id": "schedule"},
+      {"field_id": "deviations", "label": "Deviations", "location": "table4/row2:3/col1:4", "section_id": "deviations"}
+    ]
+  },
+  "fields": [
+    {"field_id": "company_name", "value": "Fixture Manufacturer Ltd", "status": "profile", "profile_reference": "manufacturer_profile.yaml#legal_name"},
+    {"field_id": "contact_name", "value": "Test Contact", "status": "profile", "profile_reference": "manufacturer_profile.yaml#contact_name"},
+    {"field_id": "contact_email", "value": "contact@example.invalid", "status": "profile", "profile_reference": "manufacturer_profile.yaml#contact_email"},
+    {"field_id": "valves_in_scope", "value": "8", "status": "extracted", "source_document": "sources/scope_of_supply.xlsx", "locator": "Scope!B4", "quote": "Total valves in scope: 8", "quote_verified": true},
+
+    {"field_id": "q_iso_9001", "value": "Yes", "status": "profile", "profile_reference": "manufacturer_profile.yaml#quality_certifications"},
+    {"field_id": "q_warranty_24m", "value": null, "status": "manufacturer_decision", "notes": "Tender requires 24 months (rev 1, paragraph:8); profile standard is 12 months. Accepting is a commercial commitment, so it is drafted for the Manufacturer to decide."},
+    {"field_id": "q_material_certs", "value": "Yes", "status": "extracted", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:9", "quote": "Material certificates to EN 10204 3.1 are required for all pressure-retaining parts.", "quote_verified": true},
+    {"field_id": "q_fire_safe", "value": "VTA", "status": "vta", "notes": "Original marker VTA in table2/row5/col4 preserved."},
+    {"field_id": "q_spares", "value": null, "status": "not_specified"},
+
+    {"field_id": "schedule_drawings_weeks", "value": "4", "unit": "weeks", "status": "extracted", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:7", "quote": "Submission of drawings is required within 4 weeks after purchase order.", "quote_verified": true},
+    {"field_id": "schedule_delivery_weeks", "value": null, "status": "conflict", "notes": "Revisions 0 and 1 disagree; reported, not resolved.", "candidates": [
+      {"value": "30", "unit": "weeks", "source_document": "sources/tender_conditions_rev0.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 30 weeks after purchase order.", "revision": "0"},
+      {"value": "34", "unit": "weeks", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 34 weeks after purchase order.", "revision": "1"}
+    ]},
+    {"field_id": "schedule_inspection_weeks", "value": "VTC", "status": "vtc", "notes": "Tender: dates to be confirmed with the Contractor."},
+
+    {"field_id": "deviations", "value": null, "status": "manufacturer_decision", "notes": "No deviation is declared on behalf of the Manufacturer; rows stay empty."}
+  ],
+  "suggestions": [],
+  "conflicts": [
+    {"label": "Delivery of goods (weeks after PO)", "candidates": [
+      {"value": "30", "unit": "weeks", "source_document": "sources/tender_conditions_rev0.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 30 weeks after purchase order.", "revision": "0"},
+      {"value": "34", "unit": "weeks", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 34 weeks after purchase order.", "revision": "1"}
+    ], "recommendation": "Recommendation only: revision 1 is the latest revision; confirm with the Contractor."}
+  ],
+  "vta_vtc": [
+    {"kind": "vta", "field_id": "q_fire_safe", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:10", "quote": "Fire-safe design: VTA - Manufacturer to advise the applicable fire test standard.", "template_cell": "table2/row5/col4"},
+    {"kind": "vtc", "field_id": "schedule_inspection_weeks", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:11", "quote": "Final inspection and testing dates: VTC - to be confirmed with the Contractor."}
+  ],
+  "summary": {
+    "key_dates": [
+      {"label": "Tender due date", "text": "22 April 2030", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:3", "quote": "Tender due date: 22 April 2030."}
+    ],
+    "validity": {"label": "Tender validity", "text": "60 days", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:4", "quote": "Tender validity: 60 days."},
+    "guarantees": [],
+    "tc_highlights": [
+      {"label": "Warranty", "text": "24 months from commissioning", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:8", "quote": "Warranty period is 24 months from commissioning."}
+    ],
+    "liquidated_damages": [
+      {"label": "Liquidated damages", "text": "1% of order value per week, capped at 10%", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:12", "quote": "Liquidated damages: 1% of order value per week of delay, capped at 10%."}
+    ],
+    "incoterms": {"label": "Incoterms", "text": "FCA Manufacturer works", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:5", "quote": "Incoterms: FCA Manufacturer works."},
+    "delivery": null,
+    "sdrl_items": [
+      {"label": "Material certificates", "text": "EN 10204 3.1 for pressure-retaining parts", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:9", "quote": "Material certificates to EN 10204 3.1 are required for all pressure-retaining parts."}
+    ],
+    "vta_vtc": [
+      {"label": "VTA: fire test standard", "text": "Manufacturer to advise", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:10", "quote": "Fire-safe design: VTA - Manufacturer to advise the applicable fire test standard."},
+      {"label": "VTC: inspection dates", "text": "To be confirmed with the Contractor", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:11", "quote": "Final inspection and testing dates: VTC - to be confirmed with the Contractor."}
+    ],
+    "risks": [
+      {"title": "Delivery period differs between revisions", "description": "Revision 0 says 30 weeks, revision 1 says 34 weeks.", "severity": "high", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 34 weeks after purchase order."}
+    ],
+    "conflicts": [
+      {"label": "Delivery of goods (weeks after PO)", "candidates": [
+        {"value": "30", "unit": "weeks", "source_document": "sources/tender_conditions_rev0.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 30 weeks after purchase order.", "revision": "0"},
+        {"value": "34", "unit": "weeks", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:6", "quote": "Delivery of goods shall be completed 34 weeks after purchase order.", "revision": "1"}
+      ], "recommendation": "Recommendation only: revision 1 is the latest revision; confirm with the Contractor."}
+    ],
+    "manufacturer_decisions": [
+      {"label": "Warranty", "text": "Accepting the 24-month warranty is a Manufacturer decision.", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:8", "quote": "Warranty period is 24 months from commissioning."},
+      {"label": "Liquidated damages", "text": "Acceptance of liquidated damages is a Manufacturer decision.", "source_document": "sources/tender_conditions_rev1.docx", "locator": "paragraph:12", "quote": "Liquidated damages: 1% of order value per week of delay, capped at 10%."}
+    ]
+  }
+}
