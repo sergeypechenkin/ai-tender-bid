@@ -3,7 +3,7 @@
 Location convention (all indices 1-based, stable for a given file, never hard-coded per form):
 - ``tableN/rowR/colC``        one table cell
 - ``tableN/rowR/colA:B``      a column range in one row (e.g. Yes/No choice cells)
-- ``tableN/rowR/colA:B``      also used per blank row of free-form tables (deviations): one field per row
+- ``tableN/rowR/colA:B``      also one field per blank row of free-form tables
 - ``paragraphN``              the Nth body-level paragraph (free-text answer block)
 Tables and paragraphs are counted in document order among body-level elements only.
 
