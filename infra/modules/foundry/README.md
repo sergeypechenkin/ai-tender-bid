@@ -35,7 +35,7 @@ Parameters of `main.bicep`:
 | `logAnalyticsWorkspaceId` (required) | | Monitoring module output `logAnalyticsWorkspaceId`. |
 | `reasoningDeployment` | `reasoning`: `gpt-5.4` `2026-03-05`, 50 | Type `modelDeploymentType`. |
 | `smallDeployment` | `classifier`: `gpt-5.4-mini` `2026-03-17`, 50 | Classification and vision fallback. |
-| `embeddingDeployment` | `embeddings`: `text-embedding-3-small` `1`, 50 | No explicit policy attached (the service still reports its default, see Guardrails). |
+| `embeddingDeployment` | `embeddings`: `text-embedding-3-small` `1`, 50 | Bicep sends no policy (`null`); ARM reports `Microsoft.DefaultV2` anyway, see the embeddings finding. |
 | `textGuardrailPolicyName` | `Microsoft.DefaultV2` | Text models only. |
 | `inferenceUserPrincipalIds` | `[]` | Optional; creates **Cognitive Services OpenAI User** assignments. |
 | `vnetId`, `privateEndpointSubnetId` | `''` | Required in private mode (network module outputs `vnetId`, `privateEndpointSubnetId`). |
@@ -171,21 +171,22 @@ give partial evidence only.
 
 - Bicep sets `raiPolicyName: null` for embeddings (no explicit attachment) and the text policy explicitly for text models.
 - Microsoft Learn, [Default safety policies in Microsoft Foundry](https://learn.microsoft.com/en-us/azure/foundry/guardrails/default-safety-policies)
-  (updated 2026-10-09): default safety policies "apply to all models, except transcription models". So the service
-  assigns `Microsoft.DefaultV2` to a deployment created without a policy; that is the inherited default, not our
-  attachment. The ARM property cannot express "no policy" for a non-transcription model.
-- Not established: whether DefaultV2 filters anything on embeddings. The page documents DefaultV2 settings only
-  for text, vision chat, image generation and audio models, with no embeddings section; no primary source found
-  states embeddings are filtered or exempt. Treat it as unproven, not as an effective text filter.
-- The smoke criterion "no policy on embeddings" was therefore invalid; it now fails only for a policy other than
-  the service default (`--default-policy`). Text deployments must still carry a policy. Security is not weakened.
-- Human follow-up: in the portal, confirm the embeddings deployment shows the default policy, not a custom one;
-  if INF-06 needs documented exemption, ask Microsoft support or record it as an accepted service default.
+  (updated 2026-10-09): default safety policies "apply to all models, except transcription models". This makes an
+  inherited default plausible, but it is an inference: ARM reporting `Microsoft.DefaultV2` cannot distinguish an
+  explicit attachment from a service-inherited default (and no source states how `null` is resolved).
+- Not established: deployment intent, or whether DefaultV2 filters anything on embeddings. The page documents
+  DefaultV2 settings only for text, vision chat, image generation and audio models, with no embeddings section.
+- Consequently the rule "no text content filter on embeddings" is **not verified**. The smoke test no longer
+  treats the default as a violation (it fails only for another policy, `--default-policy`) but prints an
+  `UNVERIFIED:` line and its control-plane PASS means only "no violations detected". Text deployments must still
+  carry a policy.
+- Human follow-up: record the observation as unverified in #5/#10; obtain Microsoft documentation or support
+  confirmation of effective embeddings behavior, or accept DefaultV2 as a documented service default.
 
 ### Steps (public `dev`, developer credential: partial evidence)
 
 1. `az login`; confirm the signed-in user has Reader plus Cognitive Services OpenAI User on the account.
-2. Control plane (expected: `PASS: control plane configuration (compliant)`, then one
+2. Control plane (expected: `PASS: control plane configuration (no violations detected)`, plus an `UNVERIFIED:` line for the embeddings policy, then one
    `deployment ...` line per model with `DataZoneStandard`, expected model/version, `state=Succeeded`):
    ```powershell
    python scripts/foundry/smoke_test.py --mode control-plane --subscription-id <id> `
@@ -209,7 +210,7 @@ give partial evidence only.
    Deployable capacity is confirmed only by the deployment having `state=Succeeded` (step 2) after
    deploying with the requested capacity. If a deployment fails for capacity, record the error and
    try lower capacity or another candidate (INF-06).
-5. Guardrails: step 2 verifies a policy is attached to each text deployment and that embeddings carry no policy other than the service default `Microsoft.DefaultV2` (see below).
+5. Guardrails: step 2 verifies a policy is attached to each text deployment and that embeddings carry no policy other than `Microsoft.DefaultV2`; the default itself is reported `UNVERIFIED` (see below).
    Then in the Foundry portal (Guardrails and controls) confirm the policy is `Microsoft.DefaultV2`
    or the intended one and its filters are enabled. Do not send harmful prompts to prove blocking.
 6. Content-free telemetry: step 2 fails when any resource-log category is enabled. Then, in Log
@@ -244,7 +245,7 @@ availability result above as its listing/quota input.
 INF-02 deployed and `state=Succeeded` for the candidate versions; the availability/quota output for
 every candidate (and alternatives if one is missing in `DataZoneStandard`); the deployment metadata lines
 from step 2 and the three data-plane PASS results recorded per model/version/capacity; confirmation
-that the embedding deployment carries no explicitly attached policy (only the service default); and the managed-identity run above for any
+the recorded `UNVERIFIED` embeddings-policy outcome (resolved or accepted as a service default); and the managed-identity run above for any
 statement that the workload identity works.
 
 ## Operating notes

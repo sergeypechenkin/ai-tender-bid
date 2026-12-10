@@ -56,8 +56,8 @@ def evaluate_control_plane(
         if sku != "DataZoneStandard":
             problems.append(f"deployment {name} is {sku}, expected DataZoneStandard")
         policy = deployment.get("properties", {}).get("raiPolicyName")
-        # The service attaches its default policy to every deployment when none is requested, so
-        # only a policy other than that default indicates an explicit attachment.
+        # ARM metadata cannot tell an explicit default attachment from a service-inherited one, so
+        # the default value is reported as unverified (see unverified_notes), not as a violation.
         if name == embedding_name and policy and policy != default_policy:
             problems.append(f"embedding deployment {name} has a text content filter ({policy})")
         if name != embedding_name and not policy:
@@ -68,6 +68,22 @@ def evaluate_control_plane(
             + ", ".join(sorted(diagnostic_categories))
         )
     return problems
+
+
+def unverified_notes(
+    deployments: list[dict[str, Any]], embedding_name: str, default_policy: str
+) -> list[str]:
+    """Observations ARM metadata cannot settle; they are never a PASS for the issue rule."""
+    notes: list[str] = []
+    for deployment in deployments:
+        policy = deployment.get("properties", {}).get("raiPolicyName")
+        if deployment.get("name") == embedding_name and policy == default_policy:
+            notes.append(
+                f"embedding deployment reports {policy}: ARM cannot show whether it was set "
+                "explicitly or inherited, and its effective behavior on embeddings is not "
+                "documented; the rule 'no text content filter on embeddings' is NOT verified"
+            )
+    return notes
 
 
 def evaluate_account_state(account: dict[str, Any], location: str) -> list[str]:
@@ -220,8 +236,12 @@ def main() -> int:
             args.default_policy,
         ) + evaluate_account_state(account, args.location)
         ok = _report(
-            "control plane configuration", not problems, "; ".join(problems) or "compliant"
+            "control plane configuration",
+            not problems,
+            "; ".join(problems) or "no violations detected",
         )
+        for note in unverified_notes(deployments, args.embedding_deployment, args.default_policy):
+            print(f"UNVERIFIED: {note}")
         for line in describe_deployments(deployments):
             print(f"  deployment {line}")
     if args.mode == "control-plane":

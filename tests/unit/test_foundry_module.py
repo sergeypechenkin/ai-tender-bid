@@ -241,3 +241,11 @@ def test_embedding_service_default_policy_is_not_a_violation() -> None:
     assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding") == []
     deployments[1]["properties"] = {"raiPolicyName": "custom"}
     assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding")
+
+
+def test_default_embedding_policy_is_reported_unverified() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    notes = smoke.unverified_notes(deployments, "embedding", "Microsoft.DefaultV2")
+    assert len(notes) == 1 and "NOT verified" in notes[0]
+    assert smoke.unverified_notes(_deployments(), "embedding", "Microsoft.DefaultV2") == []
