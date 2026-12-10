@@ -211,6 +211,19 @@ once as the worker identity and once as the web identity, in `demo` from the VNe
 developer/operator step with Reader. A permission failure (`HTTP 401/403`) for either identity means the
 OpenAI User assignment is missing or not yet propagated; fix via the access bootstrap, not with keys.
 
+### Evidence status (user-reported, not independently verified)
+
+| Item | Status |
+|---|---|
+| `check_model_availability.py`, `swedencentral`, intended subscription | User reported `OK` for `gpt-5.4` `2026-03-05`, `gpt-5.4-mini` `2026-03-17` and `text-embedding-3-small` `1`: listed with a `DataZoneStandard` SKU and at least 50K TPM quota remaining. Raw output not attached; attach it to the issue. |
+| Deployable capacity | **Not proven.** Remaining quota is an allowance, not a capacity guarantee. Only a deployment reaching `state=Succeeded` shows it. |
+| Control-plane smoke (guardrails, keys off, diagnostics, region) | Not run. |
+| Data-plane smoke (structured output, vision, embeddings) | Not run; no live smoke result exists. |
+| Managed-identity run | Not possible yet (missing MI-bound mechanism). |
+
+So #5 acceptance and the INF-06 (#10) "tested capacity" and smoke criteria remain open. #10 may use the
+availability result above as its listing/quota input.
+
 ### Prerequisites for INF-06 (model validation)
 
 INF-02 deployed and `state=Succeeded` for the candidate versions; the availability/quota output for
