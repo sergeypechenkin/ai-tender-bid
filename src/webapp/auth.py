@@ -38,6 +38,13 @@ def http_jwks_fetcher(tenant_id: str) -> JwksFetcher:
     return fetch
 
 
+def _string_claim(claims: dict[str, Any], name: str) -> frozenset[str]:
+    value = claims.get(name, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise HTTPException(401, "Invalid token")
+    return frozenset(value)
+
+
 class TokenVerifier:
     def __init__(self, settings: Settings, fetch_jwks: JwksFetcher | None = None) -> None:
         if not (settings.entra_tenant_id and settings.entra_audience and settings.allowed_group_id):
@@ -55,7 +62,14 @@ class TokenVerifier:
         unknown = kid not in self._keys
         if stale or (unknown and time.monotonic() - self._fetched_at > _JWKS_MIN_REFRESH_SECONDS):
             jwks = await self._fetch()
-            self._keys = {k["kid"]: jwt.PyJWK(k).key for k in jwks.get("keys", []) if "kid" in k}
+            keys: dict[str, Any] = {}
+            for k in jwks.get("keys", []):
+                if isinstance(k, dict) and isinstance(k.get("kid"), str):
+                    try:
+                        keys[k["kid"]] = jwt.PyJWK(k).key
+                    except jwt.PyJWTError:
+                        continue
+            self._keys = keys
             self._fetched_at = time.monotonic()
         return self._keys.get(kid)
 
@@ -63,7 +77,7 @@ class TokenVerifier:
         try:
             header = jwt.get_unverified_header(token)
             kid = header.get("kid")
-            key = await self._key_for(kid) if kid else None
+            key = await self._key_for(kid) if isinstance(kid, str) and kid else None
             if key is None or header.get("alg") != "RS256":
                 raise HTTPException(401, "Invalid token")
             claims = jwt.decode(
@@ -74,16 +88,19 @@ class TokenVerifier:
                 issuer=self._issuer,
                 options={"require": ["exp", "iss", "aud", "oid"]},
             )
-        except (jwt.PyJWTError, httpx.HTTPError, KeyError, ValueError):
+        except (jwt.PyJWTError, httpx.HTTPError, KeyError, ValueError, TypeError, AttributeError):
             raise HTTPException(401, "Invalid token") from None
-        if "groups" not in claims and "groups" in claims.get("_claim_names", {}):
+        names = claims.get("_claim_names")
+        if "groups" not in claims and isinstance(names, dict) and "groups" in names:
             raise HTTPException(403, "Group membership cannot be determined from this token")
-        groups = frozenset(claims.get("groups", []))
+        oid = claims.get("oid")
+        if not isinstance(oid, str) or not oid:
+            raise HTTPException(401, "Invalid token")
+        groups = _string_claim(claims, "groups")
+        roles = _string_claim(claims, "roles")
         if self._settings.allowed_group_id not in groups:
             raise HTTPException(403, "User is not in the allowed security group")
-        return Principal(
-            user_id=str(claims["oid"]), groups=groups, roles=frozenset(claims.get("roles", []))
-        )
+        return Principal(user_id=oid, groups=groups, roles=roles)
 
 
 async def current_principal(request: Request) -> Principal:

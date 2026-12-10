@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import time
 import tracemalloc
 from collections.abc import AsyncIterator, Iterator
@@ -287,3 +289,61 @@ async def test_large_upload_streams_with_flat_memory(env: Env) -> None:
     assert r.status_code == 201 and r.json()["size_bytes"] == count * len(chunk)
     assert env.blobs.chunks > 1 and env.blobs.max_chunk <= 1024 * 1024
     assert peak < 16 * 1024**2
+
+
+def _forged(headers: dict[str, Any], **claims: Any) -> dict[str, str]:
+    base: dict[str, Any] = {
+        "oid": "user-1",
+        "aud": AUDIENCE,
+        "iss": f"https://login.microsoftonline.com/{TENANT}/v2.0",
+        "exp": int(time.time()) + 600,
+        "groups": [GROUP],
+    }
+    if isinstance(headers.get("kid"), str):
+        encoded = jwt.encode({**base, **claims}, KEY, algorithm="RS256", headers=headers)
+    else:
+        # PyJWT refuses to sign a non-string kid, so craft an unsigned-looking token by hand.
+        def part(d: dict[str, Any]) -> str:
+            return base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
+
+        encoded = f"{part({'alg': 'RS256', **headers})}.{part({**base, **claims})}.c2ln"
+    return {"Authorization": f"Bearer {encoded}"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "claims", "expected"),
+    [
+        ({"kid": 5}, {}, 401),
+        ({"kid": ["k1"]}, {}, 401),
+        ({"kid": {"a": 1}}, {}, 401),
+        ({"kid": "k1"}, {"groups": GROUP}, 401),
+        ({"kid": "k1"}, {"groups": {"x": GROUP}}, 401),
+        ({"kid": "k1"}, {"groups": [GROUP, 7]}, 401),
+        ({"kid": "k1"}, {"roles": "Catalog.Admin"}, 401),
+        ({"kid": "k1"}, {"roles": [["Catalog.Admin"]]}, 401),
+        ({"kid": "k1"}, {"oid": 7}, 401),
+        ({"kid": "k1"}, {"oid": ["u"]}, 401),
+        ({"kid": "k1"}, {"groups": None}, 401),
+        ({"kid": "k1"}, {"groups": [], "_claim_names": "x"}, 403),
+        ({"kid": "k1"}, {"groups": [], "_claim_names": ["groups"]}, 403),
+    ],
+)
+async def test_malformed_token_shapes_fail_closed(
+    env: Env, headers: dict[str, Any], claims: dict[str, Any], expected: int
+) -> None:
+    async with env.client() as c:
+        r = await c.get("/api/packages", headers=_forged(headers, **claims))
+        assert r.status_code == expected
+
+
+async def test_garbage_tokens_and_jwks_fail_closed(env: Env) -> None:
+    async def bad_jwks() -> dict[str, Any]:
+        return {"keys": [None, "x", {"kid": 3}, {"kid": "k1", "kty": "RSA"}, {"kid": ["k"]}]}
+
+    env.app.state.verifier = TokenVerifier(env.settings, bad_jwks)
+    async with env.client() as c:
+        for value in ("Bearer a.b.c", "Bearer ", "Basic abc", "Bearer " + token().split(".")[0]):
+            assert (
+                await c.get("/api/packages", headers={"Authorization": value})
+            ).status_code == 401
+        assert (await c.get("/api/packages", headers=auth())).status_code == 401

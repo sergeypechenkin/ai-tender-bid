@@ -46,11 +46,12 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 |---|---|---|
 | Blob container `packages` | Storage Blob Data Contributor | Storage Blob Data Contributor |
 | Blob container `outputs` | Storage Blob Data Reader | Storage Blob Data Contributor |
-| Blob container `catalog` | none | Storage Blob Data Contributor |
+| Blob container `catalog` | Storage Blob Data Contributor (WEB-01 admin catalog upload; built-in role, no narrower one exists) | Storage Blob Data Contributor |
 | Blob container `config` | none | Storage Blob Data Reader |
 | Queue `package-jobs` | Storage Queue Data Message Sender | Storage Queue Data Contributor |
 | Queue `package-jobs-poison` (INF-04 proposal) | none | Storage Queue Data Contributor |
-| Cosmos `packages`, `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
+| Cosmos `packages` | custom `tender-web-package-write` (readMetadata, items create/read/replace, executeQuery) | `tender-worker-items` (database scope) |
+| Cosmos `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
 | Cosmos `results` | **none** | `tender-worker-items` |
 | AI Search service | Search Index Data Reader | Search Index Data Contributor |
 | Document Intelligence | none | Cognitive Services User |
@@ -65,8 +66,8 @@ role is added. See the [worker runbook](../worker/README.md).
 ## Open decisions (not silently widened)
 
 - Search roles are service-scoped: index objects are data-plane and cannot be ARM role scopes. The web app is read-only; `package_id` isolation is enforced by the query filter in application code.
-- Web has no `replace`/`upsert`/`delete` on Cosmos `packages`/`jobs`. If the web flow needs to update package metadata (for example marking templates) or delete, that needs a reviewed role change.
-- Web has no access to `catalog` blobs. If the admin catalog-upload page runs in the web app, it needs a reviewed Blob write grant on `catalog`.
+- Web has `replace` only on Cosmos `packages` (WEB-01: uploads, preparation state, roles) and no `upsert`/`delete`; `jobs` stays create/read. Deleting packages needs a reviewed role change.
+- Web gets Blob Data Contributor on `catalog` only for the admin catalog upload (WEB-01); the admin check is enforced in application code.
 - Functions host/deployment storage is a separate account/role set in the
   [worker module](../worker/README.md). Durable history uses DTS only, not this
   account or an Azure Storage provider fallback.
@@ -110,5 +111,5 @@ Offline tests and compile do not prove these acceptance criteria. After deployme
    It seeds two synthetic documents, checks a `package_id` filter returns only one, then deletes them.
 2. Negative RBAC: the same file asserts the web identity gets 403 writing indexes and querying Cosmos `results`.
 3. Negative tests require an authenticated positive control first (a permitted call with the same token must succeed), then the denied call must return 403; 401 is a failure (invalid token). Search isolation retries the filtered query for a bounded time to allow indexing visibility and checks per-document upload results; unexpected denied-write successes are cleaned up.
-4. Also confirm manually: web can create/read `packages` and `jobs` items but not replace/delete; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not read `catalog` or receive queue messages; Document Intelligence rejects the web identity.
+4. Also confirm manually: web can create/read/replace `packages` and create/read `jobs` items but not replace `jobs` or delete either; web can write `catalog` blobs; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not receive queue messages; Document Intelligence rejects the web identity.
 5. Private mode: repeat from the VNet-integrated app/worker; confirm public access is rejected and DNS resolves to private IPs.

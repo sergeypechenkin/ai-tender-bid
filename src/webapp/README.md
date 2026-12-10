@@ -24,9 +24,13 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 Package items add `uploads[]`, `preparation_status` (`none|requested|prepared|failed`) and
 `preparation_job_id`. Workers (ING-01) must populate `files[]` and set `prepared`/`failed`.
 
+## Infrastructure grants (in IaC, not yet deployed)
+- Cosmos custom role `tender-web-package-write` (create/read/replace/query, no delete/upsert)
+  on `packages`; `jobs` stays create/read only; no access to `results`.
+- Storage Blob Data Contributor for the web identity on the `catalog` container only.
+
 ## Known prerequisites not met by merged infra
-- Cosmos role `tender-web-create-read` has no `items/replace`; the web app needs it on
-  `packages` (upload records, preparation state, roles) before these writes work.
-- The web identity has no `catalog` container role; admin catalog upload needs one.
+- The grants above need a reviewed deployment before these endpoints work in an environment.
+- Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
 - No worker yet consumes preparation jobs or re-indexes catalog uploads.
 - Not in this issue: start-processing, status/retry/cancel, downloads, delete, chat.
