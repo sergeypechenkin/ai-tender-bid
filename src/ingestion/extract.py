@@ -14,6 +14,7 @@ use fakes. Document content is never logged; messages carry no file content.
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
@@ -35,7 +36,11 @@ from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import PackageFile
 
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2
+# Issues that may disappear on a re-run (vision/parser unavailable, limits); never cached.
+RETRYABLE_CODES = frozenset(
+    {"page_unreadable", "vision_page_limit", "page_render_failed", "file_unreadable", "no_content"}
+)
 SCHEMA_VERSION = 1
 LAYOUT_EXTS = frozenset({".pdf", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".pptx"})
 IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff"})
@@ -65,6 +70,7 @@ class ExtractionIssue:
     code: str
     message: str
     page: int | None = None
+    locator: str | None = None
 
 
 @dataclass
@@ -111,6 +117,8 @@ class ExtractionOutcome:
     block_count: int = 0
     issue_count: int = 0
     usage: Usage = field(default_factory=Usage)
+    # False = output holds retryable gaps; it is rewritten on the next run, never cached.
+    complete: bool = True
 
 
 class PageTranscription(BaseModel):
@@ -293,13 +301,45 @@ def extract_docx(data: bytes) -> list[Block]:
     return blocks
 
 
-def extract_xlsx(data: bytes) -> list[Block]:
+def _formula_text(value: object) -> str | None:
+    text = getattr(value, "text", value)  # array formulas wrap the text
+    return text if isinstance(text, str) and text.startswith("=") else None
+
+
+def extract_xlsx(data: bytes, issues: list[ExtractionIssue] | None = None) -> list[Block]:
+    """Cached values are used; a formula with no cached value keeps its formula text and is
+    reported (``formula_no_cached_value``) so computed content is never silently dropped."""
+    issues = issues if issues is not None else []
     wb = load_workbook(io.BytesIO(data), data_only=True)
+    wb_formulas = load_workbook(io.BytesIO(data), data_only=False)
     blocks: list[Block] = []
     for ws in wb.worksheets:
+        uncached = 0
+        merged_rows: list[list[object]] = []
+        for values, formulas in zip(
+            ws.iter_rows(values_only=True),
+            wb_formulas[ws.title].iter_rows(values_only=True),
+            strict=False,
+        ):
+            out_row: list[object] = []
+            for value, formula in zip(values, formulas, strict=False):
+                if value is None and (text := _formula_text(formula)) is not None:
+                    uncached += 1
+                    value = text
+                out_row.append(value)
+            merged_rows.append(out_row)
+        if uncached:
+            issues.append(
+                ExtractionIssue(
+                    "formula_no_cached_value",
+                    f"{uncached} formula cell(s) in sheet have no cached value; "
+                    "formula text kept instead of a result",
+                    locator=f"'{ws.title}'",
+                )
+            )
         rows = [
-            (r, list(vals))
-            for r, vals in enumerate(ws.iter_rows(values_only=True), start=1)
+            (r, vals)
+            for r, vals in enumerate(merged_rows, start=1)
             if any(v is not None and str(v).strip() for v in vals)
         ]
         if rows:
@@ -415,8 +455,16 @@ def build_document(
             }
             for b in blocks
         ],
-        "issues": [{"code": i.code, "message": i.message, "page": i.page} for i in issues],
+        "issues": [
+            {"code": i.code, "message": i.message, "page": i.page, "locator": i.locator}
+            for i in issues
+        ],
+        "complete": is_complete(issues),
     }
+
+
+def is_complete(issues: Sequence[ExtractionIssue]) -> bool:
+    return not any(i.code in RETRYABLE_CODES for i in issues)
 
 
 def _is_current(existing: bytes | None, file: PackageFile) -> bool:
@@ -431,6 +479,7 @@ def _is_current(existing: bytes | None, file: PackageFile) -> bool:
         and doc.get("sha256") == file.sha256
         and doc.get("extractor_version") == EXTRACTOR_VERSION
         and doc.get("schema_version") == SCHEMA_VERSION
+        and doc.get("complete") is True
     )
 
 
@@ -449,6 +498,8 @@ async def extract_file(
     if file.duplicate_of:
         log.info("extract.skipped_duplicate", package_id=package_id, file_id=file.id)
         return ExtractionOutcome(file.id, "skipped_duplicate")
+    if hashlib.sha256(data).hexdigest() != file.sha256:
+        raise ValueError("Input bytes do not match the package file SHA-256")
     path = output_path(settings, package_id, file.id)
     if _is_current(await store.read(path), file):
         log.info("extract.unchanged", package_id=package_id, file_id=file.id)
@@ -464,7 +515,7 @@ async def extract_file(
             blocks = (
                 extract_docx(data)
                 if ext == ".docx"
-                else extract_xlsx(data)
+                else extract_xlsx(data, issues)
                 if ext == ".xlsx"
                 else extract_text(data)
             )
@@ -489,4 +540,6 @@ async def extract_file(
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
     )
-    return ExtractionOutcome(file.id, "extracted", path, len(blocks), len(issues), usage)
+    return ExtractionOutcome(
+        file.id, "extracted", path, len(blocks), len(issues), usage, is_complete(issues)
+    )

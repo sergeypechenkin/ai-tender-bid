@@ -35,11 +35,15 @@ dev = [
     "pypdf>=4",
     "reportlab>=4",
     "pillow>=10",
+    "setuptools>=70",
     "types-openpyxl>=3.1",
 ]
 
 [tool.setuptools.packages.find]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.prompts" = ["*.md"]
 
 [tool.ruff]
 line-length = 100

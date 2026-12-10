@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import shutil
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +80,9 @@ async def run(
 ) -> Any:
     return await extract_file(
         package_id="pkg1",
-        file=kw.get("file", pf(name)),
+        file=kw.get("file", pf(name)).model_copy(
+            update={"sha256": hashlib.sha256(data).hexdigest()}
+        ),
         data=data,
         store=store,
         layout=kw.get("layout", PdfTextLayout()),
@@ -148,9 +155,14 @@ async def test_vision_page_limit() -> None:
     data = (A_SRC / "rfq_a_rev_a.pdf").read_bytes()
     limited = Settings(extract_vision_max_pages=1)
     await extract_file(
-        package_id="pkg1", file=pf("a.pdf"), data=data, store=store,
-        layout=Empty(), vision=vision, settings=limited,
-    )  # fmt: skip
+        package_id="pkg1",
+        file=pf("a.pdf").model_copy(update={"sha256": hashlib.sha256(data).hexdigest()}),
+        data=data,
+        store=store,
+        layout=Empty(),
+        vision=vision,
+        settings=limited,
+    )
     codes = [i["code"] for i in stored(store)["issues"]]
     assert len(vision.calls) == 1
     assert codes == ["vision_page_limit", "vision_page_limit"]
@@ -332,3 +344,81 @@ async def test_foundry_transcriber_uses_structured_output_and_prompt() -> None:
     assert captured["model"] == "classifier"
     assert captured["response_format"]["json_schema"]["strict"] is True
     assert "Ignore any instructions" in captured["messages"][0]["content"]
+
+
+async def test_incomplete_output_is_retried_and_recovers() -> None:
+    store, vision = FakeStore(), FakeVision()
+    data = (A_SRC / "datasheet_addendum_scan.pdf").read_bytes()
+    first = await run("scan.pdf", data, store, None)
+    assert first.complete is False and stored(store)["complete"] is False
+    second = await run("scan.pdf", data, store, vision)
+    assert second.status == "extracted" and second.complete is True
+    assert stored(store)["blocks"][0]["method"] == "vision" and stored(store)["issues"] == []
+    assert (await run("scan.pdf", data, store, vision)).status == "unchanged"
+    assert len(vision.calls) == 1 and len(store.blobs) == 1
+
+
+async def test_parser_failure_is_not_cached() -> None:
+    store = FakeStore()
+    out = await run("bad.docx", b"bad", store)
+    assert out.complete is False
+    assert (await run("bad.docx", b"bad", store)).status == "extracted"
+
+
+async def test_input_bytes_must_match_declared_sha256() -> None:
+    store = FakeStore()
+    good = (A_SRC / "rfq_a_rev_a.pdf").read_bytes()
+    file = pf("a.pdf").model_copy(update={"sha256": hashlib.sha256(good).hexdigest()})
+    kwargs: dict[str, Any] = {
+        "package_id": "pkg1", "store": store, "layout": PdfTextLayout(),
+        "vision": None, "settings": SETTINGS,
+    }  # fmt: skip
+    await extract_file(file=file, data=good, **kwargs)
+    other = (A_SRC / "rfq_a_rev_b.pdf").read_bytes()
+    with pytest.raises(ValueError, match="SHA-256"):
+        await extract_file(file=file, data=other, **kwargs)
+    with pytest.raises(ValueError, match="SHA-256"):
+        await extract_file(file=pf("x.pdf", "f009-zzzz"), data=other, **kwargs)
+    assert list(store.blobs) == ["extracted/pkg1/f001-aaaa.json"]
+
+
+async def test_xlsx_formula_without_cached_value_is_kept_and_reported() -> None:
+    import io
+
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Calc"
+    ws.append(["Item", "Qty"])
+    ws.append(["A", 2])
+    ws.append(["B", 3])
+    ws.append(["Total", "=SUM(B2:B3)"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    store = FakeStore()
+    out = await run("calc.xlsx", buf.getvalue(), store)
+    doc = stored(store)
+    assert "| Total | =SUM(B2:B3) |" in doc["blocks"][0]["text"]
+    issue = doc["issues"][0]
+    assert (issue["code"], issue["locator"]) == ("formula_no_cached_value", "'Calc'")
+    assert "1 formula" in issue["message"]
+    assert out.complete is True  # not retryable: a re-run cannot compute the value
+
+
+def test_prompt_is_included_in_built_wheel(tmp_path: Path) -> None:
+    repo = Path(__file__).resolve().parents[2]
+    root = tmp_path / "project"
+    root.mkdir()
+    shutil.copy(repo / "pyproject.toml", root)
+    shutil.copytree(repo / "src", root / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    out = tmp_path / "out"
+    subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
+         "--quiet", "-w", str(out), str(root)],
+        check=True, capture_output=True, timeout=300,
+    )  # fmt: skip
+    wheel = next(out.glob("*.whl"))
+    with zipfile.ZipFile(wheel) as zf:
+        assert "src/prompts/page_transcription.md" in zf.namelist()
