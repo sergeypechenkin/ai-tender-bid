@@ -59,11 +59,20 @@ class TemplateParseError(ValueError):
     """The file is not a readable XLSX workbook."""
 
 
+@dataclass(frozen=True)
+class SkippedField:
+    label: str
+    location: str  # the prefilled value cell, or the range of a fully prefilled row/column
+    reason: str
+
+
 @dataclass
 class ParsedXlsxTemplate:
     schema: FieldSchema
     # field_id -> {line_item_key: cell} for per-line-item fields (exact slot per item).
     slots: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Labelled cells that were deliberately not made fields (already filled by the Contractor).
+    skipped: list[SkippedField] = field(default_factory=list)
 
 
 def parse_xlsx_template(
@@ -138,6 +147,11 @@ def _is_identifier(text: str) -> bool:
     )
 
 
+def _is_placeholder(value: object) -> bool:
+    # blank-looking input boxes such as "____" or "..."; real text (even "TBD") is prefilled
+    return isinstance(value, str) and bool(re.fullmatch(r"[\s_.\-]+", value))
+
+
 def _is_note(text: str) -> bool:
     return len(text.split()) >= 8 or text.endswith(".")
 
@@ -183,6 +197,7 @@ class _Builder:
         self.sections: list[tuple[str, str, str]] = []  # (key, sheet, title)
         self.line_items: dict[str, str] = {}
         self.fields: list[_RawField] = []
+        self.skipped: list[SkippedField] = []
 
     def add_section(self, sheet: str, title: str) -> tuple[str, str]:
         key = f"{len(self.sections)}"
@@ -234,7 +249,7 @@ class _Builder:
             line_items=[LineItem(key=k, label=v) for k, v in self.line_items.items()],
             fields=defs,
         )
-        return ParsedXlsxTemplate(schema=schema, slots=slots)
+        return ParsedXlsxTemplate(schema=schema, slots=slots, skipped=self.skipped)
 
 
 def _unique(base: str, preferred: list[str], taken: set[str]) -> str:
@@ -247,6 +262,15 @@ def _unique(base: str, preferred: list[str], taken: set[str]) -> str:
         n += 1
     taken.add(f"{base}_{n}")
     return f"{base}_{n}"
+
+
+def _unique_keys(keys: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    for key in keys:
+        seen[key] = seen.get(key, 0) + 1
+        out.append(key if seen[key] == 1 else f"{key} #{seen[key]}")
+    return out
 
 
 def _ref(sheet: str, cells: str) -> str:
@@ -303,7 +327,7 @@ class _SheetParser:
         if (r, c) in self.merge_inner:
             return False
         v = self.val(r, c)
-        return v is None or self.is_marker(r, c)
+        return v is None or self.is_marker(r, c) or _is_placeholder(v)
 
     def bold(self, r: int, c: int) -> bool:
         cell = self.ws.cell(row=r, column=c)
@@ -333,7 +357,10 @@ class _SheetParser:
         return [
             c
             for c in cols
-            if (r, c) not in self.merge_inner and self.text(r, c) and not self.is_marker(r, c)
+            if (r, c) not in self.merge_inner
+            and self.text(r, c)
+            and not self.is_marker(r, c)
+            and not _is_placeholder(self.val(r, c))
         ]
 
     def row_has_content(self, r: int, c_from: int, c_to: int) -> bool:
@@ -443,7 +470,13 @@ class _SheetParser:
     def _columns_as_items(self, t: _Table) -> None:
         c0 = t.cols[0]
         item_cols = t.cols[1:]
-        keys = {c: self.text(t.header_row, c) or "" for c in item_cols}
+        keys = dict(
+            zip(
+                item_cols,
+                _unique_keys([self.text(t.header_row, c) or "" for c in item_cols]),
+                strict=True,
+            )
+        )
         for c in item_cols:
             self.b.line_items.setdefault(keys[c], keys[c])
         for rr in t.rows:
@@ -452,6 +485,7 @@ class _SheetParser:
                 continue
             cells = [c for c in item_cols if self.fillable(rr, c)]
             if not cells:
+                self._skip(label, rr, item_cols[0], rr, item_cols[-1], "row already filled")
                 continue
             self._add_range_field(
                 label, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
@@ -460,8 +494,10 @@ class _SheetParser:
     def _rows_as_items(self, t: _Table) -> None:
         c0 = t.cols[0]
         keys: dict[int, str] = {}
-        for index, rr in enumerate(t.rows, start=1):
-            key = self.text(rr, c0) or str(index)
+        raw_keys = _unique_keys(
+            [self.text(rr, c0) or str(i) for i, rr in enumerate(t.rows, start=1)]
+        )
+        for index, (rr, key) in enumerate(zip(t.rows, raw_keys, strict=True), start=1):
             keys[rr] = key
             self.b.line_items.setdefault(key, key if self.text(rr, c0) else f"Item {index}")
         for c in t.cols[1:]:
@@ -470,10 +506,16 @@ class _SheetParser:
                 continue
             cells = [rr for rr in t.rows if self.fillable(rr, c)]
             if not cells:
+                self._skip(label, t.rows[0], c, t.rows[-1], c, "column already filled")
                 continue
             self._add_range_field(
                 label, [(keys[rr], rr, c) for rr in t.rows], [(rr, c) for rr in cells]
             )
+
+    def _skip(self, label: str, r1: int, c1: int, r2: int, c2: int, reason: str) -> None:
+        a, b = f"{get_column_letter(c1)}{r1}", f"{get_column_letter(c2)}{r2}"
+        loc = _ref(self.ws.title, a if a == b else f"{a}:{b}")
+        self.b.skipped.append(SkippedField(_label_text(label), loc, reason))
 
     def _add_range_field(
         self, label: str, slots: list[tuple[str, int, int]], fillable: list[tuple[int, int]]
@@ -487,7 +529,8 @@ class _SheetParser:
         raw = _RawField(
             self.ws.title, label, _ref(self.ws.title, rng), self.section, True, etype, unit
         )
-        raw.items = {k: f"{get_column_letter(c)}{r}" for k, r, c in slots}
+        usable = set(fillable)
+        raw.items = {k: f"{get_column_letter(c)}{r}" for k, r, c in slots if (r, c) in usable}
         self.b.fields.append(raw)
 
     def _header_fields(self, r: int, cols: list[int]) -> None:
@@ -503,6 +546,7 @@ class _SheetParser:
                 continue
             if not self.fillable(r, vc):
                 consumed.add(vc)  # prefilled value of this label, not a label itself
+                self._skip(label, r, vc, r, vc, "value cell already filled")
                 continue
             label = _label_text(label)
             etype, unit = _infer_type(label)

@@ -179,3 +179,64 @@ def test_workbook_without_fields_and_invalid_input() -> None:
     assert parse_xlsx_template(_to_bytes(wb), "empty").fields == []
     with pytest.raises(TemplateParseError):
         parse_xlsx_template(b"not a workbook", "bad")
+
+
+def test_prefilled_cells_are_reported_not_silently_dropped() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"], ws["B1"] = "Offer number", "OFF-1"  # prefilled by the Contractor
+    ws["A2"], ws["B2"] = "Remarks", "____"  # blank-looking input box is still fillable
+    ws["A3"], ws["B3"] = "Notes", "TBD"  # real text, even a placeholder word, is prefilled
+    parsed = parse_xlsx_template_with_slots(_to_bytes(wb), "tpl-d")
+    assert [f.label for f in parsed.schema.fields] == ["Remarks"]
+    assert {(s.label, s.location) for s in parsed.skipped} == {
+        ("Offer number", "Sheet!B1"),
+        ("Notes", "Sheet!B3"),
+    }
+
+
+def test_partially_prefilled_item_range_keeps_prefilled_cells_out_of_slots() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, h in zip("ABC", ["Parameter", "PSV-1", "PSV-2"], strict=True):
+        ws[f"{col}1"] = h
+        ws[f"{col}1"].font = BOLD
+    ws["A2"], ws["B2"], ws["C2"] = "Orifice", "J", None
+    ws["A3"], ws["B3"], ws["C3"] = "Fluid", "Gas", "Steam"
+    parsed = parse_xlsx_template_with_slots(_to_bytes(wb), "tpl-e")
+    orifice = next(f for f in parsed.schema.fields if f.label == "Orifice")
+    assert parsed.slots[orifice.field_id] == {"PSV-2": "C2"}  # B2 is never writable
+    assert [f.label for f in parsed.schema.fields] == ["Orifice"]
+    assert [(s.label, s.location) for s in parsed.skipped] == [("Fluid", "Sheet!B3:C3")]
+
+
+def test_unrelated_tables_and_duplicate_keys_never_share_or_overwrite_slots() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "A"
+    other = wb.create_sheet("B")
+    # sheet A: items as columns, duplicate key; sheet B: items as rows reusing key "X-1"
+    for col, h in zip("ABCD", ["Parameter", "X-1", "X-1", "X-2"], strict=True):
+        ws[f"{col}1"] = h
+        ws[f"{col}1"].font = BOLD
+    ws["A2"] = "Size"
+    for col, h in zip("ABC", ["Tag", "Colour", "Weight (kg)"], strict=True):
+        other[f"{col}1"] = h
+        other[f"{col}1"].font = BOLD
+    other["A2"], other["A3"] = "X-1", "X-9"
+    for r in (2, 3):
+        other[f"B{r}"].border = BOX
+        other[f"C{r}"].border = BOX
+    parsed = parse_xlsx_template_with_slots(_to_bytes(wb), "tpl-f")
+    by_label = {f.label: f for f in parsed.schema.fields}
+    size = parsed.slots[by_label["Size"].field_id]
+    colour = parsed.slots[by_label["Colour"].field_id]
+    assert size == {"X-1": "B2", "X-1 #2": "C2", "X-2": "D2"}  # duplicate keys stay distinct
+    assert colour == {"X-1": "B2", "X-9": "B3"}  # B-sheet cells, not sheet A's
+    assert by_label["Size"].location == "A!B2:D2"
+    assert by_label["Colour"].location == "B!B2:B3"
+    keys = [i.key for i in parsed.schema.line_items]
+    assert keys == ["X-1", "X-1 #2", "X-2", "X-9"] and len(set(keys)) == len(keys)
