@@ -159,8 +159,14 @@ def _extract_zip(
             if info.flag_bits & 0x1:
                 issues.append(Issue(label, "zip_encrypted", "Encrypted entries are not supported"))
                 continue
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+            unix_type = (info.external_attr >> 16) & 0o170000 if info.create_system == 3 else 0
+            if unix_type == 0o120000:
                 issues.append(Issue(label, "zip_symlink", "Symbolic links are not supported"))
+                continue
+            if unix_type not in (0, 0o100000):
+                issues.append(
+                    Issue(label, "zip_special_entry", "Non-regular entries are not supported")
+                )
                 continue
             if info.file_size > MAX_ENTRY_BYTES or (
                 info.compress_size and info.file_size / info.compress_size > MAX_RATIO
