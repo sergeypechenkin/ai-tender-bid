@@ -21,7 +21,8 @@ from src.extraction.units import (
 )
 from src.shared.schemas import Candidate, Conflict, FieldValue, Status
 
-APPROVED_REVISION_STATUSES: Final = frozenset({"approved", "ifc", "issued for construction"})
+# Only an explicit "approved" status counts; other schemes (e.g. IFC) need a caller decision.
+APPROVED_REVISION_STATUSES: Final = frozenset({"approved"})
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class Observation:
     quote: str | None = None
     revision: str | None = None
     revision_status: str | None = None
+    document_number: str | None = None
 
     def to_candidate(self) -> Candidate:
         return Candidate(
@@ -59,24 +61,35 @@ class DetectedConflict:
     conflict: Conflict
 
 
-def _comparable(obs: Observation) -> Quantity | str:
-    """Numeric quantity when the value and unit are interpretable, else normalised text."""
+@dataclass(frozen=True)
+class _Unresolved:
+    """Value kept as written (with its unit) when it cannot be converted; equal only to itself."""
+
+    value: str
+    unit: str
+
+
+def _text(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip().casefold()
+
+
+def _comparable(obs: Observation) -> Quantity | _Unresolved:
     try:
         if obs.unit:
             return normalise(obs.value, obs.unit)
         return Quantity(parse_number(obs.value), "", "number")
     except UnitError:
-        return re.sub(r"\s+", " ", obs.value).strip().casefold()
+        return _Unresolved(_text(obs.value), _text(obs.unit or ""))
 
 
-def _same(a: Quantity | str, b: Quantity | str) -> bool:
+def _same(a: Quantity | _Unresolved, b: Quantity | _Unresolved) -> bool:
     if isinstance(a, Quantity) and isinstance(b, Quantity):
         return quantities_equal(a, b)
     return a == b
 
 
 def _cluster(observations: list[Observation]) -> list[list[Observation]]:
-    clusters: list[tuple[Quantity | str, list[Observation]]] = []
+    clusters: list[tuple[Quantity | _Unresolved, list[Observation]]] = []
     for obs in observations:
         key = _comparable(obs)
         for head, members in clusters:
@@ -99,6 +112,10 @@ def _revision_key(revision: str) -> tuple[int, int, str] | None:
 
 def _recommendation(observations: list[Observation]) -> str | None:
     """Label the latest (approved) revision; ``None`` whenever that cannot be shown."""
+    # Revisions are only comparable within one identified document series.
+    numbers = {obs.document_number for obs in observations}
+    if len(numbers) != 1 or None in numbers:
+        return None
     keyed: list[tuple[tuple[int, int, str], Observation]] = []
     for obs in observations:
         key = _revision_key(obs.revision) if obs.revision is not None else None
@@ -107,6 +124,8 @@ def _recommendation(observations: list[Observation]) -> str | None:
         keyed.append((key, obs))
     approval_stated = any(obs.revision_status for _, obs in keyed)
     if approval_stated:
+        if any(not obs.revision_status for _, obs in keyed):
+            return None
         keyed = [
             (key, obs)
             for key, obs in keyed

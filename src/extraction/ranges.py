@@ -1,11 +1,13 @@
-"""Plausibility range checks (EXT-02).
+"""Range checks (EXT-02).
 
-Bounds are per dimension, in canonical units, so no template or field is hard-coded. A failed
-check only flags a value for review; it never changes or drops it.
+Only caller-supplied bounds can mark a value acceptable. Without them the value is
+``unverified``; the sole built-in limits are physical impossibilities (e.g. below absolute
+zero), which can fail a value but never approve it. A check never changes or drops a value.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
@@ -15,15 +17,15 @@ from src.extraction.units import Quantity, UnitError, normalise
 
 
 class RangeOutcome(StrEnum):
-    OK = "ok"
+    WITHIN_BOUNDS = "within_bounds"  # only against explicitly supplied bounds
     OUT_OF_RANGE = "out_of_range"
-    UNCHECKED = "unchecked"  # unit or number could not be interpreted; needs human review
+    UNVERIFIED = "unverified"  # no defensible bounds, or unit/number not interpretable
 
 
 @dataclass(frozen=True)
 class Bounds:
-    minimum: Fraction
-    maximum: Fraction
+    minimum: Fraction | None = None
+    maximum: Fraction | None = None
 
 
 @dataclass(frozen=True)
@@ -33,35 +35,39 @@ class RangeResult:
     message: str  # never contains document content beyond the unit symbol
 
 
-# Deliberately wide: the aim is to catch unit slips and typos, not to second-guess engineering.
-DEFAULT_BOUNDS: Final[dict[str, Bounds]] = {
-    "pressure_gauge": Bounds(Fraction(-1), Fraction(1500)),
-    "pressure_absolute": Bounds(Fraction(0), Fraction(1500)),
-    "length": Bounds(Fraction(0), Fraction(100_000)),
-    "duration": Bounds(Fraction(0), Fraction(3650)),
-    "temperature": Bounds(Fraction(-273), Fraction(1500)),
-    "mass": Bounds(Fraction(0), Fraction(1_000_000)),
+# Physical limits in canonical units; they are not engineering acceptability limits.
+PHYSICAL_BOUNDS: Final[dict[str, Bounds]] = {
+    "pressure_gauge": Bounds(minimum=Fraction("-1.01325")),  # vacuum, 1 atm below gauge zero
+    "pressure_absolute": Bounds(minimum=Fraction(0)),
+    "temperature": Bounds(minimum=Fraction("-273.15")),
+    "length": Bounds(minimum=Fraction(0)),
+    "duration": Bounds(minimum=Fraction(0)),
+    "mass": Bounds(minimum=Fraction(0)),
 }
+
+
+def _outside(value: Fraction, bounds: Bounds) -> bool:
+    return (bounds.minimum is not None and value < bounds.minimum) or (
+        bounds.maximum is not None and value > bounds.maximum
+    )
 
 
 def check_range(
     value: str,
     unit: str,
-    bounds: dict[str, Bounds] | None = None,
+    bounds: Mapping[str, Bounds] | None = None,
 ) -> RangeResult:
-    table = DEFAULT_BOUNDS if bounds is None else bounds
+    """``bounds`` maps a dimension to limits in that dimension's canonical unit."""
     try:
         quantity = normalise(value, unit)
     except UnitError as exc:
-        return RangeResult(RangeOutcome.UNCHECKED, None, str(exc))
-    limit = table.get(quantity.dimension)
-    if limit is None:
-        return RangeResult(RangeOutcome.UNCHECKED, quantity, "no bounds for this dimension")
-    if quantity.value < limit.minimum or quantity.value > limit.maximum:
-        return RangeResult(
-            RangeOutcome.OUT_OF_RANGE,
-            quantity,
-            f"outside plausible {quantity.dimension} range "
-            f"[{float(limit.minimum):g}, {float(limit.maximum):g}] {quantity.unit}",
-        )
-    return RangeResult(RangeOutcome.OK, quantity, "within plausible range")
+        return RangeResult(RangeOutcome.UNVERIFIED, None, str(exc))
+    physical = PHYSICAL_BOUNDS.get(quantity.dimension)
+    if physical is not None and _outside(quantity.value, physical):
+        return RangeResult(RangeOutcome.OUT_OF_RANGE, quantity, "physically impossible value")
+    supplied = None if bounds is None else bounds.get(quantity.dimension)
+    if supplied is None:
+        return RangeResult(RangeOutcome.UNVERIFIED, quantity, "no bounds supplied")
+    if _outside(quantity.value, supplied):
+        return RangeResult(RangeOutcome.OUT_OF_RANGE, quantity, "outside supplied bounds")
+    return RangeResult(RangeOutcome.WITHIN_BOUNDS, quantity, "within supplied bounds")

@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
-from src.extraction.ranges import RangeOutcome, check_range
-from src.extraction.units import UnitError, convert, normalise, parse_number
+from src.extraction.ranges import Bounds, RangeOutcome, check_range
+from src.extraction.units import AmbiguousNumberError, UnitError, convert, normalise, parse_number
 from src.shared.schemas import Status
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -20,7 +20,7 @@ FIXTURES = Path(__file__).parents[1] / "fixtures"
     ("value", "src", "dst", "expected"),
     [
         ("1", "barg", "psig", 14.5037738),
-        ("100", "psig", "barg", 6.89475729),
+        ("100", "psig", "barg", 6.894757293168),
         ("1", "MPag", "barg", 10),
         ("100", "kPag", "barg", 1),
         ("1", "bara", "psia", 14.5037738),
@@ -67,16 +67,39 @@ def test_parse_number(text: str, expected: Fraction | int) -> None:
     assert parse_number(text) == expected
 
 
-def test_range_checks() -> None:
-    assert check_range("12.5", "barg").outcome is RangeOutcome.OK
-    assert check_range("12.5", "kg").outcome is RangeOutcome.OK
+def test_ambiguous_thousands_or_decimal_is_rejected() -> None:
+    with pytest.raises(AmbiguousNumberError):
+        parse_number("1,234")
+    with pytest.raises(AmbiguousNumberError):
+        normalise("1,234", "barg")
+    assert parse_number("1,234,567") == 1234567
+
+
+def test_range_checks_never_approve_without_supplied_bounds() -> None:
+    assert check_range("12.5", "barg").outcome is RangeOutcome.UNVERIFIED
+    assert check_range("12", "parsecs").outcome is RangeOutcome.UNVERIFIED
+    assert check_range("n/a", "barg").outcome is RangeOutcome.UNVERIFIED
+    assert check_range("1,234", "barg").outcome is RangeOutcome.UNVERIFIED
     assert check_range("-5", "weeks").outcome is RangeOutcome.OUT_OF_RANGE
-    assert check_range("40000", "barg").outcome is RangeOutcome.OUT_OF_RANGE
-    assert check_range("12", "parsecs").outcome is RangeOutcome.UNCHECKED
-    assert check_range("n/a", "barg").outcome is RangeOutcome.UNCHECKED
+    assert check_range("-300", "degC").outcome is RangeOutcome.OUT_OF_RANGE
+    assert check_range("-2", "barg").outcome is RangeOutcome.OUT_OF_RANGE
 
 
-def _obs(value: str, unit: str | None, doc: str, revision: str | None, **kw: object) -> Observation:
+def test_range_checks_against_supplied_bounds() -> None:
+    bounds = {"pressure_gauge": Bounds(minimum=Fraction(0), maximum=Fraction(100))}
+    assert check_range("12.5", "barg", bounds).outcome is RangeOutcome.WITHIN_BOUNDS
+    assert check_range("150", "barg", bounds).outcome is RangeOutcome.OUT_OF_RANGE
+    assert check_range("12", "mm", bounds).outcome is RangeOutcome.UNVERIFIED
+
+
+def _obs(
+    value: str,
+    unit: str | None,
+    doc: str,
+    revision: str | None,
+    document_number: str | None = "D1",
+    **kw: object,
+) -> Observation:
     return Observation(
         parameter="p",
         label="Param",
@@ -85,7 +108,43 @@ def _obs(value: str, unit: str | None, doc: str, revision: str | None, **kw: obj
         source_document=doc,
         locator="paragraph:1",
         revision=revision,
+        document_number=document_number,
         **kw,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize(
+    ("a", "b"),
+    [("12.5", "12.50001"), ("90", "90.1"), ("100", "99.9")],
+)
+def test_close_but_unequal_values_are_reported(a: str, b: str) -> None:
+    assert len(detect_conflicts([_obs(a, "days", "a", "A"), _obs(b, "days", "b", "B")])) == 1
+
+
+def test_close_values_across_units_are_reported() -> None:
+    # 100 psig is 6.894757... barg; a rounded 6.89 barg is a discrepancy, not an equivalence.
+    assert (
+        len(detect_conflicts([_obs("100", "psig", "a", "A"), _obs("6.89", "barg", "b", "B")])) == 1
+    )
+    assert detect_conflicts([_obs("1", "inch", "a", "A"), _obs("25.4", "mm", "b", "B")]) == []
+
+
+def test_unknown_or_missing_units_are_not_collapsed() -> None:
+    assert (
+        len(detect_conflicts([_obs("5", "furlongs", "a", "A"), _obs("5", "parsecs", "b", "B")]))
+        == 1
+    )
+    assert len(detect_conflicts([_obs("5", "furlongs", "a", "A"), _obs("5", "mm", "b", "B")])) == 1
+    assert len(detect_conflicts([_obs("5", None, "a", "A"), _obs("5", "mm", "b", "B")])) == 1
+    assert (
+        detect_conflicts([_obs("5", "Furlongs", "a", "A"), _obs("5", "furlongs", "b", "B")]) == []
+    )
+
+
+def test_ambiguous_numeral_is_not_equated_with_either_reading() -> None:
+    assert len(detect_conflicts([_obs("1,234", "kg", "a", "A"), _obs("1234", "kg", "b", "B")])) == 1
+    assert (
+        len(detect_conflicts([_obs("1,234", "kg", "a", "A"), _obs("1.234", "kg", "b", "B")])) == 1
     )
 
 
@@ -122,6 +181,32 @@ def test_approved_status_governs_recommendation() -> None:
     assert none_found.conflict.recommendation is None
 
 
+def test_ifc_and_missing_statuses_are_not_treated_as_approved() -> None:
+    ifc = [
+        _obs("90", "days", "a", "1", revision_status="IFC"),
+        _obs("120", "days", "b", "2", revision_status="IFC"),
+    ]
+    assert detect_conflicts(ifc)[0].conflict.recommendation is None
+    partial = [
+        _obs("90", "days", "a", "1", revision_status="approved"),
+        _obs("120", "days", "b", "2"),
+    ]
+    assert detect_conflicts(partial)[0].conflict.recommendation is None
+
+
+def test_no_recommendation_across_unrelated_documents() -> None:
+    different = [
+        _obs("90", "days", "a", "A", document_number="D1"),
+        _obs("120", "days", "b", "B", document_number="D2"),
+    ]
+    assert detect_conflicts(different)[0].conflict.recommendation is None
+    unnumbered = [
+        _obs("90", "days", "a", "A", document_number=None),
+        _obs("120", "days", "b", "B", document_number=None),
+    ]
+    assert detect_conflicts(unnumbered)[0].conflict.recommendation is None
+
+
 def test_no_recommendation_when_not_determinable() -> None:
     [missing] = detect_conflicts([_obs("90", "days", "a", None), _obs("120", "days", "b", "B")])
     assert missing.conflict.recommendation is None
@@ -146,6 +231,7 @@ def test_seeded_fixture_conflicts_are_all_reported(package: str) -> None:
     expected = json.loads((FIXTURES / package / "expected.json").read_text(encoding="utf-8"))
     seeded = expected["conflicts"]
     assert seeded
+    numbers = {f["path"]: f.get("document_number") for f in expected["files"]}
     observations = [
         Observation(
             parameter=c["label"],
@@ -157,6 +243,7 @@ def test_seeded_fixture_conflicts_are_all_reported(package: str) -> None:
             locator=cand.get("locator"),
             quote=cand["quote"],
             revision=cand["revision"],
+            document_number=numbers[cand["source_document"]],
         )
         for c in seeded
         for cand in c["candidates"]

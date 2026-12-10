@@ -19,6 +19,10 @@ class UnitError(ValueError):
     """Unknown unit, unparsable number, or conversion between incompatible dimensions."""
 
 
+class AmbiguousNumberError(UnitError):
+    """A numeral that could be read two ways (``1,234``); never guessed."""
+
+
 @dataclass(frozen=True)
 class _Unit:
     dimension: str
@@ -63,7 +67,7 @@ def _register(
 _BAR = _f("1")
 _KPA = _f("0.01")
 _MPA = _f("10")
-_PSI = _f("0.0689475729")
+_PSI = _f("0.06894757293168")  # exact: 1 psi = 6894.757293168 Pa
 _register("pressure_gauge", _BAR, "barg", "bar(g)", "bar g")
 _register("pressure_gauge", _KPA, "kpag", "kpa(g)")
 _register("pressure_gauge", _MPA, "mpag", "mpa(g)")
@@ -91,8 +95,7 @@ _register("mass", _f("0.001"), "g", "gram", "grams")
 _register("mass", _f("1000"), "t", "tonne", "tonnes")
 _register("mass", _f("0.45359237"), "lb", "lbs", "pound", "pounds")
 
-_DEFAULT_RELATIVE_TOLERANCE: Final = Fraction(1, 1000)
-
+_AMBIGUOUS = re.compile(r"^[+-]?\d{1,3},\d{3}$")
 _THOUSANDS = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
 _DECIMAL_COMMA = re.compile(r"^[+-]?\d+,\d+$")
 _PLAIN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)$")
@@ -107,8 +110,10 @@ def _lookup(unit: str) -> _Unit:
 
 
 def parse_number(text: str) -> Fraction:
-    """Parse ``12.5``, ``12,5`` or ``1,250.5``; anything else is rejected, never guessed."""
+    """Parse ``12.5``, ``12,5`` or ``1,250.5``; ambiguous ``1,234`` is rejected."""
     cleaned = text.strip().replace("\u00a0", "").replace(" ", "")
+    if _AMBIGUOUS.match(cleaned):
+        raise AmbiguousNumberError("ambiguous decimal comma or thousands separator")
     if _THOUSANDS.match(cleaned):
         cleaned = cleaned.replace(",", "")
     elif _DECIMAL_COMMA.match(cleaned):
@@ -146,10 +151,8 @@ def convert(value: str | Fraction | int, from_unit: str, to_unit: str) -> Fracti
     return (canonical - target.offset) / target.factor
 
 
-def quantities_equal(
-    a: Quantity, b: Quantity, relative_tolerance: Fraction = _DEFAULT_RELATIVE_TOLERANCE
-) -> bool:
-    """Equal when same dimension and within the relative tolerance (rounded tender figures)."""
+def quantities_equal(a: Quantity, b: Quantity, relative_tolerance: Fraction = Fraction(0)) -> bool:
+    """Exact by default; a tolerance is only for a caller with a documented requirement."""
     if a.dimension != b.dimension:
         return False
     if a.value == b.value:
