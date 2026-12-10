@@ -122,25 +122,23 @@ def _recommendation(observations: list[Observation]) -> str | None:
         if key is None:
             return None
         keyed.append((key, obs))
-    approval_stated = any(obs.revision_status for _, obs in keyed)
-    if approval_stated:
-        if any(not obs.revision_status for _, obs in keyed):
-            return None
-        keyed = [
-            (key, obs)
-            for key, obs in keyed
-            if obs.revision_status
-            and obs.revision_status.strip().casefold() in APPROVED_REVISION_STATUSES
-        ]
+    # Without an approval status on every observation no approved revision can be named.
+    if any(not obs.revision_status for _, obs in keyed):
+        return None
+    keyed = [
+        (key, obs)
+        for key, obs in keyed
+        if obs.revision_status
+        and obs.revision_status.strip().casefold() in APPROVED_REVISION_STATUSES
+    ]
     if not keyed or len({key[0] for key, _ in keyed}) != 1:
         return None
     latest_key = max(key for key, _ in keyed)
     at_latest = [obs for key, obs in keyed if key == latest_key]
     if len(_cluster(at_latest)) != 1:
         return None
-    kind = "latest approved revision" if approval_stated else "latest revision"
     return (
-        f"Recommendation only: revision {at_latest[0].revision} is the {kind}; "
+        f"Recommendation only: revision {at_latest[0].revision} is the latest approved revision; "
         "confirm with the Contractor."
     )
 

@@ -82,7 +82,7 @@ def test_range_checks_never_approve_without_supplied_bounds() -> None:
     assert check_range("1,234", "barg").outcome is RangeOutcome.UNVERIFIED
     assert check_range("-5", "weeks").outcome is RangeOutcome.OUT_OF_RANGE
     assert check_range("-300", "degC").outcome is RangeOutcome.OUT_OF_RANGE
-    assert check_range("-2", "barg").outcome is RangeOutcome.OUT_OF_RANGE
+    assert check_range("-2", "barg").outcome is RangeOutcome.UNVERIFIED  # no ambient reference
 
 
 def test_range_checks_against_supplied_bounds() -> None:
@@ -157,11 +157,21 @@ def test_different_dimensions_conflict_without_recommendation_ambiguity() -> Non
     assert len(found) == 1
 
 
-def test_recommendation_is_labelled_latest_revision() -> None:
+def test_no_recommendation_when_all_statuses_missing() -> None:
     [found] = detect_conflicts([_obs("90", "days", "a", "A"), _obs("120", "days", "b", "B")])
+    assert found.conflict.recommendation is None
+    assert len(found.conflict.candidates) == 2
+
+
+def test_recommendation_is_labelled_latest_approved_revision() -> None:
+    [found] = detect_conflicts(
+        [
+            _obs("90", "days", "a", "A", revision_status="approved"),
+            _obs("120", "days", "b", "B", revision_status="approved"),
+        ]
+    )
     assert found.conflict.recommendation is not None
     assert found.conflict.recommendation.startswith("Recommendation only: revision B")
-    assert len(found.conflict.candidates) == 2
     field = to_field_value(found)
     assert field.status is Status.CONFLICT and field.value is None
 
@@ -255,5 +265,5 @@ def test_seeded_fixture_conflicts_are_all_reported(package: str) -> None:
         assert [x.source_document for x in reported.candidates] == [
             x["source_document"] for x in c["candidates"]
         ]
-        assert reported.recommendation is not None
-        assert reported.recommendation.lower().startswith("recommendation only")
+        assert reported.recommendation is None
+        assert len(reported.candidates) >= 2

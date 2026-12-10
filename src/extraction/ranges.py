@@ -37,7 +37,7 @@ class RangeResult:
 
 # Physical limits in canonical units; they are not engineering acceptability limits.
 PHYSICAL_BOUNDS: Final[dict[str, Bounds]] = {
-    "pressure_gauge": Bounds(minimum=Fraction("-1.01325")),  # vacuum, 1 atm below gauge zero
+    # No gauge bound: it depends on an ambient reference that is not known here.
     "pressure_absolute": Bounds(minimum=Fraction(0)),
     "temperature": Bounds(minimum=Fraction("-273.15")),
     "length": Bounds(minimum=Fraction(0)),
