@@ -32,7 +32,6 @@ import hashlib
 import io
 import re
 from dataclasses import dataclass, field
-from decimal import Decimal
 from typing import Any
 
 from openpyxl import Workbook, load_workbook
@@ -164,15 +163,16 @@ def _marker(cell: Cell) -> str | None:
 
 
 def _number(text: str) -> int | float | None:
-    """A numeric cell value only when it represents ``text`` exactly; otherwise keep text."""
+    """A numeric cell only for plain numbers with at most 15 significant digits.
+
+    Excel keeps 15 significant digits, so longer inputs stay text rather than being rounded.
+    """
     s = text.strip()
     if not _NUMBER.fullmatch(s) or re.match(r"-?0\d", s):
         return None
-    if "." not in s:
-        n = int(s)
-        return n if abs(n) < 10**15 else None
-    f = float(s)
-    return f if Decimal(repr(f)) == Decimal(s) else None
+    if len(s.lstrip("-").replace(".", "").lstrip("0")) > 15:
+        return None
+    return int(s) if "." not in s else float(s)
 
 
 def _display_value(
