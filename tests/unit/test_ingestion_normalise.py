@@ -8,6 +8,7 @@ import pymupdf
 import pytest
 
 from src.ingestion.normalise import (
+    MAX_ENTRIES,
     ConversionUnavailable,
     InputFile,
     normalise_package,
@@ -88,6 +89,40 @@ def test_regular_and_untyped_entries_and_directories_accepted() -> None:
     )
     result = normalise_package([InputFile("p.zip", data)])
     assert not result.issues and [f.path for f in result.files] == ["d/reg.txt", "plain.txt"]
+
+
+def test_many_directory_entries_hit_entry_limit() -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for i in range(MAX_ENTRIES + 1):
+            zf.writestr(f"d{i}/", b"")
+    result = normalise_package([InputFile("p.zip", buf.getvalue())])
+    assert _codes(result) == {"zip_too_many_entries"}
+
+
+def test_corrupt_compressed_payload_is_visible_and_does_not_abort_package() -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bad.txt", b"hello world " * 100)
+        zf.writestr("good.txt", b"fine")
+    raw = bytearray(buf.getvalue())
+    start = raw.index(b"bad.txt") + len(b"bad.txt")
+    for i in range(start + 2, start + 12):
+        raw[i] ^= 0xFF
+    result = normalise_package([InputFile("p.zip", bytes(raw))])
+    assert [f.path for f in result.files] == ["good.txt"]
+    assert _codes(result) & {"zip_entry_unreadable", "zip_size_mismatch"}
+
+
+def test_truncated_payload_is_visible() -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("bad.txt", b"hello world " * 100)
+    raw = bytearray(buf.getvalue())
+    start = raw.index(b"bad.txt") + len(b"bad.txt")
+    raw[start + 5 : start + 12] = b""
+    result = normalise_package([InputFile("p.zip", bytes(raw))])
+    assert not result.files and result.issues
 
 
 def test_safe_relative_path_normalises_backslashes() -> None:

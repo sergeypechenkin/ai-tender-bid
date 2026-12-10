@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -144,13 +145,13 @@ def _extract_zip(
         return out
     with zf:
         for info in zf.infolist():
-            if info.is_dir():
-                continue
-            label = f"{zpath}!{info.filename}"
             budget.entries += 1
             if budget.entries > MAX_ENTRIES:
                 issues.append(Issue(zpath, "zip_too_many_entries", "Entry count limit exceeded"))
                 break
+            if info.is_dir():
+                continue
+            label = f"{zpath}!{info.filename}"
             try:
                 rel = safe_relative_path(info.filename)
             except ValueError as exc:
@@ -181,7 +182,14 @@ def _extract_zip(
                 with zf.open(info) as fh:
                     # Read at most declared size + 1 so lying headers cannot exhaust memory.
                     payload = fh.read(info.file_size + 1)
-            except (zipfile.BadZipFile, RuntimeError, NotImplementedError):
+            except (
+                zipfile.BadZipFile,
+                zlib.error,
+                EOFError,
+                ValueError,  # corrupt local-header offset
+                RuntimeError,
+                NotImplementedError,
+            ):
                 issues.append(Issue(label, "zip_entry_unreadable", "Entry could not be read"))
                 continue
             if len(payload) != info.file_size:
