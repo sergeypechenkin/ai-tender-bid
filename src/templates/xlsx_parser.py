@@ -77,12 +77,6 @@ class ParsedXlsxTemplate:
 
 def parse_xlsx_template(
     source: bytes | str | Path | BinaryIO, template_file_id: str
-) -> FieldSchema:
-    return parse_xlsx_template_with_slots(source, template_file_id).schema
-
-
-def parse_xlsx_template_with_slots(
-    source: bytes | str | Path | BinaryIO, template_file_id: str
 ) -> ParsedXlsxTemplate:
     data = _read_bytes(source)
     try:
@@ -189,15 +183,19 @@ class _RawField:
     per_item: bool
     expected_type: ExpectedType
     unit_hint: str | None
-    items: dict[str, str] = field(default_factory=dict)
+    table: str | None = None
+    items: dict[str, str] = field(default_factory=dict)  # display key -> cell
 
 
 class _Builder:
     def __init__(self) -> None:
         self.sections: list[tuple[str, str, str]] = []  # (key, sheet, title)
-        self.line_items: dict[str, str] = {}
+        self.tables: dict[str, list[tuple[str, str]]] = {}  # table id -> (display key, label)
         self.fields: list[_RawField] = []
         self.skipped: list[SkippedField] = []
+
+    def add_table(self, table_id: str, items: list[tuple[str, str]]) -> None:
+        self.tables[table_id] = items
 
     def add_section(self, sheet: str, title: str) -> tuple[str, str]:
         key = f"{len(self.sections)}"
@@ -220,6 +218,25 @@ class _Builder:
         field_ids: set[str] = set()
         defs: list[FieldDef] = []
         slots: dict[str, dict[str, str]] = {}
+        # Display keys shared by several tables become table-qualified so identities stay distinct.
+        counts: dict[str, int] = {}
+        for items in self.tables.values():
+            for display, _ in items:
+                counts[display] = counts.get(display, 0) + 1
+
+        def item_key(table_id: str, display: str) -> str:
+            return display if counts[display] == 1 else f"{table_id}:{display}"
+
+        line_items: list[LineItem] = []
+        for table_id, items in self.tables.items():
+            for display, label in items:
+                shared = counts[display] > 1
+                line_items.append(
+                    LineItem(
+                        key=item_key(table_id, display),
+                        label=f"{label} [{table_id}]" if shared else label,
+                    )
+                )
         for raw in self.fields:
             base = _slug(_strip_paren(raw.label)) or _slug(raw.label) or "field"
             fid = _unique(base, [_slug(raw.sheet) + "_" + base] if multi_sheet else [], field_ids)
@@ -241,12 +258,14 @@ class _Builder:
                 )
             )
             if raw.per_item:
-                slots[fid] = raw.items
+                slots[fid] = {
+                    item_key(raw.table or "", display): cell for display, cell in raw.items.items()
+                }
         schema = FieldSchema(
             template_file_id=file_id,
             template_hash=digest,
             sections=sections,
-            line_items=[LineItem(key=k, label=v) for k, v in self.line_items.items()],
+            line_items=line_items,
             fields=defs,
         )
         return ParsedXlsxTemplate(schema=schema, slots=slots, skipped=self.skipped)
@@ -477,8 +496,8 @@ class _SheetParser:
                 strict=True,
             )
         )
-        for c in item_cols:
-            self.b.line_items.setdefault(keys[c], keys[c])
+        table_id = self._table_id(t)
+        self.b.add_table(table_id, [(keys[c], keys[c]) for c in item_cols])
         for rr in t.rows:
             label = self.text(rr, c0)
             if not label or self.is_marker(rr, c0):
@@ -488,7 +507,7 @@ class _SheetParser:
                 self._skip(label, rr, item_cols[0], rr, item_cols[-1], "row already filled")
                 continue
             self._add_range_field(
-                label, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
+                label, table_id, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
             )
 
     def _rows_as_items(self, t: _Table) -> None:
@@ -497,9 +516,12 @@ class _SheetParser:
         raw_keys = _unique_keys(
             [self.text(rr, c0) or str(i) for i, rr in enumerate(t.rows, start=1)]
         )
+        table_id = self._table_id(t)
+        items: list[tuple[str, str]] = []
         for index, (rr, key) in enumerate(zip(t.rows, raw_keys, strict=True), start=1):
             keys[rr] = key
-            self.b.line_items.setdefault(key, key if self.text(rr, c0) else f"Item {index}")
+            items.append((key, key if self.text(rr, c0) else f"Item {index}"))
+        self.b.add_table(table_id, items)
         for c in t.cols[1:]:
             label = self.text(t.header_row, c)
             if not label:
@@ -509,8 +531,13 @@ class _SheetParser:
                 self._skip(label, t.rows[0], c, t.rows[-1], c, "column already filled")
                 continue
             self._add_range_field(
-                label, [(keys[rr], rr, c) for rr in t.rows], [(rr, c) for rr in cells]
+                label, table_id, [(keys[rr], rr, c) for rr in t.rows], [(rr, c) for rr in cells]
             )
+
+    def _table_id(self, t: _Table) -> str:
+        first, last = get_column_letter(t.cols[0]), get_column_letter(t.cols[-1])
+        span = f"{first}{t.header_row}:{last}{t.header_row}"
+        return _ref(self.ws.title, span)
 
     def _skip(self, label: str, r1: int, c1: int, r2: int, c2: int, reason: str) -> None:
         a, b = f"{get_column_letter(c1)}{r1}", f"{get_column_letter(c2)}{r2}"
@@ -518,7 +545,11 @@ class _SheetParser:
         self.b.skipped.append(SkippedField(_label_text(label), loc, reason))
 
     def _add_range_field(
-        self, label: str, slots: list[tuple[str, int, int]], fillable: list[tuple[int, int]]
+        self,
+        label: str,
+        table_id: str,
+        slots: list[tuple[str, int, int]],
+        fillable: list[tuple[int, int]],
     ) -> None:
         label = _label_text(label)
         rows = [r for _, r, _ in slots]
@@ -529,6 +560,7 @@ class _SheetParser:
         raw = _RawField(
             self.ws.title, label, _ref(self.ws.title, rng), self.section, True, etype, unit
         )
+        raw.table = table_id
         usable = set(fillable)
         raw.items = {k: f"{get_column_letter(c)}{r}" for k, r, c in slots if (r, c) in usable}
         self.b.fields.append(raw)
