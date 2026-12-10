@@ -186,10 +186,73 @@ def test_control_plane_flags_violations() -> None:
         _account(disableLocalAuth=False), bad, ["Trace"], "private", "embedding"
     )
     joined = " | ".join(problems)
-    for expected in ("key", "Disabled", "guardrail", "content filter", "GlobalStandard", "Trace"):
+    for expected in (
+        "key",
+        "Disabled",
+        "guardrail",
+        "non-default policy",
+        "GlobalStandard",
+        "Trace",
+    ):
         assert expected in joined
 
 
 def test_synthetic_png_is_valid() -> None:
     png = smoke._png(2, 2, (255, 0, 0))
     assert png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xaeB`\x82")
+
+
+def _jwt(claims: dict[str, Any]) -> str:
+    import base64
+
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+def test_identity_check_separates_managed_identity_from_developer() -> None:
+    developer = smoke.token_claims(_jwt({"oid": "u1", "idtyp": "user"}))
+    workload = smoke.token_claims(_jwt({"oid": "m1", "idtyp": "app", "xms_mirid": "/x"}))
+    assert smoke.evaluate_identity(developer, False, None) == []
+    assert smoke.evaluate_identity(developer, True, None)
+    assert smoke.evaluate_identity(workload, True, "m1") == []
+    assert smoke.evaluate_identity(workload, True, "other")
+    assert smoke.token_claims("not-a-jwt") == {}
+
+
+def test_account_state_checks_region_and_provisioning() -> None:
+    good = {"location": "Sweden Central", "properties": {"provisioningState": "Succeeded"}}
+    assert smoke.evaluate_account_state(good, "swedencentral") == []
+    bad = {"location": "westeurope", "properties": {"provisioningState": "Failed"}}
+    assert len(smoke.evaluate_account_state(bad, "swedencentral")) == 2
+
+
+def test_describe_deployments_emits_metadata_only() -> None:
+    line = smoke.describe_deployments(
+        [
+            {
+                "name": "reasoning",
+                "sku": {"name": "DataZoneStandard", "capacity": 50},
+                "properties": {
+                    "model": {"name": "m", "version": "1"},
+                    "provisioningState": "Succeeded",
+                },
+            }
+        ]
+    )[0]
+    assert "m 1 DataZoneStandard capacity=50 state=Succeeded" in line
+
+
+def test_embedding_service_default_policy_is_not_a_violation() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding") == []
+    deployments[1]["properties"] = {"raiPolicyName": "custom"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding")
+
+
+def test_default_embedding_policy_is_reported_unverified() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    notes = smoke.unverified_notes(deployments, "embedding", "Microsoft.DefaultV2")
+    assert len(notes) == 1 and "NOT verified" in notes[0]
+    assert smoke.unverified_notes(_deployments(), "embedding", "Microsoft.DefaultV2") == []

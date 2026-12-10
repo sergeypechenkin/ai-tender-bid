@@ -1,0 +1,306 @@
+"""FastAPI backend. Authenticates, streams uploads to Blob, enqueues IDs, reads state.
+
+Boundary (docs/architecture.md section 3): this package never parses, OCRs, indexes, extracts or
+writes documents. ``tests/unit/test_webapp_boundary.py`` enforces the import boundary.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
+
+from src.shared.config import Settings
+from src.shared.safe_logging import get_logger
+from src.shared.schemas import FileRole, Job, JobMessage
+from src.webapp.auth import Principal, TokenVerifier, current_principal, require_admin
+from src.webapp.models import (
+    CatalogUploadResponse,
+    CreatePackageRequest,
+    PackageDocument,
+    PrepareResponse,
+    SetRoleRequest,
+    UploadRecord,
+    UploadResponse,
+)
+from src.webapp.ports import (
+    AlreadyExists,
+    BlobStorage,
+    EtagConflict,
+    JobQueue,
+    JobRepository,
+    PackageRepository,
+)
+
+log = get_logger("webapp")
+
+FILLABLE_EXTENSIONS = (".xlsx", ".docx")
+LIST_LIMIT = 100
+_MAX_RETRIES = 5
+_ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
+PackageId = Annotated[str, Path(pattern=_ID)]
+FileId = Annotated[str, Path(min_length=1, max_length=200)]
+User = Annotated[Principal, Depends(current_principal)]
+Admin = Annotated[Principal, Depends(require_admin)]
+
+
+@dataclass
+class Deps:
+    packages: PackageRepository
+    jobs: JobRepository
+    blobs: BlobStorage
+    queue: JobQueue
+
+
+class UploadTooLarge(Exception):
+    pass
+
+
+def _clean_filename(raw: str) -> str:
+    name = re.split(r"[\\/]", raw)[-1].strip()
+    if not name or name in {".", ".."} or len(name) > 255 or re.search(r"[\x00-\x1f\x7f]", name):
+        raise HTTPException(400, "A valid filename is required")
+    return name
+
+
+async def _limited(
+    stream: AsyncIterator[bytes], limit: int, counter: list[int]
+) -> AsyncIterator[bytes]:
+    """Forward chunks as they arrive; nothing is buffered or inspected."""
+    async for chunk in stream:
+        if not chunk:
+            continue
+        counter[0] += len(chunk)
+        if counter[0] > limit:
+            raise UploadTooLarge
+        yield chunk
+
+
+async def _stream_to_blob(request: Request, container: str, blob_name: str, limit: int) -> int:
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise HTTPException(413, "File is too large")
+    deps = _deps(request)
+    counter = [0]
+    try:
+        await deps.blobs.upload(
+            container,
+            blob_name,
+            _limited(request.stream(), limit, counter),
+            request.headers.get("content-type"),
+        )
+    except UploadTooLarge:
+        raise HTTPException(413, "File is too large") from None
+    except AlreadyExists:
+        raise HTTPException(409, "Upload already exists") from None
+    if counter[0] == 0:
+        await deps.blobs.delete(container, blob_name)
+        raise HTTPException(400, "Empty upload")
+    return counter[0]
+
+
+def _deps(request: Request) -> Deps:
+    deps: Deps = request.app.state.deps
+    return deps
+
+
+async def _load(request: Request, package_id: str) -> tuple[PackageDocument, str]:
+    found = await _deps(request).packages.get(package_id)
+    if found is None:
+        raise HTTPException(404, "Package not found")
+    return found
+
+
+async def _mutate(
+    request: Request, package_id: str, change: Callable[[PackageDocument], None]
+) -> PackageDocument:
+    """Read-modify-write with optimistic concurrency; workers may update the same item."""
+    for _ in range(_MAX_RETRIES):
+        package, etag = await _load(request, package_id)
+        change(package)
+        try:
+            await _deps(request).packages.replace(package, etag)
+        except EtagConflict:
+            continue
+        return package
+    raise HTTPException(409, "Package is being updated; retry")
+
+
+def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if deps is not None:
+            app.state.deps = deps
+            yield
+            return
+        from src.webapp.azure_backends import Backends
+
+        async with Backends(settings) as b:
+            app.state.deps = Deps(b.packages, b.jobs, b.blobs, b.queue)
+            yield
+
+    app = FastAPI(title="Tender Response Assistant API", lifespan=lifespan)
+    app.state.settings = settings
+    if deps is not None:
+        app.state.deps = deps
+    app.state.verifier = verifier
+
+    @app.get("/healthz")
+    async def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/api/packages", status_code=201)
+    async def create_package(
+        body: CreatePackageRequest, request: Request, principal: User
+    ) -> PackageDocument:
+        now = datetime.now(UTC)
+        package = PackageDocument(
+            id=uuid.uuid4().hex,
+            name=body.name.strip(),
+            uploaded_by=principal.user_id,
+            created_at=now,
+            retention_until=now + timedelta(days=settings.retention_days),
+        )
+        await _deps(request).packages.create(package)
+        log.info("api.package_created", package_id=package.id)
+        return package
+
+    @app.get("/api/packages")
+    async def list_packages(request: Request, _: User) -> list[PackageDocument]:
+        return await _deps(request).packages.list(LIST_LIMIT)
+
+    @app.get("/api/packages/{package_id}")
+    async def get_package(package_id: PackageId, request: Request, _: User) -> PackageDocument:
+        return (await _load(request, package_id))[0]
+
+    @app.put("/api/packages/{package_id}/uploads", status_code=201)
+    async def upload_file(
+        package_id: PackageId,
+        request: Request,
+        _: User,
+        filename: Annotated[str, Query(min_length=1, max_length=1024)],
+    ) -> UploadResponse:
+        """Raw request body is streamed to Blob chunk by chunk; ZIPs are stored untouched."""
+        name = _clean_filename(filename)
+        package, _etag = await _load(request, package_id)
+        if package.preparation_status in ("requested", "prepared"):
+            raise HTTPException(409, "Uploads are closed once preparation has been requested")
+        upload_id = uuid.uuid4().hex
+        blob_name = f"{package_id}/uploads/{upload_id}"
+        started = time.monotonic()
+        size = await _stream_to_blob(
+            request, settings.packages_container, blob_name, settings.max_upload_bytes
+        )
+        record = UploadRecord(
+            upload_id=upload_id,
+            filename=name,
+            size_bytes=size,
+            content_type=request.headers.get("content-type"),
+            blob_name=blob_name,
+            uploaded_at=datetime.now(UTC),
+        )
+
+        def add(doc: PackageDocument) -> None:
+            if doc.preparation_status in ("requested", "prepared"):
+                raise HTTPException(409, "Uploads are closed once preparation has been requested")
+            doc.uploads.append(record)
+
+        try:
+            await _mutate(request, package_id, add)
+        except BaseException:
+            await _deps(request).blobs.delete(settings.packages_container, blob_name)
+            raise
+        log.info(
+            "api.upload_stored",
+            package_id=package_id,
+            file_id=upload_id,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return UploadResponse(
+            upload_id=upload_id,
+            filename=name,
+            size_bytes=size,
+            content_type=record.content_type,
+        )
+
+    @app.post("/api/packages/{package_id}/prepare", status_code=202)
+    async def prepare(package_id: PackageId, request: Request, _: User) -> PrepareResponse:
+        """Request background ZIP expansion/classification. Safe to repeat after a failure."""
+        deps_ = _deps(request)
+        package, _etag = await _load(request, package_id)
+        if not package.uploads:
+            raise HTTPException(409, "Upload at least one file first")
+        if package.preparation_status == "prepared":
+            raise HTTPException(409, "Package is already prepared")
+        job_id = package.preparation_job_id
+        if package.preparation_status != "requested" or not job_id:
+            job_id = uuid.uuid4().hex
+
+            def request_prep(doc: PackageDocument) -> None:
+                if doc.preparation_status in ("requested", "prepared"):
+                    raise HTTPException(409, "Preparation was already requested; retry")
+                doc.preparation_status = "requested"
+                doc.preparation_job_id = job_id
+
+            await _mutate(request, package_id, request_prep)
+        try:
+            await deps_.jobs.create(Job(job_id=job_id, package_id=package_id))
+        except AlreadyExists:
+            pass
+        try:
+            await deps_.queue.send(JobMessage(job_id=job_id, package_id=package_id))
+        except Exception:
+            log.error("api.enqueue_failed", package_id=package_id, job_id=job_id)
+            raise HTTPException(
+                503, f"Preparation is recorded but could not be queued; retry (job {job_id})"
+            ) from None
+        log.info("api.prepare_queued", package_id=package_id, job_id=job_id)
+        return PrepareResponse(package_id=package_id, job_id=job_id)
+
+    @app.put("/api/packages/{package_id}/files/{file_id}/role")
+    async def set_role(
+        package_id: PackageId,
+        file_id: FileId,
+        body: SetRoleRequest,
+        request: Request,
+        _: User,
+    ) -> PackageDocument:
+        def assign(doc: PackageDocument) -> None:
+            if doc.preparation_status != "prepared":
+                raise HTTPException(409, "Roles can only be set after preparation has finished")
+            target = next((f for f in doc.files if f.id == file_id), None)
+            if target is None:
+                raise HTTPException(404, "File not found in the prepared package")
+            if body.role is FileRole.TEMPLATE_TO_FILL and not target.name.lower().endswith(
+                FILLABLE_EXTENSIONS
+            ):
+                raise HTTPException(
+                    422,
+                    "Only XLSX and DOCX forms can be filled; other formats can be used as sources",
+                )
+            target.role = body.role
+
+        return await _mutate(request, package_id, assign)
+
+    @app.put("/api/catalog/uploads", status_code=201)
+    async def upload_catalog(
+        request: Request,
+        _: Admin,
+        filename: Annotated[str, Query(min_length=1, max_length=1024)],
+    ) -> CatalogUploadResponse:
+        name = _clean_filename(filename)
+        blob_name = f"{uuid.uuid4().hex}/{name}"
+        size = await _stream_to_blob(
+            request, settings.catalog_container, blob_name, settings.max_upload_bytes
+        )
+        log.info("api.catalog_uploaded", file_id=blob_name.split("/")[0])
+        return CatalogUploadResponse(blob_name=blob_name, filename=name, size_bytes=size)
+
+    return app

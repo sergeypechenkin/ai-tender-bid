@@ -89,6 +89,11 @@ Admins upload catalog documents (admin role); a background job re-indexes into `
 ## 7. Change model deployments (Planned [INF-02], [INF-06])
 Deployment names and versions are Bicep parameters (reasoning, small, embeddings). To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
 
+Current issue follow-up status for #5/#10 is tracked in the [Foundry module runbook](../infra/modules/foundry/README.md#evidence-status-user-reported-not-independently-verified):
+- User-reported **human-identity** data-plane smoke evidence exists for structured output, vision input and embeddings.
+- `Microsoft.DefaultV2` was observed on all three deployments in control-plane metadata.
+- This is partial evidence only: managed-identity smoke execution has not been run, and embeddings-policy behavior remains explicitly `UNVERIFIED`.
+
 ## 8. Cost visibility (Planned [ORC-01], [WEB-02], [INF-03])
 - Per package: token usage and cost estimate stored in the `Job` record and shown in the UI.
 - Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.

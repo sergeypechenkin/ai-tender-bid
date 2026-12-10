@@ -121,10 +121,20 @@ resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05
   }
 }
 
-// Web app: upload and read packages, read outputs for download, enqueue jobs. No catalog access.
+// Web app: upload and read packages, read outputs for download, enqueue jobs; admin catalog upload (container-scoped).
 resource webPackages 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureRbac) {
   name: guid(packages.id, webPrincipalId, blobContributorRoleId)
   scope: packages
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributorRoleId)
+    principalId: webPrincipalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource webCatalog 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployAzureRbac) {
+  name: guid(catalog.id, webPrincipalId, blobContributorRoleId)
+  scope: catalog
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributorRoleId)
     principalId: webPrincipalId

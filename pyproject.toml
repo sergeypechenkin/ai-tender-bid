@@ -9,6 +9,10 @@ dependencies = [
     "pydantic>=2.8,<3",
     "pydantic-settings>=2.4,<3",
     "pyyaml>=6,<7",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pyjwt[crypto]>=2.9",
+    "httpx>=0.27",
     "azure-identity>=1.17",
     "azure-core[aio]>=1.30",
     "azure-storage-blob[aio]>=12.22",
@@ -19,6 +23,9 @@ dependencies = [
     "azure-ai-projects>=2.0",
     "azure-monitor-opentelemetry>=1.6,<2",
     "opentelemetry-api>=1.27",
+    "pymupdf>=1.24",
+    "python-docx>=1.2",
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
@@ -29,16 +36,18 @@ dev = [
     "ruff>=0.6",
     "mypy>=1.11",
     "pre-commit>=3.8",
-    "openpyxl>=3.1",
-    "python-docx>=1.1",
     "pypdf>=4",
     "reportlab>=4",
     "pillow>=10",
+    "setuptools>=70",
     "types-openpyxl>=3.1",
 ]
 
 [tool.setuptools.packages.find]
 include = ["src*"]
+
+[tool.setuptools.package-data]
+"src.prompts" = ["*.md"]
 
 [tool.ruff]
 line-length = 100
@@ -64,3 +73,12 @@ addopts = "-ra -m 'not integration'"
 markers = ["integration: live Azure tests run by a human against dev (skipped by default)"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[[tool.mypy.overrides]]
+module = [
+    "src.ingestion.normalise",
+    "tests.unit.test_ingestion_normalise",
+    "src.ingestion.extract",
+    "tests.unit.test_ingestion_extract",
+]
+disallow_untyped_calls = false
