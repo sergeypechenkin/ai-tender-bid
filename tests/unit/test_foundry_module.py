@@ -186,7 +186,14 @@ def test_control_plane_flags_violations() -> None:
         _account(disableLocalAuth=False), bad, ["Trace"], "private", "embedding"
     )
     joined = " | ".join(problems)
-    for expected in ("key", "Disabled", "guardrail", "content filter", "GlobalStandard", "Trace"):
+    for expected in (
+        "key",
+        "Disabled",
+        "guardrail",
+        "non-default policy",
+        "GlobalStandard",
+        "Trace",
+    ):
         assert expected in joined
 
 
