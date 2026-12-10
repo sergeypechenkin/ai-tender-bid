@@ -17,6 +17,7 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 | [`docs/ingestion.md`](docs/ingestion.md) | Package normalisation: ZIP safety, deduplication, page images, legacy Office |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Issues, waves, backlog |
 | [`.github/copilot-instructions.md`](.github/copilot-instructions.md) | Project rules (naming, security, statuses) |
+| [`src/webapp/README.md`](src/webapp/README.md) | Web backend API, config, prerequisites |
 
 ## Topology at a glance
 - `dev`: public service endpoints, Entra ID + RBAC only, synthetic data.

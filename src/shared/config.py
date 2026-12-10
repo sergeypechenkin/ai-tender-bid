@@ -65,6 +65,13 @@ class Settings(BaseSettings):
     extract_vision_max_pages: int = Field(default=20, ge=0)
     extract_output_prefix: str = "extracted"
 
+    # Web app: Entra ID token validation (identifiers only), one allowed group, one admin role.
+    entra_tenant_id: str | None = None
+    entra_audience: str | None = None
+    allowed_group_id: str | None = None
+    admin_role: str = "Catalog.Admin"
+    max_upload_bytes: int = Field(default=2 * 1024**3, gt=0)
+
     # Manufacturer profile location only (never its contents). Unset blob = no profile.
     profile_container: str = "config"
     profile_blob: str | None = None
