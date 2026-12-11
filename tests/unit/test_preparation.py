@@ -325,6 +325,21 @@ async def test_classification_persists_usage_before_outputs_and_failure_is_idemp
         assert len(env.jobs.items[message.job_id].errors) == 1
 
 
+async def test_oversized_package_is_rejected_before_any_download() -> None:
+    env, blobs, store = Env(), Blobs(), Store()
+    env.app.state.deps.blobs = blobs
+    async with env.client() as client:
+        pid = await _package(client)
+        await client.put(f"/api/packages/{pid}/uploads?filename=data.txt", content=b"synthetic")
+        await client.post(f"/api/packages/{pid}/prepare")
+        message = env.queue.messages[-1]
+        backend = Backend(env, blobs)
+        backend.read_upload = AsyncMock(side_effect=AssertionError("must not download"))  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="Normalisation failed"):
+            await normalise(message, backend, store, Settings(prepare_max_input_bytes=4))
+        backend.read_upload.assert_not_called()
+
+
 async def test_cached_extraction_usage_reaches_job_once_after_activity_interruption() -> None:
     class InterruptedStore(Store):
         interrupted = False

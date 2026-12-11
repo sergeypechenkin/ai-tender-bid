@@ -48,7 +48,7 @@ async def normalise_activity(payload: object) -> list[str]:
 
     async with PreparationBackends(settings) as backend:
         await backend.initialize_storage()
-        return await normalise(_message(payload), backend, backend.store)
+        return await normalise(_message(payload), backend, backend.store, settings)
 
 
 @app.activity_trigger(input_name="payload")

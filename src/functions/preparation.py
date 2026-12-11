@@ -73,7 +73,10 @@ async def _current(backend: PreparationBackend, message: JobMessage) -> Prepared
 
 
 async def normalise(
-    message: JobMessage, backend: PreparationBackend, store: ExtractionStore
+    message: JobMessage,
+    backend: PreparationBackend,
+    store: ExtractionStore,
+    settings: Settings | None = None,
 ) -> list[str]:
     started = perf_counter()
     package = await _current(backend, message)
@@ -92,11 +95,14 @@ async def normalise(
     job.status, job.current_step = JobStatus.RUNNING, "normalisation"
     await backend.save_job(job)
     try:
+        limits = settings or Settings()
+        if sum(upload.size_bytes for upload in package.uploads) > limits.prepare_max_input_bytes:
+            raise ValueError("Package exceeds the preparation size limit")
         inputs = [
             InputFile(upload.filename, await backend.read_upload(upload.blob_name))
             for upload in package.uploads
         ]
-        result = normalise_package(inputs)
+        result = normalise_package(inputs, max_expanded_bytes=limits.prepare_max_expanded_bytes)
         if not result.files:
             raise ValueError("No usable files available")
         for file in result.files:
