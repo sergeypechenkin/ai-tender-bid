@@ -46,7 +46,7 @@ class PreparationBackend(Protocol):
     async def publish(
         self, message: JobMessage, files: list[PackageFile], issues: list[PreparationIssue]
     ) -> None: ...
-    async def fail_package(self, message: JobMessage) -> None: ...
+    async def fail_package(self, message: JobMessage, issues: list[PreparationIssue]) -> None: ...
     async def get_job(self, message: JobMessage) -> Job: ...
     async def save_job(self, job: Job) -> None: ...
     async def read_upload(self, name: str) -> bytes: ...
@@ -56,6 +56,10 @@ class PreparationBackend(Protocol):
 
 def _manifest_path(message: JobMessage) -> str:
     return f"preparation/{message.package_id}/{message.job_id}.json"
+
+
+def _failure_path(message: JobMessage) -> str:
+    return f"preparation/{message.package_id}/{message.job_id}.failed.json"
 
 
 async def _manifest(store: ExtractionStore, message: JobMessage) -> Manifest:
@@ -103,10 +107,6 @@ async def normalise(
             for upload in package.uploads
         ]
         result = normalise_package(inputs, max_expanded_bytes=limits.prepare_max_expanded_bytes)
-        if not result.files:
-            raise ValueError("No usable files available")
-        for file in result.files:
-            await backend.write_prepared(message.package_id, file.file_id, file.data)
         manifest = Manifest(
             files=[file.to_package_file() for file in result.files],
             issues=[
@@ -114,6 +114,11 @@ async def normalise(
                 for issue in result.issues
             ],
         )
+        if not result.files:
+            await store.write(_failure_path(message), manifest.model_dump_json().encode())
+            raise ValueError("No usable files available")
+        for file in result.files:
+            await backend.write_prepared(message.package_id, file.file_id, file.data)
         await store.write(_manifest_path(message), manifest.model_dump_json().encode())
         if "normalisation" not in job.completed_steps:
             job.completed_steps.append("normalisation")
@@ -214,21 +219,31 @@ async def classify(
     await backend.save_job(job)
 
 
-async def fail_preparation(message: JobMessage, backend: PreparationBackend) -> None:
+async def fail_preparation(
+    message: JobMessage, backend: PreparationBackend, store: ExtractionStore | None = None
+) -> None:
     job = await backend.get_job(message)
-    package = await _current(backend, message)
-    if package.preparation_status == "prepared":
+    package = await backend.get_package(message.package_id)
+    current = package.preparation_job_id == message.job_id
+    if current and package.preparation_status == "prepared":
         job.status, job.progress_percent, job.current_step = JobStatus.SUCCEEDED, 100, None
         for step in ("normalisation", "extraction", "classification"):
             if step not in job.completed_steps:
                 job.completed_steps.append(step)
-    else:
-        job.status = JobStatus.FAILED
-        error = JobError(
-            step=job.current_step or "preparation",
-            message="Preparation could not complete. Check the uploaded files and retry.",
-        )
-        if error not in job.errors:
-            job.errors.append(error)
-        await backend.fail_package(message)
+        await backend.save_job(job)
+        return
+    job.status = JobStatus.FAILED
+    error = JobError(
+        step=job.current_step or "preparation",
+        message="Preparation could not complete. Check the uploaded files and retry.",
+    )
+    if error not in job.errors:
+        job.errors.append(error)
+    # Finalize the Job first so the package never becomes retryable with a Job left running.
     await backend.save_job(job)
+    if current:
+        issues: list[PreparationIssue] = []
+        data = await store.read(_failure_path(message)) if store else None
+        if data is not None:
+            issues = Manifest.model_validate_json(data).issues
+        await backend.fail_package(message, issues)

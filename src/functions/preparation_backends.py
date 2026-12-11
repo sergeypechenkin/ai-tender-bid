@@ -86,6 +86,7 @@ class PreparationBackends:
                 return
             if files is None:
                 package.preparation_status = "failed"
+                package.preparation_issues = issues or []
             else:
                 package.files = files
                 package.preparation_issues = issues or []
@@ -107,8 +108,8 @@ class PreparationBackends:
     ) -> None:
         await self._change_package(message, files, issues)
 
-    async def fail_package(self, message: JobMessage) -> None:
-        await self._change_package(message, None)
+    async def fail_package(self, message: JobMessage, issues: list[PreparationIssue]) -> None:
+        await self._change_package(message, None, issues)
 
     async def get_job(self, message: JobMessage) -> Job:
         item = await self.jobs.read_item(item=message.job_id, partition_key=message.package_id)

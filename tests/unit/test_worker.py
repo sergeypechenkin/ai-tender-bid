@@ -101,7 +101,7 @@ async def test_registered_activities_initialize_only_required_backends(
     )
     assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
     await module["preparation_failure_activity"](IDS)
-    assert (created[-1].storage_calls, created[-1].extraction_calls) == (0, 0)
+    assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
 
 
 @pytest.mark.parametrize("status", ["Running", "Pending", "Completed", "Failed", "Terminated"])

@@ -79,7 +79,7 @@ class Backend:
         package.preparation_issues = issues
         await self.env.packages.replace(package, etag)
 
-    async def fail_package(self, message: JobMessage) -> None:
+    async def fail_package(self, message: JobMessage, issues: list[PreparationIssue]) -> None:
         found = await self.env.packages.get(message.package_id)
         assert found
         package, etag = found
@@ -88,6 +88,7 @@ class Backend:
             and package.preparation_status != "prepared"
         ):
             package.preparation_status = "failed"
+            package.preparation_issues = issues
             await self.env.packages.replace(package, etag)
 
     async def get_job(self, message: JobMessage) -> Job:
@@ -338,6 +339,33 @@ async def test_oversized_package_is_rejected_before_any_download() -> None:
         with pytest.raises(RuntimeError, match="Normalisation failed"):
             await normalise(message, backend, store, Settings(prepare_max_input_bytes=4))
         backend.read_upload.assert_not_called()
+
+
+async def test_failure_persists_normalisation_issues_and_finalizes_superseded_job() -> None:
+    env, blobs, store = Env(), Blobs(), Store()
+    env.app.state.deps.blobs = blobs
+    async with env.client() as client:
+        pid = await _package(client)
+        await client.put(f"/api/packages/{pid}/uploads?filename=data.bin", content=b"synthetic")
+        await client.post(f"/api/packages/{pid}/prepare")
+        first = env.queue.messages[-1]
+        backend = Backend(env, blobs)
+        with pytest.raises(RuntimeError, match="Normalisation failed"):
+            await normalise(first, backend, store)
+        await fail_preparation(first, backend, store)
+        package = (await client.get(f"/api/packages/{pid}")).json()
+        assert package["preparation_status"] == "failed"
+        assert [i["code"] for i in package["preparation_issues"]] == ["unsupported_type"]
+        # A retry supersedes the first job; finalizing the first must still succeed.
+        await client.post(f"/api/packages/{pid}/prepare")
+        second = env.queue.messages[-1]
+        assert second.job_id != first.job_id
+        env.jobs.items[first.job_id].status = JobStatus.RUNNING
+        await fail_preparation(first, backend, store)
+        assert env.jobs.items[first.job_id].status == JobStatus.FAILED
+        package = (await client.get(f"/api/packages/{pid}")).json()
+        assert package["preparation_job_id"] == second.job_id
+        assert package["preparation_status"] != "failed"
 
 
 async def test_cached_extraction_usage_reaches_job_once_after_activity_interruption() -> None:

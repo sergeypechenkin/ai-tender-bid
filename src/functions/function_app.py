@@ -120,7 +120,8 @@ async def preparation_failure_activity(payload: object) -> None:
     from src.functions.worker import _message
 
     async with PreparationBackends(settings) as backend:
-        await fail_preparation(_message(payload), backend)
+        await backend.initialize_storage()
+        await fail_preparation(_message(payload), backend, backend.store)
 
 
 @app.orchestration_trigger(context_name="context")
