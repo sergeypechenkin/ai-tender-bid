@@ -10,6 +10,11 @@ param workerPrincipalId string
 param appInsightsName string
 param logAnalyticsWorkspaceId string
 param storageQueueEndpoint string
+param storageBlobEndpoint string
+param cosmosEndpoint string
+param documentIntelligenceEndpoint string
+param foundryProjectEndpoint string
+param classifierDeployment string
 param workerEgressSubnetId string = ''
 param privateEndpointSubnetId string = ''
 param privateDnsZoneIds object = {}
@@ -79,6 +84,11 @@ var appSettings = [
   { name: 'PackageJobs__credential', value: 'managedidentity' }
   { name: 'PackageJobs__clientId', value: workerClientId }
   { name: 'TRA_MANAGED_IDENTITY_CLIENT_ID', value: workerClientId }
+  { name: 'TRA_STORAGE_BLOB_ENDPOINT', value: storageBlobEndpoint }
+  { name: 'TRA_COSMOS_ENDPOINT', value: cosmosEndpoint }
+  { name: 'TRA_DOCUMENT_INTELLIGENCE_ENDPOINT', value: documentIntelligenceEndpoint }
+  { name: 'TRA_FOUNDRY_PROJECT_ENDPOINT', value: foundryProjectEndpoint }
+  { name: 'TRA_CLASSIFIER_DEPLOYMENT', value: classifierDeployment }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
   { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'ClientId=${workerClientId};Authorization=AAD' }
   {

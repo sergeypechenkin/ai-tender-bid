@@ -17,12 +17,15 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 | `GET /api/packages`, `GET /api/packages/{id}` | List (newest 100) / get |
 | `PUT /api/packages/{id}/uploads?filename=` | Raw body streamed in chunks to `packages/{id}/uploads/{upload_id}`; ZIPs stored untouched |
 | `POST /api/packages/{id}/prepare` | 202; creates `Job(queued)`, enqueues `{package_id, job_id}`; repeat after a 503 re-enqueues the same job |
+| `GET /api/packages/{id}/jobs/{job_id}` | Read preparation progress and errors |
 | `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared`, only for worker-listed files, templates must be XLSX/DOCX (else 422) |
 | `PUT /api/catalog/uploads?filename=` | Admin only; streamed to `catalog/{uuid}/{filename}` |
 
 ## Package document state shared with workers
 Package items add `uploads[]`, `preparation_status` (`none|requested|prepared|failed`) and
-`preparation_job_id`. Workers (ING-01) must populate `files[]` and set `prepared`/`failed`.
+`preparation_job_id` and `preparation_issues[]`. The preparation worker publishes the file list
+and issues together. Unsupported or unreadable entries are reported; a package with no usable
+files fails. Incomplete extraction is reported and its partial text is not used for classification.
 
 ## Infrastructure grants (in IaC, not yet deployed)
 - Cosmos custom role `tender-web-package-write` (create/read/replace/query, no delete/upsert)
@@ -32,5 +35,6 @@ Package items add `uploads[]`, `preparation_status` (`none|requested|prepared|fa
 ## Known prerequisites not met by merged infra
 - The grants above need a reviewed deployment before these endpoints work in an environment.
 - Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
-- No worker yet consumes preparation jobs or re-indexes catalog uploads.
+- Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing is
+  not implemented.
 - Not in this issue: start-processing, status/retry/cancel, downloads, delete, chat.

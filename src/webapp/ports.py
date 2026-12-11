@@ -36,6 +36,8 @@ class JobRepository(Protocol):
         """Create the item; raise ``AlreadyExists`` if the job id exists."""
         ...
 
+    async def get(self, package_id: str, job_id: str) -> Job | None: ...
+
 
 class BlobStorage(Protocol):
     async def upload(

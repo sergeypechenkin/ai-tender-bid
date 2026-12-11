@@ -1,6 +1,6 @@
 # INF-04 worker host
 
-**Code and offline checks only; not deployed or live-accepted.** Issue #9 is
+**Preparation changes are code and offline checks only; not deployed or live-accepted.** Issue #9 is
 partial: the web host, Entra user/group rejection and private-network acceptance
 are not delivered by this worker slice.
 
@@ -21,8 +21,9 @@ Bicep layout, not an `azd init` or AZD migration. Local modules replace the samp
 AVM wrappers and reuse the repository's identities, monitoring, data queue, shared
 private DNS and endpoint helper. No optional dashboard/developer roles, extra
 identity, resource group or monitoring stack are copied. The sample's HTTP
-starter and URL-fetch activity are replaced by an ID-only queue and pure synthetic
-hello. Python 3.12 and FC1 are retained; `maximumInstanceCount` explicitly retains
+starter and URL-fetch activity are replaced by an ID-only queue. The starter routes
+to background preparation; the original synthetic hello functions remain available
+but are not the queue target. Python 3.12 and FC1 are retained; `maximumInstanceCount` explicitly retains
 the documented platform default of 100 because the Functions API rejects omission.
 
 ## Resources and identity
@@ -83,28 +84,25 @@ private package deployment/build connectivity, and identity-authenticated
 operations are **deployment/acceptance gates**, not proven by a Bicep build.
 The manual workflow below is for public `dev` only, not a private runner solution.
 
-## Synthetic scaffold boundaries
+## Preparation boundaries
 
 The queue starter is **disabled by default** using the standard
 `AzureWebJobs.package_job_starter.Disabled=true` setting. Infrastructure
 reapplication restores that safe default. Do not enable it with real queued jobs.
 
-When explicitly enabled for a separately approved human acceptance window:
-
 1. `package_job_starter` reads a shared `JobMessage` with only `package_id` and
    `job_id` (an optional shared schema version is accepted). IDs are constrained
    to 1-100 ASCII letters/digits/underscore/hyphen, starting with a letter/digit.
-2. It queries Durable state and starts `infra_hello_orchestrator` using
+2. It queries Durable state and starts `preparation_orchestrator` using
    `instance_id=job_id` only if `runtime_status` is absent. The Python SDK returns
    a status object even for a missing instance. Existing instances in **any**
    state, including completed/failed/terminated, are not restarted.
-3. One deterministic orchestrator calls `infra_hello_activity` once. The pure,
-   idempotent activity returns IDs and `status=synthetic_hello`. It does not read
-   a tender, mutate a Cosmos Job, mark production processing successful or
-   produce outputs. Production activity completion records belong to ORC-01.
+3. The orchestrator calls normalization, fans out extraction per file, and then
+   classifies and publishes prepared files and issues. Activities persist package
+   state, progress and deterministic outputs. Full processing remains ORC-01.
 
 The state check is not an atomic exactly-once claim. Concurrent deliveries can
-race; this pure activity has no external side effects. Durable IDs and the state
+race. Durable IDs and the state
 check provide ordinary redelivery protection while history exists, not a
 persistent production idempotency ledger after history purging.
 
@@ -117,7 +115,11 @@ Safe application logs use the existing shared logger/exporter. Host function,
 worker and Durable logging, input/output tracing, automatic dependencies and
 distributed tracing are disabled to avoid bypassing that policy. Resource
 diagnostics collect metrics, not document/HTTP request logs. Durable history
-contains only validated IDs and a small synthetic status.
+contains validated IDs and prepared-file IDs, not document content.
+Extraction activities also return token counts for fan-in to the Job. Cached extraction on an
+activity retry may return no counts for a previous call, so these totals are not a billing ledger.
+The Job also records normalization, cumulative per-file extraction, and classification durations;
+the cumulative extraction time is worker time across parallel activities, not wall-clock latency.
 
 ## Offline validation and packaging
 
@@ -136,11 +138,12 @@ python tools\package_worker.py --output "$env:TEMP\worker.zip"
 ```
 
 The ZIP has `host.json`, `function_app.py`, `requirements.txt`, dependency
-metadata and the upstream license notice at its root, plus only worker/shared Python source. It excludes
+metadata and the upstream license notice at its root, plus worker, shared and ingestion
+source and the transcription prompt. It excludes
 profiles, fixtures, document data, infrastructure, local settings and `.azure`.
 `requirements.txt` installs the packaged project during a **Linux remote build**;
 do not upload locally built Windows dependencies. Unit tests import the packaged
-app in a separate process and check the actual three indexed function bindings.
+app in a separate process and check the indexed function bindings.
 They do not start a Functions host or contact Azure.
 
 ## Manual package deployment (separate approval required)
@@ -203,50 +206,15 @@ metadata and selects a bearer token when basic publishing is disabled; the worke
 the worker UAMI for the package container. See [action documentation](https://github.com/Azure/functions-action/blob/c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656/README.md).
 These are source/configuration checks, not a successful live deployment claim.
 
-## Human hello acceptance (not run by agents or CI)
+## Live acceptance (not run by agents or CI)
 
-Only after explicit deployment **and acceptance** approval, with the synthetic
-package queue empty, a human operator with separately authorized existing
-permissions may temporarily enable the starter:
+The starter now expects a real queued preparation Job and package, so the former
+synthetic hello queue procedure no longer applies. Preparation must be validated
+separately by a human against a synthetic package only after explicit deployment
+and acceptance approval; leave the trigger disabled until then. Check returned
+file roles, issues, progress and retries without exposing package contents.
 
-```powershell
-$worker = '<WORKER_APP_NAME from deployed outputs>'
-az functionapp config appsettings set --resource-group rg-tender-dev --name $worker `
-  --settings 'AzureWebJobs.package_job_starter.Disabled=false' --output none
-```
-
-Set `TRA_STORAGE_QUEUE_ENDPOINT` to the **tender/source** account queue endpoint.
-Using developer Entra credentials with existing message-sender access, enqueue
-one synthetic message from the repository root:
-
-```powershell
-@'
-import asyncio
-from src.shared.clients import get_credential, queue_service_client
-from src.shared.config import Settings
-
-async def main():
-    settings = Settings()
-    async with get_credential(settings) as credential:
-        async with queue_service_client(settings, credential) as service:
-            queue = service.get_queue_client(settings.job_queue)
-            await queue.send_message(
-                '{"package_id":"synthetic-package","job_id":"synthetic-hello-001"}'
-            )
-
-asyncio.run(main())
-'@ | python -
-```
-
-An operator with separately authorized DTS read access then checks task hub
-`worker` in the DTS dashboard: instance `synthetic-hello-001` must be `Completed`
-with output `{"package_id":"synthetic-package","job_id":"synthetic-hello-001","status":"synthetic_hello"}`.
-Send the same message again; verify the existing execution is not replaced.
-Use a new job ID for a deliberately new run. Disable the starter immediately
-after the check with the same command using `Disabled=true`. These templates
-do not grant dashboard or message-sender roles to a human.
-
-This check proves only the synthetic host/queue/DTS path. Flex provisioning
+Flex provisioning
 does **not** provide an SSH/exec shell for the standalone Foundry/Search CLI
 scripts or bind them automatically to the worker MI. No remote execution
 endpoint or additional acceptance functions exist. Separately approved and

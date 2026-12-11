@@ -136,6 +136,11 @@ module worker 'modules/worker/main.bicep' = {
     appInsightsName: monitoring.outputs.appInsightsName
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
     storageQueueEndpoint: data.outputs.STORAGE_QUEUE_ENDPOINT
+    storageBlobEndpoint: data.outputs.STORAGE_BLOB_ENDPOINT
+    cosmosEndpoint: data.outputs.COSMOS_ENDPOINT
+    documentIntelligenceEndpoint: data.outputs.DOCUMENT_INTELLIGENCE_ENDPOINT
+    foundryProjectEndpoint: foundry.outputs.projectEndpoint
+    classifierDeployment: smallDeployment.name
     workerEgressSubnetId: networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
     privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
     privateDnsZoneIds: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds : {}
