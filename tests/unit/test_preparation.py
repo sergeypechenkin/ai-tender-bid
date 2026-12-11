@@ -433,7 +433,11 @@ async def test_failure_state_does_not_initialize_extraction_clients(
         message = env.queue.messages[-1]
     package = env.packages.items[pid][0].model_dump(mode="json")
     package["_etag"] = "1"
-    job = {**env.jobs.items[message.job_id].model_dump(mode="json"), "id": message.job_id}
+    job = {
+        **env.jobs.items[message.job_id].model_dump(mode="json"),
+        "id": message.job_id,
+        "_etag": "1",
+    }
     packages = MagicMock(read_item=AsyncMock(return_value=package), replace_item=AsyncMock())
     jobs = MagicMock(read_item=AsyncMock(return_value=job), replace_item=AsyncMock())
     database = MagicMock()
@@ -464,3 +468,39 @@ async def test_failure_state_does_not_initialize_extraction_clients(
     di.assert_called_once()
     assert packages.replace_item.await_args.kwargs["body"]["preparation_status"] == "failed"
     assert jobs.replace_item.await_args.kwargs["body"]["status"] == "failed"
+
+
+async def _job_backend(
+    stored_status: str, stored_progress: int, replace: AsyncMock
+) -> PreparationBackends:
+    stored = {
+        "job_id": "j1",
+        "package_id": "p1",
+        "id": "j1",
+        "status": stored_status,
+        "progress_percent": stored_progress,
+        "_etag": "e1",
+    }
+    backend = PreparationBackends.__new__(PreparationBackends)
+    backend.jobs = MagicMock(read_item=AsyncMock(return_value=stored), replace_item=replace)
+    return backend
+
+
+async def test_save_job_does_not_overwrite_terminal_or_regress_progress() -> None:
+    stale = Job(job_id="j1", package_id="p1", status=JobStatus.RUNNING, progress_percent=30)
+    replace = AsyncMock()
+    await (await _job_backend("succeeded", 100, replace)).save_job(stale)
+    await (await _job_backend("running", 90, replace)).save_job(stale)
+    replace.assert_not_awaited()
+
+
+async def test_save_job_uses_etag_and_retries_on_conflict() -> None:
+    from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+
+    job = Job(job_id="j1", package_id="p1", status=JobStatus.RUNNING, progress_percent=30)
+    conflict = CosmosAccessConditionFailedError(message="conflict")  # type: ignore[no-untyped-call]
+    replace = AsyncMock(side_effect=[conflict, None])
+    await (await _job_backend("running", 10, replace)).save_job(job)
+    assert replace.await_count == 2
+    assert replace.await_args is not None
+    assert replace.await_args.kwargs["etag"] == "e1"

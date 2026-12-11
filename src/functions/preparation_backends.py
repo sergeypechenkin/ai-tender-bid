@@ -15,7 +15,14 @@ from src.ingestion.extract import (
 )
 from src.shared import clients
 from src.shared.config import Settings
-from src.shared.schemas import Job, JobMessage, PackageFile, PreparationIssue, PreparedPackage
+from src.shared.schemas import (
+    Job,
+    JobMessage,
+    JobStatus,
+    PackageFile,
+    PreparationIssue,
+    PreparedPackage,
+)
 
 
 class PreparationBackends:
@@ -118,9 +125,29 @@ class PreparationBackends:
         )
 
     async def save_job(self, job: Job) -> None:
-        await self.jobs.replace_item(
-            item=job.job_id, body={**job.model_dump(mode="json"), "id": job.job_id}
-        )
+        for _ in range(5):
+            item: dict[str, Any] = await self.jobs.read_item(
+                item=job.job_id, partition_key=job.package_id
+            )
+            stored = Job.model_validate(
+                {k: v for k, v in item.items() if k != "id" and not k.startswith("_")}
+            )
+            # Overlapping deliveries must never undo a terminal state or regress progress.
+            if stored.status in (JobStatus.SUCCEEDED, JobStatus.FAILED):
+                return
+            if job.status == JobStatus.RUNNING and job.progress_percent < stored.progress_percent:
+                return
+            try:
+                await self.jobs.replace_item(
+                    item=job.job_id,
+                    body={**job.model_dump(mode="json"), "id": job.job_id},
+                    etag=str(item["_etag"]),
+                    match_condition=MatchConditions.IfNotModified,
+                )
+                return
+            except CosmosAccessConditionFailedError:
+                continue
+        raise RuntimeError("Job update conflicted; retry preparation")
 
     async def read_upload(self, name: str) -> bytes:
         data: bytes = await (await self.package_blobs.download_blob(name)).readall()
