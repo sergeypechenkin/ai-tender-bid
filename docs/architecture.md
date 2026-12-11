@@ -82,7 +82,7 @@ Modules are independent behind the contracts in `src/shared`, so issues can be b
 ## 7. Core data contracts (`src/shared/schemas.py`)
 Implement once, reuse everywhere, never create parallel variants. Every model has `schema_version` and is JSON-serialisable; JSON Schemas are generated from them for structured outputs.
 - `Package`: id, name, uploaded_by, created_at, retention_until, files[]
-- `PackageFile`: id, name, sha256, mime_type, role (`source` | `template_to_fill`), doc_type, document_number, revision, revision_status, duplicate_of
+- `PackageFile`: id, name, sha256, mime_type, role (`source` | `template_to_fill`), doc_type, document_number, revision, revision_status, revision_flags (`superseded` | `conflicting`), duplicate_of
 - `FieldSchema`: template_file_id, template_hash, sections[], line_items[], fields[] (`field_id`, `label`, `location`, `expected_type`, `unit_hint`, `synonyms`, `per_line_item`)
 - `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes; provenance is status-specific and includes a stable structural locator where page numbers do not apply
 - `TenderSummary`: key dates, validity, guarantees, T&C highlights, LDs, Incoterms, delivery, SDRL items, VTA/VTC list, risks[], conflicts[], manufacturer_decisions[]

@@ -14,7 +14,7 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 | [`docs/architecture.md`](docs/architecture.md) | Design, data contracts, networking, retention |
 | [`docs/runbook.md`](docs/runbook.md) | Deploy `dev`, local vs Azure testing, profile, catalog, models, cost |
 | [`docs/user-guide.md`](docs/user-guide.md) | Upload, mark templates, statuses, chat, conflicts |
-| [`docs/ingestion.md`](docs/ingestion.md) | Package normalisation: ZIP safety, deduplication, page images, legacy Office |
+| [`docs/ingestion.md`](docs/ingestion.md) | Package normalisation, deterministic file classification and revision flags |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Issues, waves, backlog |
 | [`.github/copilot-instructions.md`](.github/copilot-instructions.md) | Project rules (naming, security, statuses) |
 | [`src/webapp/README.md`](src/webapp/README.md) | Web backend API, config, prerequisites |

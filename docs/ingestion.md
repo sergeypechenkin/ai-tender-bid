@@ -10,6 +10,28 @@
 
 Issue messages never contain file content.
 
+# Document classification and revisions (ING-04)
+
+`src/ingestion/classify.py` provides `classify_prepared_files(files, extracted_text)` for use after
+normalisation and extraction; `extracted_text` maps each file ID to its extracted block text. The
+returned records keep their IDs, hashes, roles and duplicate links, and are sorted by a stable
+filename/hash/ID key so input ordering does not change the result. The preparation worker does not
+invoke this helper yet; persisting and showing its metadata before role selection remains pending
+ORC-03 (#32).
+
+- `doc_type` is one of `commercial_instructions`, `form`, `datasheet`, `drawing`, `standard`,
+  `sdrl` or `other`. Fixed filename and extracted-text keywords are used; no model is called.
+- Document numbers and revisions come from labelled extracted text when available, then from
+  supported filename patterns. Revision status is retained when a labelled status or recognized
+  issue phrase is found; unknown values are left unset rather than guessed.
+- `revision_flags` can contain `superseded` only when the source explicitly states that status.
+  Distinct non-duplicate files with the same document number and no explicit superseded status
+  receive `conflicting`, including when revision labels are missing or use different schemes.
+  Numeric and alphabetic revisions are never ordered or used to select a preferred candidate.
+  Conflicts are flags only: files are never discarded or silently selected.
+- Classification is deterministic and local. Extracted document text is treated as data and is
+  not logged or sent to a model.
+
 # Content extraction (ING-02)
 
 `src/ingestion/extract.py` turns each non-duplicate package file into ordered markdown **blocks**, each with a `page` (paginated sources) or a stable structural `locator`. Blocks are written as one JSON document per file to `outputs/extracted/<package_id>/<file_id>.json` (`src/shared/config.py`: `extract_output_prefix`).

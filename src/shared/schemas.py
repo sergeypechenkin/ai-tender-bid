@@ -88,6 +88,7 @@ class PackageFile(ContractModel):
     document_number: str | None = None
     revision: str | None = None
     revision_status: str | None = None
+    revision_flags: list[Literal["superseded", "conflicting"]] = Field(default_factory=list)
     duplicate_of: str | None = None
 
 
