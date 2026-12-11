@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from time import perf_counter
 from typing import Protocol, TypedDict
 
@@ -28,6 +29,8 @@ from src.shared.schemas import (
     PreparedPackage,
     TokenUsage,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class Manifest(BaseModel):
@@ -243,7 +246,10 @@ async def fail_preparation(
     await backend.save_job(job)
     if current:
         issues: list[PreparationIssue] = []
-        data = await store.read(_failure_path(message)) if store else None
-        if data is not None:
-            issues = Manifest.model_validate_json(data).issues
+        try:
+            data = await store.read(_failure_path(message)) if store else None
+            if data is not None:
+                issues = Manifest.model_validate_json(data).issues
+        except Exception:  # diagnostics are best-effort; the package must still become retryable
+            logger.warning("Could not load preparation findings for job %s", message.job_id)
         await backend.fail_package(message, issues)

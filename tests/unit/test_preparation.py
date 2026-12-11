@@ -504,3 +504,16 @@ async def test_save_job_uses_etag_and_retries_on_conflict() -> None:
     assert replace.await_count == 2
     assert replace.await_args is not None
     assert replace.await_args.kwargs["etag"] == "e1"
+
+
+async def test_failure_marks_package_failed_when_diagnostics_unreadable() -> None:
+    env, blobs = Env(), Blobs()
+    env.app.state.deps.blobs = blobs
+    async with env.client() as client:
+        pid = await _package(client)
+        await client.put(f"/api/packages/{pid}/uploads?filename=data.txt", content=b"synthetic")
+        await client.post(f"/api/packages/{pid}/prepare")
+        message = env.queue.messages[-1]
+    store = MagicMock(read=AsyncMock(side_effect=RuntimeError("storage unavailable")))
+    await fail_preparation(message, Backend(env, blobs), store)
+    assert env.packages.items[pid][0].preparation_status == "failed"
