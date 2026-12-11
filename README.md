@@ -36,6 +36,10 @@ Extraction outputs persist vision token counts and extraction duration, so retri
 completed output return its original usage without another model call. The preparation Job records
 these counts after fan-in. Counts can still omit calls interrupted before output persistence or a
 failed fan-out; this is not a billing ledger.
+Opt-in, human-run live Azure acceptance is implemented in
+`tests/integration/test_preparation_live.py`; prerequisites, commands, evidence limits and
+cleanup boundaries are in the [worker runbook](infra/modules/worker/README.md#runnable-orc-03-api-acceptance).
+The acceptance harness is tested offline; no live acceptance is claimed.
 
 **Available:** local setup, lint, type-check, unit tests and pre-commit hooks (PowerShell; Python 3.12 minimum):
   ```powershell

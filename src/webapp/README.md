@@ -38,3 +38,14 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 - Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing is
   not implemented.
 - Not in this issue: start-processing, status/retry/cancel, downloads, delete, chat.
+
+## Human-run preparation acceptance
+
+`tests/integration/test_preparation_live.py` exercises these endpoints against an explicitly
+approved public dev API, using a test user's Azure CLI Entra credentials and only synthetic
+uploads. It reconnects between upload, polling and role assignment, and checks preparation
+failure followed by a new successful Job. It is marked `integration`, deselected by default
+and additionally gated by `ORC03_LIVE=1`. It never deploys or enables the worker.
+See the [worker runbook](../../infra/modules/worker/README.md#runnable-orc-03-api-acceptance)
+for configuration, prerequisites, evidence limits and retention caveats. Live execution
+remains for a human or deployed environment; the harness's offline checks are not live acceptance.

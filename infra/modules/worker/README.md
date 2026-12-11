@@ -216,6 +216,98 @@ separately by a human against a synthetic package only after explicit deployment
 and acceptance approval; leave the trigger disabled until then. Check returned
 file roles, issues, progress and retries without exposing package contents.
 
+### Runnable ORC-03 API acceptance
+
+`tests/integration/test_preparation_live.py` is an opt-in, human-run acceptance
+suite for an approved **public dev** environment. It never deploys code, changes
+settings or permissions, injects queue messages, or enables the starter. Default
+`pytest` runs deselect it; even `-m integration` skips it unless `ORC03_LIVE=1`.
+It does not accept a package path: it uploads only an in-memory archive assembled
+from the repository's synthetic fixtures and synthetic revision text.
+
+Before opting in:
+
+1. Review the exact deployed web and worker revisions, endpoints, managed identities,
+   backend RBAC and expected consumption charges. Both applications must include the
+   ORC-03 code; the web API needs its Entra configuration and package/job permissions.
+   The test's HTTPS endpoint must be the approved dev API origin, not the local UI,
+   a mocked API, a production service, or the Functions app.
+2. Confirm the worker indexes `package_job_starter`, `preparation_orchestrator`,
+   `normalise_activity`, `extract_activity`, `classify_activity` and
+   `preparation_failure_activity`. An empty function list is a blocker, even if the
+   app is Running or a package workflow succeeded. Deployment approval and host
+   diagnosis are separate; this test cannot repair either.
+3. Keep the starter disabled until an authorized human has reviewed pending queue
+   messages and separately approved synthetic acceptance, any required trigger
+   enablement, and the post-test trigger state. The suite cannot consume jobs while
+   the trigger is disabled; it times out rather than enabling it. This document and
+   the opt-in below are not deployment or trigger-change approval.
+4. Sign in to the intended tenant with Azure CLI as a test user in the API's allowed
+   group. Its app registration must issue a token compatible with the API's v2 issuer,
+   audience and `groups` validation, with consent/preauthorization for the CLI client.
+   The test uses `AzureCliCredential` for the **API only**; service calls inside the
+   web app and worker still use their own managed identities. No user direct-data
+   permissions, bearer-token environment variables, keys, SAS or extra roles are needed.
+
+After these prerequisites and approval, a human can run from the repository root
+in PowerShell (replace the angle-bracket identifiers; do not commit environment values):
+
+```powershell
+az login --tenant <approved-tenant-id>
+$env:ORC03_ENVIRONMENT = 'dev'
+$env:ORC03_API_URL = 'https://<approved-dev-api-host>'
+$env:ORC03_API_SCOPE = 'api://<api-application-id>/.default'
+$env:ORC03_LIVE = '1'
+try {
+  python -m pytest tests\integration\test_preparation_live.py -m integration -q --tb=short -o junit_family=xunit1 --junitxml="$env:TEMP\orc03-acceptance.xml"
+} finally {
+  Remove-Item Env:ORC03_LIVE
+}
+```
+
+The explicit dev label is a safety acknowledgment, not automatic Azure environment
+discovery; verify the endpoint first. The harness requires an HTTPS origin without
+credentials, query strings, fragments or an API path. It does not follow redirects
+or use environment proxies. Authentication failures, unexpected HTTP status, failed
+jobs and timeouts are test failures, not skips or successful fallbacks.
+
+The first scenario uploads a ZIP with two competing text revisions, a duplicate,
+XLSX and DOCX forms, a scanned PDF and an unsupported entry. It closes the initial
+HTTP connection, reconnects to poll the package-scoped Job, checks preparation progress,
+classification/conflict metadata and reported issues, assigns both supported form
+roles twice, rejects PDF filling, and reconnects again to verify persisted roles
+without duplicate files or changes to the completed Job. Re-requesting preparation
+of an already prepared package must return 409.
+
+The second scenario submits an archive with no supported files, waits for an explicit
+failed Job/package, adds a valid synthetic source, then requests preparation again.
+It requires a **new** successful Job and leaves the original failed Job unchanged.
+This tests the current prepare-again path, not ORC-04 retry/cancel APIs.
+
+Each polling phase is bounded at 20 minutes, with a three-second poll interval and
+a 30-second per-request timeout. JUnit evidence contains package/job IDs, file counts
+and aggregate token counts; requests, tokens, document text and response bodies are
+not printed by the harness. Preserve the command/result, deployed revisions and
+resource identifiers with that evidence outside the repository. Do not enable HTTP
+debug logs, `--showlocals`, or upload results containing sensitive settings.
+
+**Evidence limits and cleanup:** the suite exercises the real queued worker only
+when run against the approved deployed API. Its offline unit tests are not Azure
+acceptance. A scan may be readable by Document Intelligence, so success does not
+prove that vision fallback ran; zero vision tokens are valid. The API does not expose
+extraction quotes/locations or Durable history, so page-level OCR accuracy, the
+post-output-write crash window and duplicate queue-delivery behavior remain separately
+verified offline, not live claims from this suite. Non-transfer API p95, private
+networking and negative service RBAC are not measured here.
+
+Each complete invocation creates two synthetic packages and three Jobs; a failed
+or timed-out invocation may leave fewer or still-running Jobs. No deletion endpoint
+is implemented and the harness does not add direct Blob/Cosmos delete permissions
+or purge orchestration history. Use the existing retention behavior and record any
+remaining retention/cleanup gaps; neither TTL nor soft-delete implies immediate
+physical erasure. An authorized operator must inspect timed-out work and restore the
+separately approved trigger state, if it was changed.
+
 Flex provisioning
 does **not** provide an SSH/exec shell for the standalone Foundry/Search CLI
 scripts or bind them automatically to the worker MI. No remote execution
