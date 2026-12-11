@@ -116,8 +116,10 @@ worker and Durable logging, input/output tracing, automatic dependencies and
 distributed tracing are disabled to avoid bypassing that policy. Resource
 diagnostics collect metrics, not document/HTTP request logs. Durable history
 contains validated IDs and prepared-file IDs, not document content.
-Extraction activities also return token counts for fan-in to the Job. Cached extraction on an
-activity retry may return no counts for a previous call, so these totals are not a billing ledger.
+Extraction outputs persist token counts and extraction duration alongside content. An activity
+retry reuses that metadata, so a crash after the output write does not lose the original usage
+or repeat the model call. Token totals reach the Job after successful fan-in; calls interrupted
+before persistence and failed fan-outs are not covered by these totals, so they are not a billing ledger.
 The Job also records normalization, cumulative per-file extraction, and classification durations;
 the cumulative extraction time is worker time across parallel activities, not wall-clock latency.
 

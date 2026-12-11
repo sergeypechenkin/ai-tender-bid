@@ -128,7 +128,6 @@ async def extract(
     vision: PageTranscriber | None,
     settings: Settings,
 ) -> ExtractionUsage:
-    started = perf_counter()
     await _current(backend, message)
     manifest = await _manifest(store, message)
     file = next((f for f in manifest.files if f.id == file_id), None)
@@ -148,7 +147,7 @@ async def extract(
         return {
             "input_tokens": outcome.usage.input_tokens,
             "output_tokens": outcome.usage.output_tokens,
-            "duration_seconds": perf_counter() - started,
+            "duration_seconds": outcome.duration_seconds,
         }
     except Exception:
         raise RuntimeError("File extraction failed") from None

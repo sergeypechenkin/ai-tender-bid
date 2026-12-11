@@ -32,9 +32,10 @@ The host requires the `TRA_STORAGE_BLOB_ENDPOINT`, `TRA_COSMOS_ENDPOINT`,
 `TRA_DOCUMENT_INTELLIGENCE_ENDPOINT` and `TRA_FOUNDRY_PROJECT_ENDPOINT` settings in addition to
 its existing identity and queue configuration. The infrastructure templates pass these endpoints;
 the changes have not been deployed or live-accepted.
-The preparation Job records available vision token counts after fan-in. Counts can be incomplete
-if an activity is interrupted after extraction output is cached but before its usage is returned;
-they are not a billing ledger.
+Extraction outputs persist vision token counts and extraction duration, so retries that reuse a
+completed output return its original usage without another model call. The preparation Job records
+these counts after fan-in. Counts can still omit calls interrupted before output persistence or a
+failed fan-out; this is not a billing ledger.
 
 **Available:** local setup, lint, type-check, unit tests and pre-commit hooks (PowerShell; Python 3.12 minimum):
   ```powershell

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from collections.abc import AsyncIterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
 from zipfile import ZipFile
 
@@ -322,6 +323,59 @@ async def test_classification_persists_usage_before_outputs_and_failure_is_idemp
         await fail_preparation(message, backend)
         await fail_preparation(message, backend)
         assert len(env.jobs.items[message.job_id].errors) == 1
+
+
+async def test_cached_extraction_usage_reaches_job_once_after_activity_interruption() -> None:
+    class InterruptedStore(Store):
+        interrupted = False
+
+        async def write(self, path: str, data: bytes) -> None:
+            await super().write(path, data)
+            if path.startswith("extracted/") and not self.interrupted:
+                self.interrupted = True
+                raise RuntimeError("Activity interrupted after output write")
+
+    env, blobs, store = Env(), Blobs(), InterruptedStore()
+    env.app.state.deps.blobs = blobs
+    layout = Mock(analyze=AsyncMock(return_value=[LayoutPage(1, "")]))
+    vision = Mock(
+        transcribe=AsyncMock(return_value=Transcription("Synthetic scanned text", True, 12, 4))
+    )
+    fixture = (
+        Path(__file__).parents[1]
+        / "fixtures"
+        / "package_a_xlsx_quote"
+        / "sources"
+        / "datasheet_addendum_scan.pdf"
+    )
+    async with env.client() as client:
+        pid = await _package(client)
+        await client.put(
+            f"/api/packages/{pid}/uploads?filename=scan.pdf", content=fixture.read_bytes()
+        )
+        await client.post(f"/api/packages/{pid}/prepare")
+        message = env.queue.messages[-1]
+        backend = Backend(env, blobs)
+        (file_id,) = await normalise(message, backend, store)
+        with pytest.raises(RuntimeError, match="File extraction failed"):
+            await extract(message, file_id, backend, store, layout, vision, env.settings)
+        usage = await extract(message, file_id, backend, store, layout, vision, env.settings)
+        for _ in range(2):
+            await classify(
+                message,
+                backend,
+                store,
+                env.settings,
+                usage["input_tokens"],
+                usage["output_tokens"],
+                usage["duration_seconds"],
+            )
+        job = env.jobs.items[message.job_id]
+        assert len(job.token_usage) == 1
+        assert (job.token_usage[0].input_tokens, job.token_usage[0].output_tokens) == (12, 4)
+        assert job.timings["extraction"] == usage["duration_seconds"] > 0
+        layout.analyze.assert_awaited_once()
+        vision.transcribe.assert_awaited_once()
 
 
 async def test_failure_state_does_not_initialize_extraction_clients(
