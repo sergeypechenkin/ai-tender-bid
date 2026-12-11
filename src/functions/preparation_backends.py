@@ -1,0 +1,134 @@
+"""Managed-identity storage adapters for preparation activities."""
+
+from __future__ import annotations
+
+from contextlib import AsyncExitStack
+from typing import Any
+
+from azure.core import MatchConditions
+from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+
+from src.ingestion.extract import (
+    BlobExtractionStore,
+    DocumentIntelligenceLayout,
+    FoundryPageTranscriber,
+)
+from src.shared import clients
+from src.shared.config import Settings
+from src.shared.schemas import Job, JobMessage, PackageFile, PreparationIssue, PreparedPackage
+
+
+class PreparationBackends:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.stack = AsyncExitStack()
+
+    async def __aenter__(self) -> PreparationBackends:
+        s = self.settings
+        try:
+            self.credential = await self.stack.enter_async_context(clients.get_credential(s))
+            cosmos = await self.stack.enter_async_context(clients.cosmos_client(s, self.credential))
+        except Exception:
+            await self.stack.aclose()
+            raise
+        database = cosmos.get_database_client(s.cosmos_database)
+        self.packages = database.get_container_client(s.cosmos_packages_container)
+        self.jobs = database.get_container_client(s.cosmos_jobs_container)
+        return self
+
+    async def initialize_storage(self) -> None:
+        s = self.settings
+        blobs = await self.stack.enter_async_context(
+            clients.blob_service_client(s, self.credential)
+        )
+        self.package_blobs = blobs.get_container_client(s.packages_container)
+        self.store = BlobExtractionStore(blobs.get_container_client(s.outputs_container))
+
+    async def initialize_extraction(self) -> None:
+        s = self.settings
+        di = await self.stack.enter_async_context(
+            clients.document_intelligence_client(s, self.credential)
+        )
+        project = await self.stack.enter_async_context(
+            clients.foundry_project_client(s, self.credential)
+        )
+        self.layout = DocumentIntelligenceLayout(di)
+        self.vision = FoundryPageTranscriber(project, s.classifier_deployment)
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.stack.aclose()
+
+    async def _read_package(self, package_id: str) -> tuple[PreparedPackage, str]:
+        item: dict[str, Any] = await self.packages.read_item(
+            item=package_id, partition_key=package_id
+        )
+        return (
+            PreparedPackage.model_validate(
+                {k: v for k, v in item.items() if not k.startswith("_")}
+            ),
+            str(item["_etag"]),
+        )
+
+    async def get_package(self, package_id: str) -> PreparedPackage:
+        return (await self._read_package(package_id))[0]
+
+    async def _change_package(
+        self,
+        message: JobMessage,
+        files: list[PackageFile] | None,
+        issues: list[PreparationIssue] | None = None,
+    ) -> None:
+        for _ in range(5):
+            package, etag = await self._read_package(message.package_id)
+            if package.preparation_job_id != message.job_id:
+                raise ValueError("Preparation job is no longer current")
+            if package.preparation_status == "prepared":
+                return
+            if files is None:
+                package.preparation_status = "failed"
+            else:
+                package.files = files
+                package.preparation_issues = issues or []
+                package.preparation_status = "prepared"
+            try:
+                await self.packages.replace_item(
+                    item=message.package_id,
+                    body=package.model_dump(mode="json"),
+                    etag=etag,
+                    match_condition=MatchConditions.IfNotModified,
+                )
+                return
+            except CosmosAccessConditionFailedError:
+                continue
+        raise RuntimeError("Package update conflicted; retry preparation")
+
+    async def publish(
+        self, message: JobMessage, files: list[PackageFile], issues: list[PreparationIssue]
+    ) -> None:
+        await self._change_package(message, files, issues)
+
+    async def fail_package(self, message: JobMessage) -> None:
+        await self._change_package(message, None)
+
+    async def get_job(self, message: JobMessage) -> Job:
+        item = await self.jobs.read_item(item=message.job_id, partition_key=message.package_id)
+        return Job.model_validate(
+            {k: v for k, v in item.items() if k != "id" and not k.startswith("_")}
+        )
+
+    async def save_job(self, job: Job) -> None:
+        await self.jobs.replace_item(
+            item=job.job_id, body={**job.model_dump(mode="json"), "id": job.job_id}
+        )
+
+    async def read_upload(self, name: str) -> bytes:
+        data: bytes = await (await self.package_blobs.download_blob(name)).readall()
+        return data
+
+    async def read_prepared(self, package_id: str, file_id: str) -> bytes:
+        return await self.read_upload(f"{package_id}/prepared/{file_id}")
+
+    async def write_prepared(self, package_id: str, file_id: str, data: bytes) -> None:
+        await self.package_blobs.upload_blob(
+            f"{package_id}/prepared/{file_id}", data, overwrite=True
+        )

@@ -7,6 +7,10 @@ param environmentName string = 'dev'
 param location string = 'swedencentral'
 @allowed(['public'])
 param networkMode string = 'public'
+@description('Name of the existing Foundry project.')
+param foundryProjectName string = 'tender-response'
+@description('Name of the existing vision-capable deployment.')
+param classifierDeployment string = loadJsonContent('model-deployments.json').classifier.name
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = {
@@ -21,6 +25,18 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: 'st${resourceToken}'
+}
+
+resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2024-11-15' existing = {
+  name: 'cosmos-${resourceToken}'
+}
+
+resource docIntel 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = {
+  name: 'di-${resourceToken}'
+}
+
+resource foundry 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = {
+  name: 'ais-${resourceToken}'
 }
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
@@ -48,6 +64,11 @@ module worker 'modules/worker/main.bicep' = {
     appInsightsName: 'appi-${resourceToken}'
     logAnalyticsWorkspaceId: workspace.id
     storageQueueEndpoint: storage.properties.primaryEndpoints.queue
+    storageBlobEndpoint: storage.properties.primaryEndpoints.blob
+    cosmosEndpoint: cosmos.properties.documentEndpoint
+    documentIntelligenceEndpoint: docIntel.properties.endpoint
+    foundryProjectEndpoint: 'https://${foundry.name}.services.ai.azure.com/api/projects/${foundryProjectName}'
+    classifierDeployment: classifierDeployment
   }
 }
 

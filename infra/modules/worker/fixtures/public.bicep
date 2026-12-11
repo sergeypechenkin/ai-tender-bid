@@ -13,5 +13,10 @@ module worker '../main.bicep' = {
     appInsightsName: 'appi-fixture'
     logAnalyticsWorkspaceId: '${root}/providers/Microsoft.OperationalInsights/workspaces/log'
     storageQueueEndpoint: 'https://stfixture.queue.${environment().suffixes.storage}/'
+    storageBlobEndpoint: 'https://stfixture.blob.${environment().suffixes.storage}/'
+    cosmosEndpoint: 'https://cosmos-fixture.documents.azure.com:443/'
+    documentIntelligenceEndpoint: 'https://di-fixture.cognitiveservices.azure.com/'
+    foundryProjectEndpoint: 'https://ais-fixture.services.ai.azure.com/api/projects/tender-response'
+    classifierDeployment: 'classifier'
   }
 }

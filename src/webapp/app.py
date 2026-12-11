@@ -264,6 +264,13 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         log.info("api.prepare_queued", package_id=package_id, job_id=job_id)
         return PrepareResponse(package_id=package_id, job_id=job_id)
 
+    @app.get("/api/packages/{package_id}/jobs/{job_id}")
+    async def get_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
+        job = await _deps(request).jobs.get(package_id, job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        return job
+
     @app.put("/api/packages/{package_id}/files/{file_id}/role")
     async def set_role(
         package_id: PackageId,
