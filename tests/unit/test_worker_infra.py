@@ -71,6 +71,14 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
         assert settings[f"{connection}__credential"] == "managedidentity"
         assert settings[f"{connection}__clientId"] == "[parameters('workerClientId')]"
     assert "parameters('storageQueueEndpoint')" in settings["PackageJobs__queueServiceUri"]
+    for setting, parameter in {
+        "TRA_STORAGE_BLOB_ENDPOINT": "storageBlobEndpoint",
+        "TRA_COSMOS_ENDPOINT": "cosmosEndpoint",
+        "TRA_DOCUMENT_INTELLIGENCE_ENDPOINT": "documentIntelligenceEndpoint",
+        "TRA_FOUNDRY_PROJECT_ENDPOINT": "foundryProjectEndpoint",
+        "TRA_CLASSIFIER_DEPLOYMENT": "classifierDeployment",
+    }.items():
+        assert settings[setting] == f"[parameters('{parameter}')]"
     assert settings["AzureWebJobs.package_job_starter.Disabled"] == "true"
     assert (
         "Authentication=ManagedIdentity;ClientID="
@@ -150,6 +158,14 @@ def test_root_wires_existing_identities_monitoring_and_returned_endpoints() -> N
     assert "workerId" in parameters["workerIdentityId"]["value"]
     assert "appInsightsName" in parameters["appInsightsName"]["value"]
     assert "STORAGE_QUEUE_ENDPOINT" in parameters["storageQueueEndpoint"]["value"]
+    for parameter, output in {
+        "storageBlobEndpoint": "STORAGE_BLOB_ENDPOINT",
+        "cosmosEndpoint": "COSMOS_ENDPOINT",
+        "documentIntelligenceEndpoint": "DOCUMENT_INTELLIGENCE_ENDPOINT",
+        "foundryProjectEndpoint": "projectEndpoint",
+    }.items():
+        assert output in parameters[parameter]["value"]
+    assert "smallDeployment" in parameters["classifierDeployment"]["value"]
     assert "workerEgressSubnetId" in str(parameters["workerEgressSubnetId"])
     assert "schedulerEndpoint" in template["outputs"]["DURABLE_TASK_SCHEDULER_ENDPOINT"]["value"]
 
@@ -213,6 +229,11 @@ def test_worker_only_root_references_backends_without_deploying_them() -> None:
     assert "appi-" in params["appInsightsName"]["value"]
     assert "log-" in params["logAnalyticsWorkspaceId"]["value"]
     assert "primaryEndpoints.queue" in params["storageQueueEndpoint"]["value"]
+    assert "primaryEndpoints.blob" in params["storageBlobEndpoint"]["value"]
+    assert "documentEndpoint" in params["cosmosEndpoint"]["value"]
+    assert "di-" in params["documentIntelligenceEndpoint"]["value"]
+    assert "foundryProjectName" in params["foundryProjectEndpoint"]["value"]
+    assert params["classifierDeployment"]["value"] == "[parameters('classifierDeployment')]"
     assignments = [r for r in resources if r["type"] == "Microsoft.Authorization/roleAssignments"]
     # Host storage has a three-role loop; the remaining three grants are individual.
     assert len(assignments) == 4

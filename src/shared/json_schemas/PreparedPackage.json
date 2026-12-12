@@ -1,0 +1,309 @@
+{
+  "$defs": {
+    "FileRole": {
+      "enum": [
+        "source",
+        "template_to_fill"
+      ],
+      "title": "FileRole",
+      "type": "string"
+    },
+    "PackageFile": {
+      "additionalProperties": false,
+      "properties": {
+        "doc_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Doc Type"
+        },
+        "document_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Document Number"
+        },
+        "duplicate_of": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duplicate Of"
+        },
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "mime_type": {
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "revision_flags": {
+          "items": {
+            "enum": [
+              "superseded",
+              "conflicting"
+            ],
+            "type": "string"
+          },
+          "title": "Revision Flags",
+          "type": "array"
+        },
+        "revision_status": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision Status"
+        },
+        "role": {
+          "$ref": "#/$defs/FileRole",
+          "default": "source"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "sha256": {
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "sha256",
+        "mime_type"
+      ],
+      "title": "PackageFile",
+      "type": "object"
+    },
+    "PreparationIssue": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "title": "Code",
+          "type": "string"
+        },
+        "file_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File Id"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "title": "PreparationIssue",
+      "type": "object"
+    },
+    "UploadRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "blob_name": {
+          "title": "Blob Name",
+          "type": "string"
+        },
+        "content_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Content Type"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "size_bytes": {
+          "minimum": 0,
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "upload_id": {
+          "title": "Upload Id",
+          "type": "string"
+        },
+        "uploaded_at": {
+          "format": "date-time",
+          "title": "Uploaded At",
+          "type": "string"
+        }
+      },
+      "required": [
+        "upload_id",
+        "filename",
+        "size_bytes",
+        "blob_name",
+        "uploaded_at"
+      ],
+      "title": "UploadRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "files": {
+      "items": {
+        "$ref": "#/$defs/PackageFile"
+      },
+      "title": "Files",
+      "type": "array"
+    },
+    "id": {
+      "title": "Id",
+      "type": "string"
+    },
+    "name": {
+      "title": "Name",
+      "type": "string"
+    },
+    "preparation_issues": {
+      "items": {
+        "$ref": "#/$defs/PreparationIssue"
+      },
+      "title": "Preparation Issues",
+      "type": "array"
+    },
+    "preparation_job_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Preparation Job Id"
+    },
+    "preparation_status": {
+      "default": "none",
+      "enum": [
+        "none",
+        "requested",
+        "prepared",
+        "failed"
+      ],
+      "title": "Preparation Status",
+      "type": "string"
+    },
+    "retention_until": {
+      "format": "date-time",
+      "title": "Retention Until",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "uploaded_by": {
+      "title": "Uploaded By",
+      "type": "string"
+    },
+    "uploads": {
+      "items": {
+        "$ref": "#/$defs/UploadRecord"
+      },
+      "title": "Uploads",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "uploaded_by",
+    "created_at",
+    "retention_until"
+  ],
+  "title": "PreparedPackage",
+  "type": "object"
+}

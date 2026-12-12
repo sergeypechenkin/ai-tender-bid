@@ -5,7 +5,7 @@
 * DOCX, XLSX, TXT and CSV are parsed locally so locations stay stable and structural
   (``paragraph 12``, ``table 2``, ``'Sheet'!A1:F20``, ``lines 1-100``): ``page`` is ``None``.
 
-Output is one deterministic JSON document per file at ``<prefix>/<package_id>/<file_id>.json``.
+Output is one JSON document per file at ``<prefix>/<package_id>/<file_id>.json``.
 Re-running is idempotent: a stored output for the same SHA-256 and extractor version is kept, and
 a rewrite replaces (never appends to) the same blob. External services are injected so tests
 use fakes. Document content is never logged; messages carry no file content.
@@ -20,7 +20,8 @@ import json
 import re
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from math import isfinite
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -36,7 +37,7 @@ from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import PackageFile
 
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 # Issues that may disappear on a re-run (vision/parser unavailable, limits); never cached.
 RETRYABLE_CODES = frozenset(
     {"page_unreadable", "vision_page_limit", "page_render_failed", "file_unreadable", "no_content"}
@@ -119,6 +120,7 @@ class ExtractionOutcome:
     usage: Usage = field(default_factory=Usage)
     # False = output holds retryable gaps; it is rewritten on the next run, never cached.
     complete: bool = True
+    duration_seconds: float = 0.0
 
 
 class PageTranscription(BaseModel):
@@ -467,19 +469,37 @@ def is_complete(issues: Sequence[ExtractionIssue]) -> bool:
     return not any(i.code in RETRYABLE_CODES for i in issues)
 
 
-def _is_current(existing: bytes | None, file: PackageFile) -> bool:
+def _cached_outcome(
+    existing: bytes | None, file: PackageFile, path: str
+) -> ExtractionOutcome | None:
     if existing is None:
-        return False
+        return None
     try:
         doc = json.loads(existing)
     except ValueError:
-        return False
-    return (
+        return None
+    if not (
         isinstance(doc, dict)
         and doc.get("sha256") == file.sha256
         and doc.get("extractor_version") == EXTRACTOR_VERSION
         and doc.get("schema_version") == SCHEMA_VERSION
         and doc.get("complete") is True
+    ):
+        return None
+    usage = doc.get("usage")
+    duration = doc.get("duration_seconds")
+    if (
+        not isinstance(usage, dict)
+        or set(usage) != {"input_tokens", "output_tokens", "vision_pages"}
+        or any(type(value) is not int or value < 0 for value in usage.values())
+        or isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not isfinite(duration)
+        or duration < 0
+    ):
+        return None
+    return ExtractionOutcome(
+        file.id, "unchanged", path, usage=Usage(**usage), duration_seconds=duration
     )
 
 
@@ -501,9 +521,10 @@ async def extract_file(
     if hashlib.sha256(data).hexdigest() != file.sha256:
         raise ValueError("Input bytes do not match the package file SHA-256")
     path = output_path(settings, package_id, file.id)
-    if _is_current(await store.read(path), file):
+    cached = _cached_outcome(await store.read(path), file, path)
+    if cached is not None:
         log.info("extract.unchanged", package_id=package_id, file_id=file.id)
-        return ExtractionOutcome(file.id, "unchanged", path)
+        return cached
 
     ext = PurePosixPath(file.name).suffix.lower()
     usage = Usage()
@@ -529,6 +550,9 @@ async def extract_file(
         issues.append(ExtractionIssue("no_content", "No text content was found"))
 
     document = build_document(package_id, file, blocks, issues)
+    duration_seconds = time.monotonic() - started
+    document["usage"] = asdict(usage)
+    document["duration_seconds"] = duration_seconds
     payload = json.dumps(document, sort_keys=True, ensure_ascii=False).encode("utf-8")
     await store.write(path, payload)
     log.info(
@@ -541,5 +565,12 @@ async def extract_file(
         output_tokens=usage.output_tokens,
     )
     return ExtractionOutcome(
-        file.id, "extracted", path, len(blocks), len(issues), usage, is_complete(issues)
+        file.id,
+        "extracted",
+        path,
+        len(blocks),
+        len(issues),
+        usage,
+        is_complete(issues),
+        duration_seconds,
     )

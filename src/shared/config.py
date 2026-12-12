@@ -65,6 +65,11 @@ class Settings(BaseSettings):
     extract_vision_max_pages: int = Field(default=20, ge=0)
     extract_output_prefix: str = "extracted"
 
+    # Preparation holds uploads and expanded ZIP entries in worker memory (2048 MiB), so the
+    # aggregate declared upload size and total expanded size are capped well below that.
+    prepare_max_input_bytes: int = Field(default=256 * 1024**2, gt=0)
+    prepare_max_expanded_bytes: int = Field(default=512 * 1024**2, gt=0)
+
     # Web app: Entra ID token validation (identifiers only), one allowed group, one admin role.
     entra_tenant_id: str | None = None
     entra_audience: str | None = None

@@ -239,6 +239,45 @@ async def test_rerun_is_idempotent_and_does_not_duplicate() -> None:
     assert layout.calls == 1 and store.writes == 1 and len(store.blobs) == 1
 
 
+async def test_retry_after_output_write_recovers_usage_without_another_model_call() -> None:
+    class InterruptedStore(FakeStore):
+        async def write(self, path: str, data: bytes) -> None:
+            await super().write(path, data)
+            raise RuntimeError("Activity interrupted after output write")
+
+    store, layout, vision = InterruptedStore(), PdfTextLayout(), FakeVision()
+    data = (A_SRC / "datasheet_addendum_scan.pdf").read_bytes()
+    with pytest.raises(RuntimeError, match="Activity interrupted"):
+        await run("scan.pdf", data, store, vision, layout=layout)
+    persisted = stored(store)
+    result = await run("scan.pdf", data, store, vision, layout=layout)
+    assert result.status == "unchanged"
+    assert (result.usage.input_tokens, result.usage.output_tokens, result.usage.vision_pages) == (
+        100,
+        20,
+        1,
+    )
+    assert result.duration_seconds == persisted["duration_seconds"] > 0
+    assert layout.calls == len(vision.calls) == store.writes == 1
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [None, {"input_tokens": -1, "output_tokens": 20, "vision_pages": 1}],
+)
+async def test_cached_output_without_valid_usage_is_reextracted(usage: object) -> None:
+    store, layout, vision = FakeStore(), PdfTextLayout(), FakeVision()
+    data = (A_SRC / "datasheet_addendum_scan.pdf").read_bytes()
+    await run("scan.pdf", data, store, vision, layout=layout)
+    document = stored(store)
+    document["usage"] = usage
+    store.blobs[output_path(SETTINGS, "pkg1", "f001-aaaa")] = json.dumps(document).encode()
+    result = await run("scan.pdf", data, store, vision, layout=layout)
+    assert result.status == "extracted"
+    assert result.usage.input_tokens == 100
+    assert layout.calls == len(vision.calls) == store.writes == 2
+
+
 async def test_changed_content_or_version_replaces_same_blob() -> None:
     store = FakeStore()
     data = (A_SRC / "rfq_a_rev_a.pdf").read_bytes()

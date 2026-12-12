@@ -80,6 +80,10 @@ class FakeJobs:
             raise AlreadyExists
         self.items[job.job_id] = job
 
+    async def get(self, package_id: str, job_id: str) -> Job | None:
+        job = self.items.get(job_id)
+        return job if job and job.package_id == package_id else None
+
 
 class FakeBlobs:
     def __init__(self) -> None:

@@ -101,6 +101,29 @@ class Package(ContractModel):
     files: list[PackageFile] = Field(default_factory=list)
 
 
+class UploadRecord(ContractModel):
+    upload_id: str
+    filename: str
+    size_bytes: int = Field(ge=0)
+    content_type: str | None = None
+    blob_name: str
+    uploaded_at: datetime
+
+
+class PreparationIssue(ContractModel):
+    code: str
+    message: str
+    path: str | None = None
+    file_id: str | None = None
+
+
+class PreparedPackage(Package):
+    uploads: list[UploadRecord] = Field(default_factory=list)
+    preparation_status: Literal["none", "requested", "prepared", "failed"] = "none"
+    preparation_job_id: str | None = None
+    preparation_issues: list[PreparationIssue] = Field(default_factory=list)
+
+
 # --- Template field schema -----------------------------------------------------------------
 
 
@@ -366,6 +389,9 @@ class ManufacturerProfile(ContractModel):
 ALL_CONTRACTS: Final[tuple[type[ContractModel], ...]] = (
     Package,
     PackageFile,
+    UploadRecord,
+    PreparationIssue,
+    PreparedPackage,
     FieldSchema,
     FieldValue,
     TenderSummary,

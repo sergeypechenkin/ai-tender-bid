@@ -1,10 +1,13 @@
-"""ID-only, side-effect-free hello scaffold. Production Job transitions belong to ORC-01."""
+"""ID-only preparation orchestration and retained synthetic hello scaffold."""
 
 from __future__ import annotations
 
 import re
 from collections.abc import Generator
+from math import isfinite
 from typing import Protocol
+
+import azure.durable_functions as df  # type: ignore[import-untyped]
 
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import JobMessage
@@ -30,6 +33,12 @@ class OrchestrationContext(Protocol):
     def get_input(self) -> object: ...
 
     def call_activity(self, name: str, input_: object) -> object: ...
+
+    def call_activity_with_retry(
+        self, name: str, retry_options: object, input_: object
+    ) -> object: ...
+
+    def task_all(self, tasks: list[object]) -> object: ...
 
 
 def _message(payload: object) -> JobMessage:
@@ -61,6 +70,69 @@ async def start_hello(body: bytes, client: DurableClient) -> None:
         return
     await client.start_new("infra_hello_orchestrator", message.job_id, ids)
     log.info("worker.hello_started", **ids)
+
+
+async def start_preparation(body: bytes, client: DurableClient) -> None:
+    try:
+        message = _message(JobMessage.model_validate_json(body).model_dump())
+    except ValueError:
+        log.error("worker.message_rejected", error_type="InvalidJobMessage")
+        raise ValueError("Invalid ID-only worker message") from None
+    if (await client.get_status(message.job_id)).runtime_status is not None:
+        return
+    await client.start_new("preparation_orchestrator", message.job_id, _ids(message))
+
+
+def preparation_orchestration(context: OrchestrationContext) -> Generator[object, object, None]:
+    message = _message(context.get_input())
+    retry = df.RetryOptions(first_retry_interval_in_milliseconds=5000, max_number_of_attempts=3)
+    retry.backoff_coefficient = 2
+    try:
+        file_ids = yield context.call_activity_with_retry(
+            "normalise_activity", retry, _ids(message)
+        )
+        if not isinstance(file_ids, list) or not all(
+            isinstance(file_id, str) and _ID.fullmatch(file_id) for file_id in file_ids
+        ):
+            raise ValueError("Invalid prepared file identifiers")
+        tasks = [
+            context.call_activity_with_retry(
+                "extract_activity", retry, {**_ids(message), "file_id": file_id}
+            )
+            for file_id in file_ids
+        ]
+        results = yield context.task_all(tasks)
+        if not isinstance(results, list) or len(results) != len(file_ids):
+            raise ValueError("Invalid extraction usage summaries")
+        input_tokens, output_tokens, extraction_seconds = 0, 0, 0.0
+        for result in results:
+            if (
+                not isinstance(result, dict)
+                or set(result) != {"input_tokens", "output_tokens", "duration_seconds"}
+                or type(result["input_tokens"]) is not int
+                or result["input_tokens"] < 0
+                or type(result["output_tokens"]) is not int
+                or result["output_tokens"] < 0
+                or type(result["duration_seconds"]) not in (int, float)
+                or not isfinite(result["duration_seconds"])
+                or result["duration_seconds"] < 0
+            ):
+                raise ValueError("Invalid extraction usage summaries")
+            input_tokens += result["input_tokens"]
+            output_tokens += result["output_tokens"]
+            extraction_seconds += result["duration_seconds"]
+        yield context.call_activity_with_retry(
+            "classify_activity",
+            retry,
+            {
+                **_ids(message),
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "extraction_seconds": extraction_seconds,
+            },
+        )
+    except Exception:
+        yield context.call_activity_with_retry("preparation_failure_activity", retry, _ids(message))
 
 
 def hello_orchestration(

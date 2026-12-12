@@ -126,9 +126,10 @@ def libreoffice_converter(name: str, data: bytes, target_ext: str) -> bytes:
 
 
 class _Budget:
-    def __init__(self) -> None:
+    def __init__(self, max_bytes: int = MAX_TOTAL_BYTES) -> None:
         self.entries = 0
         self.bytes = 0
+        self.max_bytes = max_bytes
 
 
 def _extract_zip(
@@ -175,7 +176,7 @@ def _extract_zip(
                 issues.append(Issue(label, "zip_bomb", "Entry exceeds size or ratio limits"))
                 continue
             budget.bytes += info.file_size
-            if budget.bytes > MAX_TOTAL_BYTES:
+            if budget.bytes > budget.max_bytes:
                 issues.append(Issue(zpath, "zip_too_large", "Total size limit exceeded"))
                 break
             try:
@@ -213,11 +214,13 @@ def _page_count(path: str, data: bytes, issues: list[Issue]) -> int | None:
 
 
 def normalise_package(
-    inputs: list[InputFile], converter: Converter | None = libreoffice_converter
+    inputs: list[InputFile],
+    converter: Converter | None = libreoffice_converter,
+    max_expanded_bytes: int = MAX_TOTAL_BYTES,
 ) -> NormalisationResult:
     """Expand ZIPs, validate types, convert legacy Office files and mark SHA-256 duplicates."""
     result = NormalisationResult()
-    budget = _Budget()
+    budget = _Budget(max_expanded_bytes)
     queue: list[tuple[InputFile, int]] = []
     for item in inputs:
         try:

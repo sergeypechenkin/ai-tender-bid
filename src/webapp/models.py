@@ -7,29 +7,14 @@ the transition to ``prepared``/``failed``; the web app owns ``uploads`` and role
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.shared.schemas import ContractModel, FileRole, Package
+from src.shared.schemas import FileRole, PreparedPackage
+from src.shared.schemas import UploadRecord as UploadRecord
 
-PreparationStatus = Literal["none", "requested", "prepared", "failed"]
-
-
-class UploadRecord(ContractModel):
-    upload_id: str
-    filename: str
-    size_bytes: int = Field(ge=0)
-    content_type: str | None = None
-    blob_name: str
-    uploaded_at: datetime
-
-
-class PackageDocument(Package):
-    uploads: list[UploadRecord] = Field(default_factory=list)
-    preparation_status: PreparationStatus = "none"
-    preparation_job_id: str | None = None
+PackageDocument = PreparedPackage
 
 
 class _Body(BaseModel):
