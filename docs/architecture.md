@@ -53,7 +53,7 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.
 
 ## 5. Environments and networking
-- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default.
+- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default. With `devPrivateBackends=true`, Key Vault, Cosmos DB and AI Search use private endpoints and private DNS with public access disabled and the apps use VNet integration; other backends stay public. Developers need a documented route into the VNet to reach those three data planes (to be decided).
 - `demo`: the web app has public ingress protected by Entra ID and one allowed security group. The App Service and Functions use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. This is a new deployment, not an in-place switch.
 - Data-plane bootstrap and smoke tests in `demo` run from the VNet-integrated application/workers. CI performs Bicep builds but does not run authenticated private-network `what-if` or data-plane tests.
 - Network modules support public and private backend modes without changing the public web ingress. Private endpoint support, DNS, service SKU requirements and Foundry sample compatibility are validated before deployment.
@@ -103,7 +103,7 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 
 ## 10. Local development and validation
 - Unit tests use mocks; do not require a storage emulator configured with shared keys.
-- Azure integration tests use developer Entra credentials against the public `dev` environment and are explicitly marked and skipped by default.
+- Azure integration tests use developer Entra credentials against the `dev` environment (for Key Vault, Cosmos DB and AI Search only from a VNet-connected route when `devPrivateBackends=true`) and are explicitly marked and skipped by default.
 - `demo` private-service smoke tests run through the VNet-integrated application/workers; no VNet-connected CI runner is assumed.
 - Validate model availability, deployment type, structured-output and vision support, content-filter applicability, quota and deployable capacity before provisioning. Embedding deployments do not receive text-model content filters.
 - Evaluation uses labelled synthetic fixtures, reports unsupported formats and unmeasured criteria, and may read a Manufacturer-approved sample package uploaded through the authenticated web app to Blob Storage. Never copy sample documents into the repository.
