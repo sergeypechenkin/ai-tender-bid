@@ -17,6 +17,11 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
   Foundation and Wave 2 are reported deployed in the implementation handoff;
   the complete app topology and acceptance remain incomplete.
 
+### Cosmos DB network access
+- `private`: `publicNetworkAccess` is `Disabled`; a `Sql` private endpoint in the private-endpoint subnet registers in `privatelink.documents.azure.com`. Data-plane access is Entra ID/RBAC only (`disableLocalAuth`). Callers must be VNet-integrated (web app, worker) and resolve the account through that private DNS zone; there is no VNet-connected CI runner, so bootstrap and smoke tests run from the workers.
+- `public` (`dev`): `publicNetworkAccess` stays `Enabled` (Entra ID + RBAC, keys off). This is deliberate: `infra.instructions.md` allows private endpoints only in `private` mode and dev has no VNet. Making Cosmos DB private-only in `public` mode needs a repository-rule change (the issue #72 conflict) plus a dev network with the endpoint, DNS and VNet-integrated callers.
+- Switching a deployed account between modes is a new deployment, not an in-place change.
+
 ## 2. Prerequisites (Planned [INF-01..INF-05])
 - Azure subscription with quota for the Foundry model deployments in `swedencentral` (Data Zone Standard EU, never Global Standard); validate per [INF-06].
 - Entra ID: one security group of allowed users and an admin app role.
