@@ -14,7 +14,7 @@
 
 **Output per package:** (1) filled XLSX and DOCX forms in their original format with provenance and colour-coded statuses; (2) tender summary and risk report (DOCX); (3) draft answers in Contractor forms, including deviations/alternatives tables; (4) chat with citations.
 
-**Constraints:** Microsoft Foundry models, Data Zone Standard (EU), `swedencentral`; managed identity only; English only; one Entra security group; 30-day retention; no past tenders; orchestration in Durable Functions; web app decoupled from processing; `dev` public (Key Vault, Cosmos DB and AI Search private when `devPrivateBackends` is on), `demo` private (NET-01).
+**Constraints:** Microsoft Foundry models, Data Zone Standard (EU), `swedencentral`; managed identity only; English only; one Entra security group; 30-day retention; no past tenders; orchestration in Durable Functions; web app decoupled from processing; `dev` public (Key Vault, Storage, Cosmos DB and AI Search private when `devPrivateBackends` is on), `demo` private (NET-01).
 
 **Demo success criteria** (measured on labelled synthetic fixtures; real-package evaluation is optional after the Manufacturer uploads an approved package through the authenticated web app)
 
