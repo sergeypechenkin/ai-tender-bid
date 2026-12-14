@@ -96,4 +96,4 @@ Prerequisites: Azure subscription with Owner (or Contributor + User Access Admin
 az deployment sub create --name tender-dev --location swedencentral `
   --template-file infra\main.bicep --parameters infra\main.public.bicepparam
 ```
-Optional: `--parameters allowedGroupObjectId=<group object id>`. Outputs include identity IDs, Key Vault name and workspace IDs. `infra/main.parameters.json` supports `azd` once a root `azure.yaml` exists. Authenticated `what-if` is not part of CI.
+Optional: `--parameters keyVaultSoftDeleteDays=<days>` (the dev parameter file and workflow pass 30 for the existing vault; azd reads `KEY_VAULT_SOFT_DELETE_DAYS`), `--parameters allowedGroupObjectId=<group object id>`. Outputs include identity IDs, Key Vault name and workspace IDs. `infra/main.parameters.json` supports `azd` once a root `azure.yaml` exists. Authenticated `what-if` is not part of CI.
