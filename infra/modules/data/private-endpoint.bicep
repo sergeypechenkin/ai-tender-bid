@@ -5,6 +5,7 @@ param tags object
 param subnetId string
 param targetResourceId string
 param groupId string
+param connectionName string = groupId
 param privateDnsZoneId string
 
 resource endpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = {
@@ -15,7 +16,7 @@ resource endpoint 'Microsoft.Network/privateEndpoints@2024-01-01' = {
     subnet: { id: subnetId }
     privateLinkServiceConnections: [
       {
-        name: groupId
+        name: connectionName
         properties: {
           privateLinkServiceId: targetResourceId
           groupIds: [groupId]

@@ -7,12 +7,12 @@ Labels: **Available** = exists in the repo today; **Planned [ID]** = depends on 
 Users (Entra ID, one security group)
    |  public HTTPS
 App Service (FastAPI + React) --enqueue--> Storage Queue package-jobs
-   |  VNet egress (demo)                         |
+   |  VNet egress (target)                       |
    v                                             v
-Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet egress in demo)
+Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet egress in target)
 ```
-- `dev`: backend services have public endpoints; access is Entra ID + RBAC only, keys disabled.
-- `demo`: only the web ingress is public. Backends use private endpoints and private DNS, public network access disabled where supported. This is a fresh deployment, not an in-place switch from `dev`.
+- The target is one shared environment for development and demonstrations, with private backend endpoints and public Entra-protected web ingress. In-place migration of the existing `dev` environment is being prepared; it is not deployed or validated.
+- The existing `dev` configuration uses public backend endpoints. The mixed-dev option below is an undeployed compatibility configuration, not the target full-private topology.
 - Mode is selected by the Bicep `networkMode` parameter (`public` | `private`).
   Foundation and Wave 2 are reported deployed in the implementation handoff;
   the complete app topology and acceptance remain incomplete.
@@ -29,6 +29,7 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
 az bicep build-params --file infra\main.public.bicepparam --stdout > $null
+az bicep build-params --file infra\main.mixed.bicepparam --stdout > $null
 az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
 The templates include foundation, Wave 2 and the new **undeployed** INF-04
@@ -36,6 +37,96 @@ worker slice. Worker infrastructure uses the existing worker identity, separate
 keyless host/deployment storage and DTS only, without an Azure Storage durable
 provider fallback. The hello queue starter is disabled by default. There is no
 root `azure.yaml`: **do not use `azd up`**.
+
+### Single-environment migration preparation
+
+`infra/private-network-preparation.bicep` is an undeployed, resource-group
+scoped network-only preparation template. It uses the same VNet, private DNS
+zones, worker NAT and local-side peering as the full-private platform template.
+It does not create backend private endpoints or change backend public access.
+Its peer ID is required; the remote owner separately manages reverse peering
+and DNS forwarding. Review permissions, policy, costs and an exact-revision
+what-if before any deployment. Later endpoint setup, worker/package access,
+cutover and rollback remain separate unresolved migration steps.
+
+`infra/private-endpoints-preparation.bicep` stages private endpoints for the
+existing services after the network and DNS zones exist, without modifying
+their public access. It has not been deployed or validated against Azure.
+Creation alone does not make the services private; an independently reviewed
+cutover and private connectivity verification remain necessary.
+
+For the network owner, the full-private design uses the `privatelink` zones
+for Key Vault, Blob, Queue, Table, Cosmos DB, AI Search, Document Intelligence,
+Foundry, Durable Task Scheduler and the Function app. Custom DNS must resolve
+the services' normal hostnames to the intended private endpoint addresses;
+linking zones to the application VNet alone does not configure the peer's
+custom DNS. Agree on a forwarding/resolver design with the owner, check both
+peering directions and address-space overlap, then verify resolution from the
+actual client network. Neither peering nor DNS changes are authorized by this
+runbook.
+
+### Mixed-dev private networking
+
+This earlier configuration and its fresh-resource-group workflow do **not**
+implement the approved single-environment target. Do not dispatch that workflow
+for the in-place migration.
+
+The optional `devPrivateBackends=true` configuration creates a VNet and private
+DNS for Key Vault, application Storage (Blob and Queue), worker host Storage
+(Blob, Queue and Table), Cosmos DB and AI Search. Their public network access
+and trusted-service firewall bypasses are disabled; service access uses Entra
+ID and RBAC. Document Intelligence, Foundry and Durable Task Scheduler remain
+public in this mode. Worker VNet integration and a NAT gateway with a public
+outbound IP provide access to the remaining public services; NAT does not
+provide an inbound route. Native Azure Monitor platform metrics monitor NAT:
+[NAT Gateway metrics cannot be exported through diagnostic settings](https://learn.microsoft.com/en-us/azure/nat-gateway/monitor-nat-gateway-reference).
+The web host is not yet provisioned; the template outputs its future egress
+subnet. This configuration has not been deployed or integration-tested.
+
+Set `peerVirtualNetworkId` to the approved peer VNet resource ID; it creates
+only the application VNet's side of the peering. Mixed-dev deployment rejects
+an empty peer ID. The peer owner must create
+the reverse peering. Peering is not transitive, and the address spaces must
+not overlap. A linked private DNS zone on the application VNet alone does
+not make the peer's custom DNS resolve private endpoints. Coordinate
+conditional forwarding and private-zone resolution with the DNS owner.
+The checked peer uses custom DNS; its forwarding and effective routes are
+not verified. `infra/main.mixed.bicepparam` is an offline fixture with a
+synthetic peer ID, not deployment configuration.
+
+The separate manual `deploy-private-dev.yml` workflow targets a **fresh,
+already-created empty** resource group named `rg-tender-<environment_name>`
+in `swedencentral`; it rejects the existing `dev` and `demo` names. It binds
+the peer ID, subscription, tenant, environment, issue, cost review and exact
+commit to a what-if receipt, which a later deploy must match. It checks that
+the issue is open, but does not verify issue approval or the cost review;
+these require human review. Provisioning the resource group,
+deployment, remote peering and DNS changes are not authorized by code review.
+Before enabling the flag, obtain a separately approved network setup issue,
+review permissions on both VNets, resource-provider registration, model and
+network quotas, full cost (including eight private endpoints, DNS, NAT, public
+IP, peering and data transfer), and complete Azure validation. A successful
+what-if alone is not approval. The existing public-dev and worker-only
+workflows do not deploy this configuration; the private workflow does not
+authorize worker package deployment.
+
+A human must verify both peerings show `Connected`, private FQDNs resolve to the
+intended endpoint IPs from the actual DNS client network, private services
+reject access outside the private path, and the worker can reach the private
+backends and remaining public services. Validate package deployment and startup
+separately; no private runner or worker smoke endpoint is assumed. The Search
+resource-log confidentiality and existing Azure Policy findings remain open.
+The updated full-private templates also disable trusted-service bypass for
+Key Vault and application Storage, and provide worker outbound NAT. These
+changes are undeployed and require migration and connectivity validation.
+
+A read-only comparison of the exploratory full-private what-if's 25
+unclassified role assignments found 23 matching by principal, role and scope,
+one missing web catalog Blob Data Contributor grant, and one web Cosmos packages
+assignment using a different role than the template. The expected Cosmos
+package-write role definition is absent. Assignment resource names and
+idempotency were not verified; do not apply grants until the exact change set
+and permissions are reviewed.
 
 The [worker runbook](../infra/modules/worker/README.md) documents the offline
 package build, manual OIDC/OneDeploy path and a human-triggered synthetic
@@ -74,8 +165,8 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
   ID-only hello, duplicate/invalid messages, service failure propagation,
   keyless identity/network wiring and symmetric worker-only delegation. They
   do not prove a running Functions host or live Azure acceptance.
-- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials against public `dev`. Never run against real tender data. **Planned**
-- **`demo` smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
+- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned**
+- **Private smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 
 ## 5. Manufacturer profile (future, out of band)
 - No profile upload feature exists in the MVP, and no real profile is available.

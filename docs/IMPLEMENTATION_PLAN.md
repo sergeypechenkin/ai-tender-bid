@@ -14,7 +14,7 @@
 
 **Output per package:** (1) filled XLSX and DOCX forms in their original format with provenance and colour-coded statuses; (2) tender summary and risk report (DOCX); (3) draft answers in Contractor forms, including deviations/alternatives tables; (4) chat with citations.
 
-**Constraints:** Microsoft Foundry models, Data Zone Standard (EU), `swedencentral`; managed identity only; English only; one Entra security group; 30-day retention; no past tenders; orchestration in Durable Functions; web app decoupled from processing; `dev` public (Key Vault, Storage, Cosmos DB and AI Search private when `devPrivateBackends` is on), `demo` private (NET-01).
+**Constraints:** Microsoft Foundry models, Data Zone Standard (EU), `swedencentral`; managed identity only; English only; one Entra security group; 30-day retention; no past tenders; orchestration in Durable Functions; web app decoupled from processing; one shared environment with private backend endpoints (NET-01). In-place migration of the existing `dev` environment is being prepared, not yet deployed or validated.
 
 **Demo success criteria** (measured on labelled synthetic fixtures; real-package evaluation is optional after the Manufacturer uploads an approved package through the authenticated web app)
 
@@ -117,7 +117,7 @@
 
 ### INF-05: Deployment pipelines
 **Scope**
-- GitHub Actions deploy workflows with OIDC federated credentials; environments `dev` and `demo`; `azd deploy` for functions and web app. Initially automate deployment to `dev` only.
+- GitHub Actions deploy workflows with OIDC federated credentials for the single shared environment; deploy functions and web app without stored secrets.
 **Acceptance criteria**
 - Merge to `main` deploys infra and apps to `dev` without stored secrets.
 **Depends on:** INF-01, INF-04
@@ -336,21 +336,21 @@
 - Report includes denominators, repeated-run p95 latency, cold/warm duration and cost; it meets demo criteria or lists measured gaps and unavailable optional real-package results.
 **Depends on:** ORC-01, WEB-02, RET-01
 
-### NET-01: Private network hardening for the demo environment
+### NET-01: Private network hardening for the shared environment
 **Scope**
-- Deploy the `demo` environment with public Entra-protected web ingress and VNet-integrated web-app/Functions egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and DNS; disable their public access where supported.
-- Foundry layer: use the vendored private sample as a fresh deployment, adapted to the app's managed identities and content-free telemetry.
+- Migrate the existing shared environment using a reviewed in-place plan, with public Entra-protected web ingress and VNet-integrated web-app/Functions egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and DNS; disable their public access where supported.
+- Foundry layer: review the vendored private sample and the existing deployment for in-place compatibility, retaining managed identities and content-free telemetry.
 - Bootstrap and smoke tests run through the VNet-integrated app/workers; do not require a separate VNet-connected CI runner.
-- Re-run EVL-01 against `demo`.
+- Re-run EVL-01 against the shared private environment.
 **Acceptance criteria**
-- The app remains reachable through public ingress with Entra authorization; private backend services are accessible only over private networking. Synthetic end-to-end run and evaluation pass in `demo`.
+- The app remains reachable through public ingress with Entra authorization; private backend services are accessible only over private networking. Synthetic end-to-end run and evaluation pass in the shared environment.
 **Depends on:** EVL-01
 
 ### DOC-01: Documentation and demo runbook
 **Scope**
 - Keep `docs/architecture.md` current; short runbook (deploy, configure the future Manufacturer profile blob out of band, refresh the catalog, change model deployments, cost view); user guide (upload, mark templates, read colours and statuses, chat, handle `conflict` and `manufacturer_decision` items).
 **Acceptance criteria**
-- A new engineer can deploy `dev` using Entra authentication and the documented mocked-local/Azure integration workflow; public ingress and private demo backend topology are clear.
+- A new engineer can use Entra authentication and the documented mocked-local/Azure integration workflow; public ingress and the shared private backend topology are clear.
 **Depends on:** none (kept current throughout)
 
 ---

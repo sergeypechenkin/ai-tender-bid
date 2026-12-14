@@ -8,6 +8,12 @@ param environmentName string = 'dev'
 param location string = 'swedencentral'
 @allowed(['public', 'private'])
 param networkMode string = 'public'
+@description('Use private endpoints for the core dev backends.')
+param devPrivateBackends bool = false
+@description('Optional resource ID of the VNet to peer with the application VNet. The remote peering is managed separately.')
+param peerVirtualNetworkId string = ''
+@description('Optional extra VNets to link to the private DNS zones, as objects with name and id.')
+param dnsLinkedVirtualNetworks array = []
 param retentionDays int = 30
 param allowedGroupObjectId string = ''
 param tags object = {}
@@ -32,6 +38,9 @@ module platform 'platform.bicep' = {
     environmentName: environmentName
     location: location
     networkMode: networkMode
+    devPrivateBackends: devPrivateBackends
+    peerVirtualNetworkId: peerVirtualNetworkId
+    dnsLinkedVirtualNetworks: dnsLinkedVirtualNetworks
     retentionDays: retentionDays
     allowedGroupObjectId: allowedGroupObjectId
     tags: tags
@@ -44,6 +53,7 @@ module platform 'platform.bicep' = {
 output AZURE_LOCATION string = platform.outputs.AZURE_LOCATION
 output AZURE_RESOURCE_GROUP string = rg.name
 output NETWORK_MODE string = platform.outputs.NETWORK_MODE
+output VNET_ID string = platform.outputs.VNET_ID
 output ALLOWED_GROUP_OBJECT_ID string = platform.outputs.ALLOWED_GROUP_OBJECT_ID
 output LOG_ANALYTICS_WORKSPACE_ID string = platform.outputs.LOG_ANALYTICS_WORKSPACE_ID
 output APPLICATIONINSIGHTS_RESOURCE_ID string = platform.outputs.APPLICATIONINSIGHTS_RESOURCE_ID

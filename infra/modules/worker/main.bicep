@@ -4,6 +4,7 @@ param tags object
 param resourceToken string
 @allowed(['public', 'private'])
 param networkMode string = 'public'
+param devPrivateBackends bool = false
 param workerIdentityId string
 param workerClientId string
 param workerPrincipalId string
@@ -20,6 +21,7 @@ param privateEndpointSubnetId string = ''
 param privateDnsZoneIds object = {}
 
 var isPrivate = networkMode == 'private'
+var corePrivate = isPrivate || devPrivateBackends
 
 module storage 'host-storage.bicep' = {
   name: 'worker-host-storage'
@@ -27,7 +29,7 @@ module storage 'host-storage.bicep' = {
     location: location
     tags: tags
     resourceToken: resourceToken
-    isPrivate: isPrivate
+    isPrivate: corePrivate
     workerPrincipalId: workerPrincipalId
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
     privateEndpointSubnetId: privateEndpointSubnetId
@@ -113,7 +115,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     serverFarmId: plan.id
     httpsOnly: true
     publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
-    virtualNetworkSubnetId: isPrivate ? workerEgressSubnetId : null
+    virtualNetworkSubnetId: corePrivate ? workerEgressSubnetId : null
     functionAppConfig: {
       runtime: { name: 'python', version: '3.12' }
       scaleAndConcurrency: {
@@ -140,6 +142,20 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     }
   }
   dependsOn: [telemetryAccess]
+}
+
+// Full private mode only: the app's main and SCM hostnames resolve privately through the sites group.
+module appEndpoint '../data/private-endpoint.bicep' = if (isPrivate) {
+  name: 'pe-worker-app'
+  params: {
+    name: 'pe-worker-app-${resourceToken}'
+    location: location
+    tags: tags
+    subnetId: privateEndpointSubnetId
+    targetResourceId: app.id
+    groupId: 'sites'
+    privateDnsZoneId: isPrivate ? privateDnsZoneIds['privatelink.azurewebsites.net'] : ''
+  }
 }
 
 resource scmBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {

@@ -26,6 +26,7 @@ module worker '../main.bicep' = {
       'privatelink.blob.${environment().suffixes.storage}': '${network}/privateDnsZones/privatelink.blob.${environment().suffixes.storage}'
       'privatelink.queue.${environment().suffixes.storage}': '${network}/privateDnsZones/privatelink.queue.${environment().suffixes.storage}'
       'privatelink.table.${environment().suffixes.storage}': '${network}/privateDnsZones/privatelink.table.${environment().suffixes.storage}'
+      'privatelink.azurewebsites.net': '${network}/privateDnsZones/privatelink.azurewebsites.net'
       'privatelink.durabletask.io': '${network}/privateDnsZones/privatelink.durabletask.io'
     }
   }

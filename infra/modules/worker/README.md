@@ -84,6 +84,15 @@ private package deployment/build connectivity, and identity-authenticated
 operations are **deployment/acceptance gates**, not proven by a Bicep build.
 The manual workflow below is for public `dev` only, not a private runner solution.
 
+In full private mode (`networkMode=private`, not `devPrivateBackends` alone) the Function
+app has `publicNetworkAccess: Disabled` and a `sites` private endpoint in the existing
+private-endpoint subnet, linked to the `privatelink.azurewebsites.net` zone. The caller
+must supply that zone in `privateDnsZoneIds`; the network module is expected to add it.
+SCM and FTP basic publishing stay disabled, so there is still no key, publish profile or
+SAS path. **Unverified:** that zone being deployed and linked, DNS from the peer network,
+a VNet-connected runner (none exists, none is assumed) and any successful package
+deployment, since the hosted-runner workflow cannot reach a private SCM endpoint.
+
 ## Preparation boundaries
 
 The queue starter is **disabled by default** using the standard
