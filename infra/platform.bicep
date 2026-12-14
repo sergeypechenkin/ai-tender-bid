@@ -1,5 +1,4 @@
-// Shared platform: monitoring, Key Vault, workload identities, Foundry, and (private mode only)
-// VNet, private DNS and private endpoints.
+// Shared platform: monitoring, identities, services and optional private networking.
 targetScope = 'resourceGroup'
 
 import { modelDeploymentType } from 'modules/foundry/account.bicep'
@@ -16,6 +15,15 @@ param location string = 'swedencentral'
 @allowed(['public', 'private'])
 param networkMode string = 'public'
 
+@description('Use private endpoints for the core dev backends.')
+param devPrivateBackends bool = false
+
+@description('Optional resource ID of the VNet to peer with the application VNet. The remote peering is managed separately.')
+param peerVirtualNetworkId string = ''
+
+@description('Optional extra VNets to link to the private DNS zones, as objects with name and id. Use for the VNet hosting the DNS server that peered networks use.')
+param dnsLinkedVirtualNetworks array = []
+
 @description('Log retention and data retention in days.')
 param retentionDays int = 30
 
@@ -30,6 +38,10 @@ param smallDeployment modelDeploymentType = loadJsonContent('model-deployments.j
 param embeddingDeployment modelDeploymentType = loadJsonContent('model-deployments.json').embeddings
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+var corePrivate = networkMode == 'private' || devPrivateBackends
+var validatedPeerVirtualNetworkId = networkMode == 'public' && devPrivateBackends && empty(peerVirtualNetworkId)
+  ? fail('peerVirtualNetworkId is required for private dev backends.')
+  : peerVirtualNetworkId
 var allTags = union({
   workload: 'tender-response-assistant'
   environment: environmentName
@@ -55,12 +67,16 @@ module identity 'modules/identity.bicep' = {
   }
 }
 
-module network 'modules/network.bicep' = if (networkMode == 'private') {
+module network 'modules/network.bicep' = if (corePrivate) {
   name: 'network'
   params: {
     location: location
     tags: allTags
     resourceToken: resourceToken
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    fullPrivate: networkMode == 'private'
+    peerVirtualNetworkId: validatedPeerVirtualNetworkId
+    dnsLinkedVirtualNetworks: dnsLinkedVirtualNetworks
   }
 }
 
@@ -72,13 +88,14 @@ module keyVault 'modules/keyvault.bicep' = {
     resourceToken: resourceToken
     retentionDays: retentionDays
     networkMode: networkMode
+    devPrivateBackends: devPrivateBackends
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
     secretReaderPrincipalIds: [
       identity.outputs.webPrincipalId
       identity.outputs.workerPrincipalId
     ]
-    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
-    privateDnsZoneId: networkMode == 'private' ? network!.outputs.keyVaultDnsZoneId : ''
+    privateEndpointSubnetId: corePrivate ? network!.outputs.privateEndpointSubnetId : ''
+    privateDnsZoneId: corePrivate ? network!.outputs.keyVaultDnsZoneId : ''
   }
 }
 
@@ -89,15 +106,16 @@ module data 'modules/data/main.bicep' = {
     tags: allTags
     resourceToken: resourceToken
     networkMode: networkMode
+    devPrivateBackends: devPrivateBackends
     retentionDays: retentionDays
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
     webPrincipalId: identity.outputs.webPrincipalId
     workerPrincipalId: identity.outputs.workerPrincipalId
-    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
-    blobDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.blob.${environment().suffixes.storage}'] : ''
-    queueDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.queue.${environment().suffixes.storage}'] : ''
-    cosmosDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.documents.azure.com'] : ''
-    searchDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.search.windows.net'] : ''
+    privateEndpointSubnetId: corePrivate ? network!.outputs.privateEndpointSubnetId : ''
+    blobDnsZoneId: corePrivate ? network!.outputs.backendPrivateDnsZoneIds['privatelink.blob.${environment().suffixes.storage}'] : ''
+    queueDnsZoneId: corePrivate ? network!.outputs.backendPrivateDnsZoneIds['privatelink.queue.${environment().suffixes.storage}'] : ''
+    cosmosDnsZoneId: corePrivate ? network!.outputs.backendPrivateDnsZoneIds['privatelink.documents.azure.com'] : ''
+    searchDnsZoneId: corePrivate ? network!.outputs.backendPrivateDnsZoneIds['privatelink.search.windows.net'] : ''
     cognitiveDnsZoneId: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds['privatelink.cognitiveservices.azure.com'] : ''
   }
 }
@@ -130,6 +148,7 @@ module worker 'modules/worker/main.bicep' = {
     tags: allTags
     resourceToken: resourceToken
     networkMode: networkMode
+    devPrivateBackends: devPrivateBackends
     workerIdentityId: identity.outputs.workerId
     workerClientId: identity.outputs.workerClientId
     workerPrincipalId: identity.outputs.workerPrincipalId
@@ -141,15 +160,16 @@ module worker 'modules/worker/main.bicep' = {
     documentIntelligenceEndpoint: data.outputs.DOCUMENT_INTELLIGENCE_ENDPOINT
     foundryProjectEndpoint: foundry.outputs.projectEndpoint
     classifierDeployment: smallDeployment.name
-    workerEgressSubnetId: networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
-    privateEndpointSubnetId: networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
-    privateDnsZoneIds: networkMode == 'private' ? network!.outputs.backendPrivateDnsZoneIds : {}
+    workerEgressSubnetId: corePrivate ? network!.outputs.workerEgressSubnetId : ''
+    privateEndpointSubnetId: corePrivate ? network!.outputs.privateEndpointSubnetId : ''
+    privateDnsZoneIds: corePrivate ? network!.outputs.backendPrivateDnsZoneIds : {}
   }
 }
 
 output AZURE_LOCATION string = location
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output NETWORK_MODE string = networkMode
+output VNET_ID string = corePrivate ? network!.outputs.vnetId : ''
 output ALLOWED_GROUP_OBJECT_ID string = allowedGroupObjectId
 output LOG_ANALYTICS_WORKSPACE_ID string = monitoring.outputs.logAnalyticsWorkspaceId
 output APPLICATIONINSIGHTS_RESOURCE_ID string = monitoring.outputs.appInsightsId
@@ -158,9 +178,9 @@ output WEB_IDENTITY_ID string = identity.outputs.webId
 output WEB_IDENTITY_CLIENT_ID string = identity.outputs.webClientId
 output WORKER_IDENTITY_ID string = identity.outputs.workerId
 output WORKER_IDENTITY_CLIENT_ID string = identity.outputs.workerClientId
-output APP_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.appEgressSubnetId : ''
-output WORKER_EGRESS_SUBNET_ID string = networkMode == 'private' ? network!.outputs.workerEgressSubnetId : ''
-output PRIVATE_ENDPOINT_SUBNET_ID string = networkMode == 'private' ? network!.outputs.privateEndpointSubnetId : ''
+output APP_EGRESS_SUBNET_ID string = corePrivate ? network!.outputs.appEgressSubnetId : ''
+output WORKER_EGRESS_SUBNET_ID string = corePrivate ? network!.outputs.workerEgressSubnetId : ''
+output PRIVATE_ENDPOINT_SUBNET_ID string = corePrivate ? network!.outputs.privateEndpointSubnetId : ''
 output STORAGE_ACCOUNT_NAME string = data.outputs.STORAGE_ACCOUNT_NAME
 output STORAGE_BLOB_ENDPOINT string = data.outputs.STORAGE_BLOB_ENDPOINT
 output STORAGE_QUEUE_ENDPOINT string = data.outputs.STORAGE_QUEUE_ENDPOINT

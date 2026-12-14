@@ -22,20 +22,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Bicep
         run: az bicep install
-      - name: Build Bicep (public and private backend modes)
+      - name: Build Bicep (public, mixed and private backend modes)
         shell: bash
         run: |
           set -euo pipefail
-          for f in infra/main.bicep infra/main.public.bicepparam infra/main.private.bicepparam; do
+          for f in infra/main.bicep infra/main.public.bicepparam infra/main.mixed.bicepparam infra/main.private.bicepparam; do
             test -f "$f" || { echo "::error::Missing $f"; exit 1; }
           done
           az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/private-network-preparation.bicep --stdout > /dev/null
+          az bicep build --file infra/private-endpoints-preparation.bicep --stdout > /dev/null
           az bicep build --file infra/platform.bicep --stdout > /dev/null
           az bicep build --file infra/worker.bicep --stdout > /dev/null
           az bicep build --file infra/bootstrap/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/foundry/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/data/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/worker/main.bicep --stdout > /dev/null
+          az bicep build-params --file infra/main.mixed.bicepparam --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
             az bicep build-params --file "infra/main.$mode.bicepparam" --stdout > /dev/null

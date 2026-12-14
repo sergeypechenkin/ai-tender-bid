@@ -33,7 +33,7 @@ resource account 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
     networkAcls: {
       defaultAction: isPrivate ? 'Deny' : 'Allow'
-      bypass: 'AzureServices'
+      bypass: isPrivate ? 'None' : 'AzureServices'
     }
   }
 }

@@ -139,11 +139,27 @@ def test_network_fixtures_compile_with_private_dns_and_endpoint_conditions(mode:
         for r in resources
         if r["type"] == "Microsoft.Resources/deployments" and "pe-" in r["name"]
     ]
-    assert len(endpoint_modules) == 2  # host storage loop plus scheduler
+    assert len(endpoint_modules) == 3  # host storage loop, scheduler and Function app
     assert all("isPrivate" in r["condition"] for r in endpoint_modules)
+    app_endpoint = next(r for r in endpoint_modules if r["name"] == "pe-worker-app")
+    assert app_endpoint["condition"] == "[variables('isPrivate')]"
+    app_params = app_endpoint["properties"]["parameters"]
+    assert app_params["groupId"] == {"value": "sites"}
+    assert "privateEndpointSubnetId" in app_params["subnetId"]["value"]
+    assert app_params["privateDnsZoneId"] == (
+        "[if(variables('isPrivate'), "
+        "createObject('value', parameters('privateDnsZoneIds')['privatelink.azurewebsites.net']), "
+        "createObject('value', ''))]"
+    )
+    assert all(
+        r["properties"]["allow"] is False
+        for r in resources
+        if r["type"] == "Microsoft.Web/sites/basicPublishingCredentialsPolicies"
+    )
     if mode == "private":
         zones = parameters["privateDnsZoneIds"]["value"]
-        assert len(zones) == 4 and "privatelink.durabletask.io" in zones
+        assert len(zones) == 5
+        assert {"privatelink.durabletask.io", "privatelink.azurewebsites.net"} <= set(zones)
         for service in ("blob", "queue", "table"):
             (zone,) = (key for key in zones if f"privatelink.{service}." in key)
             assert "environment().suffixes.storage" in zone

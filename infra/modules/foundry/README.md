@@ -89,7 +89,9 @@ module itself needs only Contributor on the resource group when `inferenceUserPr
   this module creates only the private endpoint and its zone group. The `cognitiveservices` zone is
   shared with Document Intelligence (INF-03). Standalone use (empty map) creates and links the zones here.
 - No agent subnet delegation is needed.
-- Going private is a new deployment of the environment, not an in-place switch.
+- The single-environment in-place migration is being prepared. Review the
+  Foundry-specific migration and rollback before applying; private connectivity
+  and existing project behavior have not been validated in that configuration.
 
 ## Cost assumptions
 

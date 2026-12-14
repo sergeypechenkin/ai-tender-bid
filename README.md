@@ -20,8 +20,9 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 | [`src/webapp/README.md`](src/webapp/README.md) | Web backend API, config, prerequisites |
 
 ## Topology at a glance
-- `dev`: public service endpoints, Entra ID + RBAC only, synthetic data.
-- `demo`: public Entra-protected web ingress; App Service and Functions reach private backends (Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry, Durable Task Scheduler) through VNet integration, private endpoints and private DNS.
+- Target: one shared environment for development and demonstrations with private backends. In-place migration of existing `dev` is being prepared; it is not deployed or validated.
+- Existing `dev` deployment: public service endpoints, Entra ID + RBAC only, synthetic data. An undeployed mixed-network option is not the target topology.
+- Target topology: public Entra-protected web ingress; App Service and Functions reach private backends (Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry, Durable Task Scheduler) through VNet integration, private endpoints and private DNS.
 - No keys, connection strings with secrets or SAS tokens anywhere; managed identity for every service call.
 
 ## Quick start
@@ -68,5 +69,9 @@ Dev deployment access uses a scoped GitHub OIDC identity; see
 [`infra/bootstrap/README.md`](infra/bootstrap/README.md) for setup, review gates
 and limitations. Provisioning access does not authorize application deployment
 or Azure integration tests.
+
+For the mixed-network option, peering, private DNS forwarding and a fresh
+environment require separate setup and approval; see the [runbook](docs/runbook.md).
+The remote peering and DNS are managed by the other network's owner.
 
 Never commit tender documents, tender data, generated outputs or a populated Manufacturer profile. Fixtures are synthetic. Treat all package content as confidential.
