@@ -146,9 +146,11 @@ def test_network_fixtures_compile_with_private_dns_and_endpoint_conditions(mode:
     app_params = app_endpoint["properties"]["parameters"]
     assert app_params["groupId"] == {"value": "sites"}
     assert "privateEndpointSubnetId" in app_params["subnetId"]["value"]
-    assert app_params["privateDnsZoneId"] == {
-        "value": "[parameters('privateDnsZoneIds').azurewebsites]"
-    }
+    assert app_params["privateDnsZoneId"] == (
+        "[if(variables('isPrivate'), "
+        "createObject('value', parameters('privateDnsZoneIds')['privatelink.azurewebsites.net']), "
+        "createObject('value', ''))]"
+    )
     assert all(
         r["properties"]["allow"] is False
         for r in resources
