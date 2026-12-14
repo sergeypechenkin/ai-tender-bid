@@ -22,10 +22,14 @@ def test_public_access_disabled_and_default_deny_only_in_private_mode() -> None:
 
 def test_soft_delete_and_purge_protection_are_always_enabled() -> None:
     # Purge protection is irreversible; it can only be true, never explicitly false.
+    template = _build("infra/modules/keyvault.bicep")
     (vault,) = _by_type("Microsoft.KeyVault/vaults")
     props = vault["properties"]
     assert props["enableSoftDelete"] is True
     assert props["enablePurgeProtection"] is True
+    # Retention is immutable after creation: default to the 7-day minimum.
+    param = template["parameters"]["softDeleteRetentionInDays"]
+    assert (param["defaultValue"], param["minValue"], param["maxValue"]) == (7, 7, 90)
 
 
 def test_private_endpoint_and_dns_group_are_private_mode_only() -> None:

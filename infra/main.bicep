@@ -15,6 +15,10 @@ param peerVirtualNetworkId string = ''
 @description('Optional extra VNets to link to the private DNS zones, as objects with name and id.')
 param dnsLinkedVirtualNetworks array = []
 param retentionDays int = 30
+@description('Key Vault soft-delete retention (7-90 days), fixed at vault creation; an existing vault must be redeployed with its original value.')
+@minValue(7)
+@maxValue(90)
+param keyVaultSoftDeleteDays int = 7
 param allowedGroupObjectId string = ''
 param tags object = {}
 param reasoningDeployment modelDeploymentType = loadJsonContent('model-deployments.json').reasoning
@@ -42,6 +46,7 @@ module platform 'platform.bicep' = {
     peerVirtualNetworkId: peerVirtualNetworkId
     dnsLinkedVirtualNetworks: dnsLinkedVirtualNetworks
     retentionDays: retentionDays
+    keyVaultSoftDeleteDays: keyVaultSoftDeleteDays
     allowedGroupObjectId: allowedGroupObjectId
     tags: tags
     reasoningDeployment: reasoningDeployment

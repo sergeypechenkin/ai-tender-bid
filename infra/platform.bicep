@@ -27,6 +27,11 @@ param dnsLinkedVirtualNetworks array = []
 @description('Log retention and data retention in days.')
 param retentionDays int = 30
 
+@description('Key Vault soft-delete retention (7-90 days), fixed at vault creation. An existing vault keeps its original value, so redeploying it with a different value fails; the current dev vault was created with 30.')
+@minValue(7)
+@maxValue(90)
+param keyVaultSoftDeleteDays int = 7
+
 @description('Object ID of the Entra ID security group allowed to use the app. Consumed by later web app issues.')
 param allowedGroupObjectId string = ''
 
@@ -86,7 +91,7 @@ module keyVault 'modules/keyvault.bicep' = {
     location: location
     tags: allTags
     resourceToken: resourceToken
-    retentionDays: retentionDays
+    softDeleteRetentionInDays: keyVaultSoftDeleteDays
     networkMode: networkMode
     devPrivateBackends: devPrivateBackends
     logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
