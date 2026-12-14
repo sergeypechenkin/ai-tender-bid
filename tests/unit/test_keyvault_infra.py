@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from tests.unit.test_worker_infra import _build, _resources
 
 
-def _by_type(kind: str) -> list[dict]:
+def _by_type(kind: str) -> list[dict[str, Any]]:
     return [r for r in _resources(_build("infra/modules/keyvault.bicep")) if r["type"] == kind]
 
 
