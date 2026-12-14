@@ -9,7 +9,7 @@ the subscription entry point wraps it without granting agents subscription acces
 ## Delivered by INF-01
 - Resource group `rg-tender-<env>`, standard tags.
 - Log Analytics workspace and workspace-based Application Insights (local auth disabled, `retentionDays` retention).
-- Key Vault (RBAC authorization, soft delete, diagnostics to Log Analytics).
+- Key Vault (RBAC authorization, soft delete with purge protection, diagnostics to Log Analytics). Purge protection is irreversible once applied: a deleted vault or secret cannot be purged and its name stays reserved until the soft-delete retention (30 days by default) ends. Applying this template to an existing vault enables it permanently.
 - User-assigned managed identities per workload: `web` and `worker` (both get Key Vault Secrets User). Later issues grant data-plane roles.
 - `networkMode`:
   - `public` (default): Key Vault is reachable on its public endpoint, still Entra ID + RBAC only.

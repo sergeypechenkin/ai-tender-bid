@@ -24,6 +24,7 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     sku: { family: 'A', name: 'standard' }
     enableRbacAuthorization: true
     enableSoftDelete: true
+    enablePurgeProtection: true
     softDeleteRetentionInDays: softDeleteDays
     publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
     networkAcls: {

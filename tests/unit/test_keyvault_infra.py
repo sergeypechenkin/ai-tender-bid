@@ -20,6 +20,14 @@ def test_public_access_disabled_and_default_deny_only_in_private_mode() -> None:
     assert "'Deny'" in props["networkAcls"]["defaultAction"]
 
 
+def test_soft_delete_and_purge_protection_are_always_enabled() -> None:
+    # Purge protection is irreversible; it can only be true, never explicitly false.
+    (vault,) = _by_type("Microsoft.KeyVault/vaults")
+    props = vault["properties"]
+    assert props["enableSoftDelete"] is True
+    assert props["enablePurgeProtection"] is True
+
+
 def test_private_endpoint_and_dns_group_are_private_mode_only() -> None:
     (endpoint,) = _by_type("Microsoft.Network/privateEndpoints")
     (dns,) = _by_type("Microsoft.Network/privateEndpoints/privateDnsZoneGroups")
