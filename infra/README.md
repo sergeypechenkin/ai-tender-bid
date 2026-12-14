@@ -15,6 +15,13 @@ the subscription entry point wraps it without granting agents subscription acces
   - `public` (default): Key Vault is reachable on its public endpoint, still Entra ID + RBAC only.
   - `private`: adds a VNet with separate web egress (`snet-app-egress`, delegated to `Microsoft.Web/serverFarms`), Flex Consumption worker egress (`snet-worker-egress`, delegated to `Microsoft.App/environments`), and private endpoint subnets; the Key Vault private DNS zone and private endpoint; and disables Key Vault public access. The web app keeps public ingress in both modes.
 
+### Key Vault network access
+- `private`: `publicNetworkAccess=Disabled`, ACL default `Deny`, private endpoint (`vault`) in the private-endpoint subnet and a `privatelink.vaultcore.azure.net` zone group linked to the VNet. Only the VNet-integrated web app and worker (managed identity + RBAC, no keys) can reach the data plane.
+- `public` (dev): the vault stays on its public endpoint (Entra ID + RBAC only) because `.github/instructions/infra.instructions.md` allows public dev backends and requires backend private endpoints only in `private` mode. Forcing private-only here would break dev access from developer machines and CI, which have no VNet path.
+- **Open conflict:** a "private-only in every mode" requirement contradicts that rule. It needs an explicit decision (amend the rule, or give dev a VNet path) before the `public` branch changes.
+- Migration: switching an existing vault from `public` to `private` is a new deployment of the environment, not an in-place switch. Secrets must be re-created in the new vault; soft-deleted vault names stay reserved for the retention period.
+- Validation (run by a human from the VNet-integrated app/worker, not CI): the vault FQDN resolves to a private IP; the same call from outside the VNet is rejected with 403.
+
 ## Wave 2 implementation
 Both entry points include the [Foundry module](modules/foundry/README.md) (INF-02) and the
 [data services module](modules/data/README.md) (INF-03: Storage, Cosmos DB, AI Search,
