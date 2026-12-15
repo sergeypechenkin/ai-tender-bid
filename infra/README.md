@@ -65,6 +65,10 @@ and exact-commit infrastructure plan require **separate deployment approval**.
 The manual `deploy-worker.yml` package path is main-only OIDC/OneDeploy, not
 automatic deployment-on-merge, and has not been dispatched.
 
+**Private deployment (current):** `deploy-dev.yml` deploys `infra/platform.bicep` with `networkMode=private` and `keyVaultSoftDeleteDays=30`. `scope=worker` is rejected because the worker-only slice targets public networking. Set two GitHub environment variables on `azure-dev` first: `PEER_VIRTUAL_NETWORK_ID` (the peered VNet's resource ID) and `DNS_LINKED_VIRTUAL_NETWORKS` (a JSON array of `{ "name": ..., "id": ... }` for VNets whose DNS server must resolve the private zones). The workflow fails fast if either is missing. Worker code cannot be published from GitHub-hosted runners (the app has no public endpoint); publish it from a machine on the peered network.
+
+The text below describes the former worker-only public-dev scope and is kept for history.
+
 For an approved **worker-only public-dev deployment**, use `infra/worker.bicep`
 through `deploy-dev.yml` with `scope=worker` for planning and deployment.
 Existing identity, backend storage and monitoring are references only; the poison
