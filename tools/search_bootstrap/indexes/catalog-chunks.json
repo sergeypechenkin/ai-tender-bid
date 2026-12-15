@@ -8,6 +8,10 @@
     { "name": "sizes", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
     { "name": "ratings", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
     { "name": "certifications", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
+    { "name": "source_document", "type": "Edm.String", "filterable": true, "retrievable": true },
+    { "name": "source_hash", "type": "Edm.String", "filterable": true },
+    { "name": "chunk_count", "type": "Edm.Int32", "filterable": true },
+    { "name": "locator", "type": "Edm.String" },
     { "name": "page", "type": "Edm.Int32", "filterable": true, "sortable": true },
     { "name": "content", "type": "Edm.String", "searchable": true },
     {

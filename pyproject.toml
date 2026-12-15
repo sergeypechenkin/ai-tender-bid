@@ -80,5 +80,6 @@ module = [
     "tests.unit.test_ingestion_normalise",
     "src.ingestion.extract",
     "tests.unit.test_ingestion_extract",
+    "tests.unit.test_catalog_ingestion",
 ]
 disallow_untyped_calls = false
