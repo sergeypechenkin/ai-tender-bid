@@ -183,7 +183,9 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
 Admins upload catalog documents (admin role); a background job re-indexes into `catalog-chunks`. Catalog values appear only as `suggested`, with a catalog reference. Document the exact steps when SUG-01 is validated.
 
 ## 7. Change model deployments (Planned [INF-02], [INF-06])
-Deployment names and versions are Bicep parameters (reasoning, small, embeddings). To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+Deployment names and versions are Bicep parameters (reasoning, small, embeddings) loaded from `infra/model-deployments.json`. To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+
+**Available, human-run (INF-06):** `python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> --account-name <ais-token>` from a machine on the peered network (the account has public access disabled). It checks listing, `DataZoneStandard` SKU, quota, deployed model/version/capacity, structured output, image input and embeddings, and prints a content-free Markdown record for the issue. See the [INF-06 runbook](../infra/modules/foundry/README.md#inf-06-model-validation-runbook-human-run). No live result has been recorded yet, so the INF-06 acceptance criterion is open.
 
 Current issue follow-up status for #5/#10 is tracked in the [Foundry module runbook](../infra/modules/foundry/README.md#evidence-status-user-reported-not-independently-verified):
 - User-reported **human-identity** data-plane smoke evidence exists for structured output, vision input and embeddings.
