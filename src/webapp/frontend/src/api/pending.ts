@@ -1,0 +1,81 @@
+import { ApiError, type PendingApi } from "./api";
+import { authorised, json, type TokenSource } from "./http";
+import type { ChatEvent, Job, OutputFile } from "./types";
+import { saveBlob } from "../lib/download";
+
+const enc = encodeURIComponent;
+
+/**
+ * Client for endpoints that WEB-03 (#42) and ORC-02 (#31) will provide. The routes below are
+ * ASSUMED, not implemented anywhere yet; align them with those issues when they land.
+ *
+ *   POST   /api/packages/{id}/start                  -> 202 {job_id}
+ *   GET    /api/packages/{id}/processing             -> latest Job, 404 if none started
+ *   POST   /api/packages/{id}/jobs/{job}/retry       -> 202 Job
+ *   POST   /api/packages/{id}/jobs/{job}/cancel      -> 202 Job
+ *   DELETE /api/packages/{id}                        -> 202 (asynchronous); GET package is 404 when done
+ *   GET    /api/packages/{id}/outputs                -> OutputFile[]
+ *   GET    /api/packages/{id}/outputs/{output}       -> file download
+ *   GET    /api/packages/{id}/files/{file}/content   -> source file (citations open it)
+ *   POST   /api/packages/{id}/chat {question}        -> NDJSON stream of ChatEvent
+ */
+export function livePendingApi(getToken: TokenSource): PendingApi {
+  const pkg = (id: string) => `/api/packages/${enc(id)}`;
+  return {
+    startProcessing: (id) => json(getToken, "POST", `${pkg(id)}/start`),
+    async getProcessingJob(id) {
+      try {
+        return await json<Job>(getToken, "GET", `${pkg(id)}/processing`);
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    retryJob: (id, job) => json<Job>(getToken, "POST", `${pkg(id)}/jobs/${enc(job)}/retry`),
+    cancelJob: (id, job) => json<Job>(getToken, "POST", `${pkg(id)}/jobs/${enc(job)}/cancel`),
+    deletePackage: (id) => json<void>(getToken, "DELETE", pkg(id)),
+    async getDeletionState(id) {
+      try {
+        await json(getToken, "GET", pkg(id));
+        return "deleting";
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404) return "deleted";
+        throw e;
+      }
+    },
+    listOutputs: (id) => json<OutputFile[]>(getToken, "GET", `${pkg(id)}/outputs`),
+    async downloadOutput(id, output) {
+      const response = await authorised(getToken, `${pkg(id)}/outputs/${enc(output.id)}`);
+      saveBlob(await response.blob(), output.name);
+    },
+    async openSource(id, citation) {
+      const response = await authorised(
+        getToken,
+        `${pkg(id)}/files/${enc(citation.file_id)}/content`,
+      );
+      const blob = await response.blob();
+      const anchor = citation.page !== null ? `#page=${citation.page}` : "";
+      window.open(URL.createObjectURL(blob) + anchor, "_blank", "noopener");
+    },
+    async chat(id, question, onEvent, signal) {
+      const response = await authorised(getToken, `${pkg(id)}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question }),
+        signal,
+      });
+      if (!response.body) throw new ApiError(502, "The chat response had no body");
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) if (line.trim()) onEvent(JSON.parse(line) as ChatEvent);
+      }
+      if (buffer.trim()) onEvent(JSON.parse(buffer) as ChatEvent);
+    },
+  };
+}

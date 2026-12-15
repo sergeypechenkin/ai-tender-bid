@@ -13,9 +13,11 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path as FsPath
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
+from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
@@ -42,6 +44,7 @@ from src.webapp.ports import (
 log = get_logger("webapp")
 
 FILLABLE_EXTENSIONS = (".xlsx", ".docx")
+FRONTEND_DIST = FsPath(__file__).parent / "frontend" / "dist"
 LIST_LIMIT = 100
 _MAX_RETRIES = 5
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
@@ -133,7 +136,12 @@ async def _mutate(
     raise HTTPException(409, "Package is being updated; retry")
 
 
-def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    verifier: TokenVerifier,
+    deps: Deps | None = None,
+    frontend_dir: FsPath | None = FRONTEND_DIST,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if deps is not None:
@@ -309,5 +317,9 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         )
         log.info("api.catalog_uploaded", file_id=blob_name.split("/")[0])
         return CatalogUploadResponse(blob_name=blob_name, filename=name, size_bytes=size)
+
+    # Serve the built single-page frontend (static files only; mounted last so /api wins).
+    if frontend_dir is not None and frontend_dir.is_dir():
+        app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
     return app

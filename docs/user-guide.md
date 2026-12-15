@@ -1,6 +1,6 @@
 # User guide
 
-> **Planned.** The web app is not implemented yet [WEB-01..WEB-03]. This guide describes intended behaviour and will be verified once the UI exists.
+> **Partly implemented.** The web UI exists (WEB-02) but start processing, progress, outputs, deletion and chat are simulated with synthetic data until the job, output and chat APIs [WEB-03, ORC-02] are available. See [`src/webapp/README.md`](../src/webapp/README.md#frontend-web-02). This guide describes intended behaviour and will be verified once those APIs exist.
 
 ## 1. Sign in
 Use your organisation Entra ID account. Access requires membership of the allowed security group; admins additionally see the catalog page.
