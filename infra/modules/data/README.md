@@ -16,7 +16,7 @@ az bicep build --file infra/modules/data/fixtures/private.bicep --stdout
 |---|---|---|
 | `location`, `tags`, `resourceToken` | required | `resourceToken` 1-22 chars (storage name is `st<token>`). |
 | `networkMode` | `public` | `private`: public access off, private endpoints and DNS groups created. |
-| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time) and Cosmos container `defaultTtl`. |
+| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time, run by Azure about daily) and Cosmos container `defaultTtl` (retention plus one grace day; the worker cleanup removes expired packages and their search entries and orchestration history first). |
 | `logAnalyticsWorkspaceId` | required | Diagnostics (content-safe categories only, see Diagnostics notes). |
 | `webPrincipalId`, `workerPrincipalId` | required | Principal IDs of `id-web-*` / `id-worker-*` from `identity.bicep`. |
 | `bootstrapPrincipalId` | empty | Optional; gets Search Service Contributor to run the index bootstrap. |
@@ -35,7 +35,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 ## Resources
 
 - Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`, `config`; queues `package-jobs` and its standard Functions failure queue `package-jobs-poison`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` and the out-of-band Manufacturer profile in `config` are persistent.
-- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = retentionDays * 86400` on all three.
+- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = (retentionDays + 1) * 86400` on all three (TTL restarts on each write and only removes Cosmos items, so the worker cleanup is the primary deletion).
 - AI Search `basic` (lowest tier with private endpoints), local auth off, semantic ranker on.
 - Document Intelligence (`FormRecognizer`, `S0`) in the deployment region (`swedencentral`), local auth off.
 - Private endpoints (private mode): blob, queue, Cosmos `Sql`, `searchService`, DI `account`.
@@ -66,7 +66,7 @@ role is added. See the [worker runbook](../worker/README.md).
 ## Open decisions (not silently widened)
 
 - Search roles are service-scoped: index objects are data-plane and cannot be ARM role scopes. The web app is read-only; `package_id` isolation is enforced by the query filter in application code.
-- Web has `replace` only on Cosmos `packages` (WEB-01: uploads, preparation state, roles) and no `upsert`/`delete`; `jobs` stays create/read. Deleting packages needs a reviewed role change.
+- Web has `replace` only on Cosmos `packages` (WEB-01: uploads, preparation state, roles, RET-01 deletion request) and no `upsert`/`delete`; `jobs` stays create/read. Deletion itself is done by the worker (RET-01), so no web role change is needed.
 - Web gets Blob Data Contributor on `catalog` only for the admin catalog upload (WEB-01); the admin check is enforced in application code.
 - Functions host/deployment storage is a separate account/role set in the
   [worker module](../worker/README.md). Durable history uses DTS only, not this

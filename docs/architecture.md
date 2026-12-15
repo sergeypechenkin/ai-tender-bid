@@ -99,8 +99,18 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 
 ## 9. Data residency and retention
 - Model deployments are Data Zone Standard (EU); data at rest stays in `swedencentral`.
-- Packages are scheduled for deletion after 30 days by default using Blob lifecycle policy and Cosmos DB TTL, plus background cleanup for search entries and orchestration history. Manual deletion is asynchronous and its completion is visible to the user.
-- Service-level backup, soft-delete, and lifecycle execution windows mean deletion is not necessarily physically immediate. Document these limits; never claim that all copies disappear at the instant a delete request is accepted.
+- Packages expire 30 days (`retention_days`) after creation. Three mechanisms cooperate; none is instant:
+  - **Blob lifecycle** deletes `packages/` and `outputs/` blobs 30 days after blob creation. Azure runs lifecycle policies about once a day, so removal can lag by up to a day or more.
+  - **Cosmos DB TTL** on `packages`, `jobs` and `results` is a backstop set one day longer than retention (it restarts on every write and cannot reach search or orchestration history).
+  - **Cleanup function** (timer, every 15 minutes by default) deletes every package whose `retention_until` has passed or whose deletion was requested: it terminates and purges the package's Durable orchestration history, removes its `package-chunks` search entries, its blobs (`packages/<id>/`, `outputs/<kind>/<id>/`), its `jobs` and `results` items, and finally the package document. The package document goes last so an interrupted deletion is found and resumed by the next run.
+- **Manual deletion** is asynchronous. `DELETE /api/packages/{id}` only records `deletion_requested_at` (the web identity cannot delete Cosmos items, search entries or history) and returns `202`; further changes to the package are refused. The next cleanup run performs the deletion, typically within about 15 minutes, longer if an orchestration is still stopping. Once the package document disappears (`404`), the active data is gone.
+- Search entries are removed with a `package_id` filter; the catalog index is never touched.
+- Service-level backup, soft-delete, and lifecycle execution windows mean deletion is not necessarily physically immediate. Document these limits; never claim that all copies disappear at the instant a delete request is accepted. What applies to this deployment:
+  - **Cosmos DB:** the account uses Azure's default periodic backup (a full backup about every 4 hours, the latest two kept; the template does not override `backupPolicy`). Deleted items can remain in those service backups for a few hours and are restorable only through Azure support.
+  - **Blob Storage:** the template configures no blob/container soft delete or versioning. If someone enables them on the account out of band, deleted blobs stay recoverable until that window ends.
+  - **AI Search:** deletes take effect for queries once applied; physical removal from index storage follows the service's internal merges. There is no customer-visible soft delete or backup.
+  - **Durable Task Scheduler:** history is purged explicitly on deletion; the scheduler's own auto-purge (30 days after a terminal state by default) covers anything missed.
+  - **Logs:** Log Analytics and Application Insights keep IDs, counts and durations (no content) for the workspace retention period (`retentionDays`).
 
 ## 10. Local development and validation
 - Unit tests use mocks; do not require a storage emulator configured with shared keys.

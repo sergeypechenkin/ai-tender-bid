@@ -162,6 +162,7 @@ module worker 'modules/worker/main.bicep' = {
     storageQueueEndpoint: data.outputs.STORAGE_QUEUE_ENDPOINT
     storageBlobEndpoint: data.outputs.STORAGE_BLOB_ENDPOINT
     cosmosEndpoint: data.outputs.COSMOS_ENDPOINT
+    searchEndpoint: data.outputs.SEARCH_ENDPOINT
     documentIntelligenceEndpoint: data.outputs.DOCUMENT_INTELLIGENCE_ENDPOINT
     foundryProjectEndpoint: foundry.outputs.projectEndpoint
     classifierDeployment: smallDeployment.name

@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     environment: str = "dev"
     region: str = DEFAULT_REGION
     retention_days: int = Field(default=DEFAULT_RETENTION_DAYS, gt=0)
+    # NCRONTAB (six fields). The cleanup also processes manual deletion requests, so it runs often.
+    cleanup_schedule: str = "0 */15 * * * *"
 
     # User-assigned managed identity client id; None lets DefaultAzureCredential choose.
     managed_identity_client_id: str | None = None

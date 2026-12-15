@@ -195,5 +195,7 @@ Current issue follow-up status for #5/#10 is tracked in the [Foundry module runb
 - Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.
 - Logs contain IDs, counts, durations, tokens and cost only, never content.
 
-## 9. Retention
-Packages and outputs are scheduled for deletion after 30 days (Blob lifecycle, Cosmos TTL, background cleanup). Backups and soft-delete mean deletion is not instantaneous. **Planned [RET-01]**
+## 9. Retention (RET-01)
+Packages expire 30 days after creation (`TRA_RETENTION_DAYS`). Blob lifecycle (`packages/`, `outputs/`, daily run) and Cosmos TTL (retention plus one day, a backstop) do the bulk; the `package_cleanup` timer function (`TRA_CLEANUP_SCHEDULE`, default every 15 minutes) removes search entries, Durable orchestration history, blobs, `jobs`/`results` items and finally the package document for expired packages and for manual deletion requests (`DELETE /api/packages/{id}` records the request and returns 202). Deletion is asynchronous, not instant; Cosmos periodic backups (about 4-hourly, latest two kept), optional blob soft delete (not configured by the template), Search internal merges and log retention mean copies can outlive the request briefly. See [architecture section 9](architecture.md#9-data-residency-and-retention).
+
+Operate: failures are logged as `retention.package_failed` (ID and error type only) and fail the invocation; the next run retries. To pause cleanup, set the app setting `AzureWebJobs.package_cleanup.Disabled=true`. The live check is `tests/integration/test_retention_live.py` (`RETENTION_LIVE=1`, see the [worker runbook](../infra/modules/worker/README.md#retention-cleanup-ret-01)); it deletes every due package in the target environment, so use dev only.

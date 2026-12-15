@@ -221,7 +221,12 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         "extract_activity",
         "classify_activity",
         "preparation_failure_activity",
+        "package_cleanup",
     }
+    cleanup_bindings = indexed["package_cleanup"]["bindings"]
+    timer = next(binding for binding in cleanup_bindings if binding["type"] == "timerTrigger")
+    assert timer["schedule"] == "0 */15 * * * *"
+    assert any(binding["type"] == "durableClient" for binding in cleanup_bindings)
     starter_bindings = indexed["package_job_starter"]["bindings"]
     queue = next(binding for binding in starter_bindings if binding["type"] == "queueTrigger")
     assert queue["queueName"] == "package-jobs"

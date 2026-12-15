@@ -7,6 +7,7 @@ import azure.durable_functions as df  # type: ignore[import-untyped]
 import azure.functions as func
 from azure.identity import ManagedIdentityCredential
 
+from src.functions.retention import OrchestrationHistory
 from src.functions.worker import (
     DurableClient,
     OrchestrationContext,
@@ -122,6 +123,19 @@ async def preparation_failure_activity(payload: object) -> None:
     async with PreparationBackends(settings) as backend:
         await backend.initialize_storage()
         await fail_preparation(_message(payload), backend, backend.store)
+
+
+@app.timer_trigger(arg_name="timer", schedule=settings.cleanup_schedule, run_on_startup=False)
+@app.durable_client_input(client_name="client")
+async def package_cleanup(timer: func.TimerRequest, client: OrchestrationHistory) -> None:
+    from src.functions.retention import run_cleanup
+    from src.functions.retention_backends import RetentionBackends
+
+    async with RetentionBackends(settings) as backend:
+        summary = await run_cleanup(backend, client)
+    if summary.failed:
+        # Fail the invocation so the failure is visible; the next sweep retries those packages.
+        raise RuntimeError("Some packages could not be deleted yet")
 
 
 @app.orchestration_trigger(context_name="context")
