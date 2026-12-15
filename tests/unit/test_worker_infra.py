@@ -276,11 +276,15 @@ def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
         assert job["if"] == "github.ref == 'refs/heads/main'"
         assert job["env"]["DEPLOYMENT_SCOPE"] == "${{ inputs.scope }}"
         assert re.search(r"platform\) template=infra/platform\.bicep ?;", source)
-        assert re.search(r"template=infra/worker\.bicep ?;", source)
+        assert re.search(r"template=infra/worker\.bicep ?;", source) or "worker) echo" in source
         assert ".scope == $scope and .template == $template" in source
         assert "--arg scope" in source and "--arg template" in source
         assert ".head_branch" in source and ".head_sha == $sha" in source
     assert infra_source.count('--template-file "$TEMPLATE_FILE"') == 2
+    # The infrastructure workflow deploys the private topology and rejects the public worker slice.
+    assert infra_source.count("networkMode=private") == 2
+    assert "networkMode=public" not in infra_source
+    assert infra_source.count('"peerVirtualNetworkId=$PEER_VIRTUAL_NETWORK_ID"') == 2
     assert 'az bicep build --file "$TEMPLATE_FILE"' in infra_source
     assert "scope: $scope, template: $template" in infra_source
     assert "plan_run: $plan_run, infrastructure_run: $infrastructure_run" in infra_source

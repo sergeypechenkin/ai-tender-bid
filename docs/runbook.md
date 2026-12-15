@@ -144,7 +144,7 @@ The initial OIDC deployment setup is manual-dispatch only, with plan and cost
 review before deployment; see [deployment access](../infra/bootstrap/README.md).
 Automatic application deployment on merge remains future INF-05 work.
 
-**Worker-only scope:** use the public-dev `infra/worker.bicep` entry point via
+**Worker-only scope (superseded by the private deployment; `scope=worker` is now rejected in `deploy-dev.yml`):** use the public-dev `infra/worker.bicep` entry point via
 manual `deploy-dev.yml`, explicitly choosing `scope=worker` for the plan and
 deployment. Review a fresh exact-commit worker-only preview; do not apply the
 full platform's unrelated backend reconciliation under that approval. Select
