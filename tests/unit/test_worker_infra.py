@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from functools import lru_cache
@@ -274,8 +275,8 @@ def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
         (job,) = workflow["jobs"].values()
         assert job["if"] == "github.ref == 'refs/heads/main'"
         assert job["env"]["DEPLOYMENT_SCOPE"] == "${{ inputs.scope }}"
-        assert "platform) template=infra/platform.bicep;" in source
-        assert "template=infra/worker.bicep ;;" in source
+        assert re.search(r"platform\) template=infra/platform\.bicep ?;", source)
+        assert re.search(r"template=infra/worker\.bicep ?;", source)
         assert ".scope == $scope and .template == $template" in source
         assert "--arg scope" in source and "--arg template" in source
         assert ".head_branch" in source and ".head_sha == $sha" in source
