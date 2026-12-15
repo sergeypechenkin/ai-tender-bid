@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     extract_vision_max_pages: int = Field(default=20, ge=0)
     extract_output_prefix: str = "extracted"
 
+    # Search indexing (ING-03). `embedding_dimensions` must match the index vector field
+    # (tools/search_bootstrap, text-embedding-3-small = 1536).
+    index_chunk_max_chars: int = Field(default=2000, gt=0)
+    index_embedding_batch_size: int = Field(default=16, gt=0)
+    embedding_dimensions: int = Field(default=1536, gt=0)
+
     # Preparation holds uploads and expanded ZIP entries in worker memory (2048 MiB), so the
     # aggregate declared upload size and total expanded size are capped well below that.
     prepare_max_input_bytes: int = Field(default=256 * 1024**2, gt=0)
