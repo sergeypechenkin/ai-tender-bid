@@ -274,7 +274,7 @@ def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
         (job,) = workflow["jobs"].values()
         assert job["if"] == "github.ref == 'refs/heads/main'"
         assert job["env"]["DEPLOYMENT_SCOPE"] == "${{ inputs.scope }}"
-        assert "platform) template=infra/platform.bicep ;;" in source
+        assert "platform) template=infra/platform.bicep;" in source
         assert "template=infra/worker.bicep ;;" in source
         assert ".scope == $scope and .template == $template" in source
         assert "--arg scope" in source and "--arg template" in source
