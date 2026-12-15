@@ -9,7 +9,7 @@ the subscription entry point wraps it without granting agents subscription acces
 ## Delivered by INF-01
 - Resource group `rg-tender-<env>`, standard tags.
 - Log Analytics workspace and workspace-based Application Insights (local auth disabled, `retentionDays` retention).
-- Key Vault (RBAC authorization, soft delete, diagnostics to Log Analytics).
+- Key Vault (RBAC authorization, soft delete with purge protection, diagnostics to Log Analytics). Purge protection is irreversible once applied: a deleted vault or secret cannot be purged and its name stays reserved until the soft-delete retention ends. That retention (`keyVaultSoftDeleteDays`, default 7, the minimum) is fixed when the vault is created and cannot be changed later. The current dev vault was created with 30 days, so redeploying it must pass `keyVaultSoftDeleteDays=30`; a new or recreated vault gets 7. Applying this template to an existing vault enables purge protection permanently.
 - User-assigned managed identities per workload: `web` and `worker` (both get Key Vault Secrets User). Later issues grant data-plane roles.
 - `networkMode`:
   - `public` (default): Key Vault is reachable on its public endpoint, still Entra ID + RBAC only.
@@ -96,4 +96,4 @@ Prerequisites: Azure subscription with Owner (or Contributor + User Access Admin
 az deployment sub create --name tender-dev --location swedencentral `
   --template-file infra\main.bicep --parameters infra\main.public.bicepparam
 ```
-Optional: `--parameters allowedGroupObjectId=<group object id>`. Outputs include identity IDs, Key Vault name and workspace IDs. `infra/main.parameters.json` supports `azd` once a root `azure.yaml` exists. Authenticated `what-if` is not part of CI.
+Optional: `--parameters keyVaultSoftDeleteDays=<days>` (the dev parameter file and workflow pass 30 for the existing vault; azd reads `KEY_VAULT_SOFT_DELETE_DAYS`), `--parameters allowedGroupObjectId=<group object id>`. Outputs include identity IDs, Key Vault name and workspace IDs. `infra/main.parameters.json` supports `azd` once a root `azure.yaml` exists. Authenticated `what-if` is not part of CI.
