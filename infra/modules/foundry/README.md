@@ -252,6 +252,63 @@ from step 2 and the three data-plane PASS results recorded per model/version/cap
 the recorded `UNVERIFIED` embeddings-policy outcome (resolved or accepted as a service default); and the managed-identity run above for any
 statement that the workload identity works.
 
+## INF-06 model validation runbook (human-run)
+
+`scripts/foundry/validate_models.py` runs the INF-06 checks in one pass against the candidates in
+`infra/model-deployments.json` (the same file the Bicep reads, so the validated combination is the
+deployed one). It never deploys and never runs in CI; its unit tests cover only the pure checks.
+**No live results are recorded in this repository**; until a human runs it, the INF-06 acceptance
+criterion is open.
+
+Prerequisites: INF-02 deployed (`state=Succeeded`); a machine on the peered network whose DNS resolves
+the account's private endpoint (the script's first step fails otherwise, because public access is
+disabled); `az login` as a human holding these roles (the script uses the Azure CLI session for the
+listings and `DefaultAzureCredential` for the rest):
+
+| Scope | Role (or actions) | Used for |
+|---|---|---|
+| Subscription | `Reader` (or a custom role with `Microsoft.CognitiveServices/locations/models/read` and `Microsoft.CognitiveServices/locations/usages/read`) | `az cognitiveservices model list` and `usage list` (regional listing and quota; these are subscription-level, so account-scoped Reader is not enough) |
+| Foundry account | `Reader` (inherited from the subscription role; also needs `Microsoft.Insights/diagnosticSettings/read`, included in Reader) | account, deployments and diagnostic settings (control plane) |
+| Foundry account | `Cognitive Services OpenAI User` | structured output, image and embeddings calls (data plane) |
+
+An authorization failure on the listings is reported as a failed `model listing and quota` step.
+`azure-identity` must be installed (`pip install -e .` or `pip install azure-identity`). Synthetic inputs only.
+
+If the control-plane check finds a non-`DataZoneStandard` deployment (for example `GlobalStandard`), a
+failed candidate check or (in private mode) a non-private endpoint, the script reports
+`data-plane smoke tests: FAIL (skipped ...)` and sends no inference requests.
+
+```powershell
+python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> `
+  --account-name <ais-token> --output $env:TEMP\inf06-validation.json
+```
+
+Optionally add `--also-check NAME:VERSION:K_TPM` (repeatable) to list and quota-check an alternative
+(for example a lower-cost model) without deploying or calling it. Use `--network-mode public` only for a
+public dev account.
+
+What it records (statuses, token counts, vector sizes and metadata only; never prompts or completions):
+
+| Step | Pass means |
+|---|---|
+| candidates are Data Zone Standard | `skuName` is `DataZoneStandard` for all three candidates (never Global Standard) |
+| endpoint resolves to a private address | the caller is on the private path |
+| listing and quota (per candidate) | listed in `swedencentral` with a `DataZoneStandard` SKU and quota remaining of at least the capacity |
+| deployed combinations and control plane | deployed model, version, SKU and capacity equal the candidates, `state=Succeeded`, keys off, network mode, guardrail policy on text models, no other policy on embeddings, metrics-only diagnostics, region |
+| structured output (reasoning, classifier) | strict JSON-schema response parses to the expected value |
+| image input (classifier) | the vision fallback model answers about a synthetic image |
+| embeddings | a vector is returned (dimensions recorded) |
+
+**Tested capacity** is the deployed capacity (K TPM) that reached `Succeeded` plus data-plane calls not
+throttled (HTTP 429 is reported as a capacity/quota failure). Listing and quota alone are not capacity.
+If a candidate fails, record the error, try lower capacity or an alternative (check it with
+`--also-check`, compare prices in the table above), update `infra/model-deployments.json`, redeploy and rerun.
+
+Paste the printed Markdown (model/version/deployment table, quota, capacity, step results) into issue
+#10. The embeddings guardrail stays reported `UNVERIFIED` (see the finding above) and is not a PASS.
+The run uses the caller's token: with a developer identity it shows `idtyp=user`; it is not managed-identity
+acceptance (see the blocker above). Afterwards confirm in Log Analytics that no prompt or completion text appears.
+
 ## Operating notes
 
 - Change models by editing the deployment parameters and redeploying; keep `skuName` `DataZoneStandard`

@@ -11,7 +11,11 @@ param databaseName string
 param privateEndpointSubnetId string
 param cosmosDnsZoneId string
 
-var ttlSeconds = retentionDays * 86400
+// TTL restarts on every write and only removes Cosmos items. The retention cleanup deletes expired
+// packages explicitly (search entries and orchestration history cannot expire by TTL), so TTL
+// waits one extra day as a backstop and cannot remove the package document before the cleanup.
+var cleanupGraceDays = 1
+var ttlSeconds = (retentionDays + cleanupGraceDays) * 86400
 var containerNames = [
   { name: 'packages', partitionKey: '/id' }
   { name: 'jobs', partitionKey: '/package_id' }

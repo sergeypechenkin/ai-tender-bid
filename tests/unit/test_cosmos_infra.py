@@ -36,6 +36,35 @@ def test_public_access_is_disabled_in_private_mode_and_keys_are_off_in_all_modes
     assert props["disableKeyBasedMetadataWriteAccess"] is True
 
 
+def test_ttl_waits_one_day_after_retention_so_cleanup_can_remove_search_and_history() -> None:
+    containers = [
+        r
+        for r in _resources()
+        if r["type"] == "Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers"
+    ]
+    assert len(containers) == 1  # a copy loop over packages, jobs and results
+    assert containers[0]["properties"]["resource"]["defaultTtl"] == "[variables('ttlSeconds')]"
+    template = json.loads(
+        subprocess.run(
+            [
+                shutil.which("az") or "az",
+                "bicep",
+                "build",
+                "--file",
+                str(ROOT / "infra/modules/data/cosmos.bicep"),
+                "--stdout",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert template["variables"]["cleanupGraceDays"] == 1
+    assert template["variables"]["ttlSeconds"] == (
+        "[mul(add(parameters('retentionDays'), variables('cleanupGraceDays')), 86400)]"
+    )
+
+
 def test_private_endpoint_uses_sql_group_and_dns_zone_only_in_private_mode() -> None:
     endpoint = next(
         r

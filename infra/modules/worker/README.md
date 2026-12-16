@@ -117,8 +117,9 @@ persistent production idempotency ledger after history purging.
 
 Malformed input fails with a fixed, content-free exception before Durable I/O;
 service failures propagate for normal queue retry/poison handling. Queue retry
-limits/concurrency are platform defaults. ORC-01 pipeline, ORC-04 retry/cancel
-and retention/history cleanup remain separate work.
+limits/concurrency are platform defaults. ORC-01 pipeline and ORC-04 retry/cancel
+remain separate work; retention cleanup is described under
+[Retention cleanup](#retention-cleanup-ret-01).
 
 Safe application logs use the existing shared logger/exporter. Host function,
 worker and Durable logging, input/output tracing, automatic dependencies and
@@ -310,11 +311,11 @@ verified offline, not live claims from this suite. Non-transfer API p95, private
 networking and negative service RBAC are not measured here.
 
 Each complete invocation creates two synthetic packages and three Jobs; a failed
-or timed-out invocation may leave fewer or still-running Jobs. No deletion endpoint
-is implemented and the harness does not add direct Blob/Cosmos delete permissions
-or purge orchestration history. Use the existing retention behavior and record any
-remaining retention/cleanup gaps; neither TTL nor soft-delete implies immediate
-physical erasure. An authorized operator must inspect timed-out work and restore the
+or timed-out invocation may leave fewer or still-running Jobs. The harness does not
+add direct Blob/Cosmos delete permissions or purge orchestration history; its
+synthetic packages are removed by the [retention cleanup](#retention-cleanup-ret-01)
+(after they expire, or sooner with `DELETE /api/packages/{id}`), and neither TTL nor
+soft-delete implies immediate physical erasure. An authorized operator must inspect timed-out work and restore the
 separately approved trigger state, if it was changed.
 
 Flex provisioning
@@ -325,6 +326,46 @@ implemented MI-bound Foundry/data acceptance entry points are still needed;
 the Foundry ARM/inference credential separation, Search schema bootstrap
 identity/role and web-versus-worker negative tests remain outside this slice.
 Never attach the web identity to the worker as a workaround. Keep #5 and #6 open.
+
+## Retention cleanup (RET-01)
+
+`package_cleanup` is a timer-triggered function (`TRA_CLEANUP_SCHEDULE`, NCRONTAB, default
+`0 */15 * * * *`) with the Durable client binding. It is **enabled by default** and only acts on
+packages past `retention_until` or with `deletion_requested_at` set. Pause it with the app
+setting `AzureWebJobs.package_cleanup.Disabled=true`. It runs as a timer function, not an
+orchestration activity, because purging Durable history needs the Durable client.
+
+For each due package, in order and idempotently: terminate a still-running orchestration and
+purge the history of every job of the package (a package whose orchestration is still stopping is
+kept and retried by the next run); delete its `package-chunks` entries (filter on `package_id`);
+delete blobs under `packages/<id>/` and `outputs/<kind>/<id>/`; delete its `jobs` and `results`
+items; delete the package document last. Any new output writer must keep the
+`outputs/<kind>/<package_id>/...` layout so it is covered. Only IDs, counts and durations are
+logged. Failures fail the invocation; the next run retries.
+
+Access uses existing worker grants: Cosmos `tender-worker-items`, Blob Data Contributor on
+`packages` and `outputs`, Search Index Data Contributor, and DTS Contributor. The only new
+configuration is the `TRA_SEARCH_ENDPOINT` app setting. Cosmos TTL is set to retention plus one
+day (`cleanupGraceDays` in `cosmos.bicep`) so it cannot delete the package document before the
+cleanup has removed what TTL cannot reach.
+
+**Not validated live.** Unit tests use in-memory fakes. Before relying on it, a human should
+confirm on dev that (1) the timer fires on Flex Consumption, (2) `purge_instance_history` /
+`terminate` work against Durable Task Scheduler with the worker identity, and (3) the Search
+`package_id` filter delete works through the private endpoint where enabled. The runnable
+check is `tests/integration/test_retention_live.py`:
+
+```
+RETENTION_LIVE=1 TRA_COSMOS_ENDPOINT=... TRA_STORAGE_BLOB_ENDPOINT=... TRA_SEARCH_ENDPOINT=... \
+  pytest -m integration tests/integration/test_retention_live.py
+```
+
+It uses the caller's Entra credentials (worker-equivalent data roles required), seeds one
+synthetic expired package and runs the real cleanup, which deletes **every** due package in the
+target environment; run it against dev only. It does not exercise Durable history purge.
+
+Backups and soft delete are documented in
+[architecture section 9](../../../docs/architecture.md#9-data-residency-and-retention).
 
 ## Remaining deployment gates
 

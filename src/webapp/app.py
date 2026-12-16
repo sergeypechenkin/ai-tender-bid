@@ -13,9 +13,11 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path as FsPath
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
+from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
@@ -24,6 +26,7 @@ from src.webapp.auth import Principal, TokenVerifier, current_principal, require
 from src.webapp.models import (
     CatalogUploadResponse,
     CreatePackageRequest,
+    DeleteResponse,
     PackageDocument,
     PrepareResponse,
     SetRoleRequest,
@@ -36,12 +39,14 @@ from src.webapp.ports import (
     EtagConflict,
     JobQueue,
     JobRepository,
+    PackageGone,
     PackageRepository,
 )
 
 log = get_logger("webapp")
 
 FILLABLE_EXTENSIONS = (".xlsx", ".docx")
+FRONTEND_DIST = FsPath(__file__).parent / "frontend" / "dist"
 LIST_LIMIT = 100
 _MAX_RETRIES = 5
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
@@ -106,6 +111,16 @@ async def _stream_to_blob(request: Request, container: str, blob_name: str, limi
     return counter[0]
 
 
+def _reject_if_deleting(package: PackageDocument) -> None:
+    if package.deletion_requested_at is not None:
+        raise HTTPException(409, "Package deletion has been requested")
+    expires = package.retention_until
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(UTC):
+        raise HTTPException(409, "Package retention has expired")
+
+
 def _deps(request: Request) -> Deps:
     deps: Deps = request.app.state.deps
     return deps
@@ -129,11 +144,18 @@ async def _mutate(
             await _deps(request).packages.replace(package, etag)
         except EtagConflict:
             continue
+        except PackageGone:
+            raise HTTPException(404, "Package not found") from None
         return package
     raise HTTPException(409, "Package is being updated; retry")
 
 
-def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    verifier: TokenVerifier,
+    deps: Deps | None = None,
+    frontend_dir: FsPath | None = FRONTEND_DIST,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if deps is not None:
@@ -190,6 +212,7 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         """Raw request body is streamed to Blob chunk by chunk; ZIPs are stored untouched."""
         name = _clean_filename(filename)
         package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
         if package.preparation_status in ("requested", "prepared"):
             raise HTTPException(409, "Uploads are closed once preparation has been requested")
         upload_id = uuid.uuid4().hex
@@ -208,6 +231,7 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         )
 
         def add(doc: PackageDocument) -> None:
+            _reject_if_deleting(doc)
             if doc.preparation_status in ("requested", "prepared"):
                 raise HTTPException(409, "Uploads are closed once preparation has been requested")
             doc.uploads.append(record)
@@ -235,6 +259,7 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         """Request background ZIP expansion/classification. Safe to repeat after a failure."""
         deps_ = _deps(request)
         package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
         if not package.uploads:
             raise HTTPException(409, "Upload at least one file first")
         if package.preparation_status == "prepared":
@@ -244,6 +269,7 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
             job_id = uuid.uuid4().hex
 
             def request_prep(doc: PackageDocument) -> None:
+                _reject_if_deleting(doc)
                 if doc.preparation_status in ("requested", "prepared"):
                     raise HTTPException(409, "Preparation was already requested; retry")
                 doc.preparation_status = "requested"
@@ -264,6 +290,24 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         log.info("api.prepare_queued", package_id=package_id, job_id=job_id)
         return PrepareResponse(package_id=package_id, job_id=job_id)
 
+    @app.delete("/api/packages/{package_id}", status_code=202)
+    async def delete_package(package_id: PackageId, request: Request, _: User) -> DeleteResponse:
+        """Record a deletion request; the background cleanup removes the data asynchronously.
+
+        The web identity cannot delete Cosmos items, search entries or orchestration history.
+        Repeating the request keeps the original request time.
+        """
+
+        def mark(doc: PackageDocument) -> None:
+            if doc.deletion_requested_at is None:
+                doc.deletion_requested_at = datetime.now(UTC)
+
+        package = await _mutate(request, package_id, mark)
+        log.info("api.delete_requested", package_id=package_id)
+        return DeleteResponse(
+            package_id=package_id, requested_at=package.deletion_requested_at or datetime.now(UTC)
+        )
+
     @app.get("/api/packages/{package_id}/jobs/{job_id}")
     async def get_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
         job = await _deps(request).jobs.get(package_id, job_id)
@@ -280,6 +324,7 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         _: User,
     ) -> PackageDocument:
         def assign(doc: PackageDocument) -> None:
+            _reject_if_deleting(doc)
             if doc.preparation_status != "prepared":
                 raise HTTPException(409, "Roles can only be set after preparation has finished")
             target = next((f for f in doc.files if f.id == file_id), None)
@@ -309,5 +354,9 @@ def create_app(settings: Settings, verifier: TokenVerifier, deps: Deps | None = 
         )
         log.info("api.catalog_uploaded", file_id=blob_name.split("/")[0])
         return CatalogUploadResponse(blob_name=blob_name, filename=name, size_bytes=size)
+
+    # Serve the built single-page frontend (static files only; mounted last so /api wins).
+    if frontend_dir is not None and frontend_dir.is_dir():
+        app.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
     return app

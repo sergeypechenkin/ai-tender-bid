@@ -8,6 +8,8 @@
     { "name": "document_number", "type": "Edm.String", "filterable": true, "searchable": true },
     { "name": "revision", "type": "Edm.String", "filterable": true, "sortable": true },
     { "name": "page", "type": "Edm.Int32", "filterable": true, "sortable": true },
+    { "name": "locator", "type": "Edm.String", "filterable": true },
+    { "name": "section", "type": "Edm.String", "searchable": true },
     { "name": "line_item_keys", "type": "Collection(Edm.String)", "filterable": true, "searchable": true },
     { "name": "content", "type": "Edm.String", "searchable": true },
     {

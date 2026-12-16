@@ -100,7 +100,7 @@
 ### INF-03: Data and AI services
 **Scope**
 - Storage account (containers `packages`, `outputs`, `catalog`; queue `package-jobs`; lifecycle rule deleting `packages` and `outputs` after `retentionDays`), Cosmos DB (database with containers `packages`, `jobs`, `results`, TTL), AI Search (semantic ranker), Document Intelligence in an EU region. Key auth off. Select the lowest-cost SKUs that support required features and private endpoints; record estimated costs before provisioning.
-- Search indexes as code: `package-chunks` (`package_id` filterable, file id, doc_type, document_number, revision, page, line_item_keys, content, vector) and `catalog-chunks` (product line, model, materials, sizes, ratings, certifications, page, content, vector).
+- Search indexes as code: `package-chunks` (`package_id` filterable, file id, doc_type, document_number, revision, page, locator, section, line_item_keys, content, vector) and `catalog-chunks` (product line, model, materials, sizes, ratings, certifications, page, content, vector).
 - Data-plane RBAC for worker and web app identities (web app: create/read package metadata, upload through Blob SDK and enqueue jobs only; workers own processing and job-state updates).
 **Acceptance criteria**
 - Idempotent index creation script; a query filtered by `package_id` returns only that package.

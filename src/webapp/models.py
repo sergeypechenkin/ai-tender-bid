@@ -7,6 +7,7 @@ the transition to ``prepared``/``failed``; the web app owns ``uploads`` and role
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,6 +34,13 @@ class PrepareResponse(_Body):
     package_id: str
     job_id: str
     status: Literal["queued"] = "queued"
+
+
+class DeleteResponse(_Body):
+    package_id: str
+    requested_at: datetime
+    # Deletion is asynchronous: the background cleanup removes the data after this response.
+    status: Literal["deletion_requested"] = "deletion_requested"
 
 
 class UploadResponse(_Body):

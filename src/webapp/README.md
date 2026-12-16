@@ -19,6 +19,7 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 | `POST /api/packages/{id}/prepare` | 202; creates `Job(queued)`, enqueues `{package_id, job_id}`; repeat after a 503 re-enqueues the same job |
 | `GET /api/packages/{id}/jobs/{job_id}` | Read preparation progress and errors |
 | `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared`, only for worker-listed files, templates must be XLSX/DOCX (else 422) |
+| `DELETE /api/packages/{id}` | 202; records `deletion_requested_at` only. The worker cleanup deletes the data asynchronously (see [architecture section 9](../../docs/architecture.md#9-data-residency-and-retention)); repeats keep the first request time; the package then refuses uploads, preparation and role changes (409) |
 | `PUT /api/catalog/uploads?filename=` | Admin only; streamed to `catalog/{uuid}/{filename}` |
 
 ## Package document state shared with workers
@@ -38,7 +39,7 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 - Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
   exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
   has no trigger or deployed worker yet.
-- Not in this issue: start-processing, status/retry/cancel, downloads, delete, chat.
+- Not in this issue: start-processing, status/retry/cancel, downloads, chat.
 
 ## Human-run preparation acceptance
 
@@ -50,3 +51,39 @@ and additionally gated by `ORC03_LIVE=1`. It never deploys or enables the worker
 See the [worker runbook](../../infra/modules/worker/README.md#runnable-orc-03-api-acceptance)
 for configuration, prerequisites, evidence limits and retention caveats. Live execution
 remains for a human or deployed environment; the harness's offline checks are not live acceptance.
+
+## Frontend (WEB-02)
+
+React + Vite + TypeScript single-page app in `src/webapp/frontend/` (hash routes, no UI library).
+Entra sign-in uses MSAL (authorization code + PKCE; no secret, no keys). The built app
+(`src/webapp/frontend/dist`) is served by the FastAPI app when it exists; `/api` always wins.
+Nothing is deployed by this slice (web hosting is INF-05).
+
+```powershell
+cd src\webapp\frontend
+npm ci
+npm run typecheck; npm test; npm run build
+npm run dev            # Vite on :5173, proxies /api to http://localhost:8000
+```
+
+Configuration is identifiers only, via Vite env (`.env.example`): `VITE_ENTRA_TENANT_ID`,
+`VITE_ENTRA_CLIENT_ID`, `VITE_API_SCOPE`, `VITE_ADMIN_ROLE`, `VITE_API_MODE` (`live` or `mock`),
+`VITE_MOCK_PENDING`. `VITE_API_MODE=mock` needs no backend or sign-in and uses synthetic data only.
+
+### Real vs mocked endpoints
+| Area | Endpoints | State |
+|---|---|---|
+| Real (WEB-01) | create/list/get package, streamed upload, prepare, preparation job status, set role, catalog upload | Called as documented above |
+| Mocked (WEB-03, #42) | start processing, latest processing job, retry, cancel, delete (asynchronous), outputs list and download | Synthetic, kept in `localStorage` so a reload behaves like returning later |
+| Mocked (ORC-02, #31) | chat stream and opening a citation's source file | Synthetic canned answers |
+
+While `VITE_MOCK_PENDING=true` (default) the app shows a banner saying so. The routes the real
+client will call once those issues land are **assumed** and listed in `src/api/pending.ts`;
+set `VITE_MOCK_PENDING=false` after aligning them. In mock mode a package whose name contains
+`[fail]` fails once at a step so Retry can be tried.
+
+Behaviour notes: the file table shows type, revision, flags and duplicates reported by the
+preparation worker; the "template to fill" toggle is disabled for non-XLSX/DOCX files (the API
+also answers 422) and read-only after a run starts. Status colours come from one TS mapping,
+checked against `STATUS_COLOURS` in `tests/unit/test_webapp_frontend.py`. Deletion is shown as
+requested/in progress and then completed, without promising immediate physical erasure.

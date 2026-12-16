@@ -31,6 +31,10 @@ resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2024-11-15' existing = {
   name: 'cosmos-${resourceToken}'
 }
 
+resource search 'Microsoft.Search/searchServices@2024-06-01-preview' existing = {
+  name: 'srch-${resourceToken}'
+}
+
 resource docIntel 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = {
   name: 'di-${resourceToken}'
 }
@@ -66,6 +70,7 @@ module worker 'modules/worker/main.bicep' = {
     storageQueueEndpoint: storage.properties.primaryEndpoints.queue
     storageBlobEndpoint: storage.properties.primaryEndpoints.blob
     cosmosEndpoint: cosmos.properties.documentEndpoint
+    searchEndpoint: 'https://${search.name}.search.windows.net'
     documentIntelligenceEndpoint: docIntel.properties.endpoint
     foundryProjectEndpoint: 'https://${foundry.name}.services.ai.azure.com/api/projects/${foundryProjectName}'
     classifierDeployment: classifierDeployment

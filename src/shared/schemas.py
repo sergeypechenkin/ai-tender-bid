@@ -122,6 +122,8 @@ class PreparedPackage(Package):
     preparation_status: Literal["none", "requested", "prepared", "failed"] = "none"
     preparation_job_id: str | None = None
     preparation_issues: list[PreparationIssue] = Field(default_factory=list)
+    # Manual deletion request: the web app only records it; the retention cleanup removes the data.
+    deletion_requested_at: datetime | None = None
 
 
 # --- Template field schema -----------------------------------------------------------------

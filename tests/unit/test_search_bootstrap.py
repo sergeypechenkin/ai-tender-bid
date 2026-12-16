@@ -14,6 +14,8 @@ PACKAGE_FIELDS = {
     "document_number",
     "revision",
     "page",
+    "locator",
+    "section",
     "line_item_keys",
     "content",
     "vector",

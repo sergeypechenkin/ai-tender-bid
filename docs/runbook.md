@@ -187,7 +187,9 @@ Admins upload catalog documents (PDF, DOCX, XLSX; admin role) through `PUT /api/
 This run is not yet wired to a trigger or deployed worker, and has not been run live (`tests/integration/test_catalog_live.py`, `CATALOG_LIVE=1`).
 
 ## 7. Change model deployments (Planned [INF-02], [INF-06])
-Deployment names and versions are Bicep parameters (reasoning, small, embeddings). To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+Deployment names and versions are Bicep parameters (reasoning, small, embeddings) loaded from `infra/model-deployments.json`. To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+
+**Available, human-run (INF-06):** `python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> --account-name <ais-token>` from a machine on the peered network (the account has public access disabled). It checks listing, `DataZoneStandard` SKU, quota, deployed model/version/capacity, structured output, image input and embeddings, and prints a content-free Markdown record for the issue. See the [INF-06 runbook](../infra/modules/foundry/README.md#inf-06-model-validation-runbook-human-run). No live result has been recorded yet, so the INF-06 acceptance criterion is open.
 
 Current issue follow-up status for #5/#10 is tracked in the [Foundry module runbook](../infra/modules/foundry/README.md#evidence-status-user-reported-not-independently-verified):
 - User-reported **human-identity** data-plane smoke evidence exists for structured output, vision input and embeddings.
@@ -199,5 +201,7 @@ Current issue follow-up status for #5/#10 is tracked in the [Foundry module runb
 - Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.
 - Logs contain IDs, counts, durations, tokens and cost only, never content.
 
-## 9. Retention
-Packages and outputs are scheduled for deletion after 30 days (Blob lifecycle, Cosmos TTL, background cleanup). Backups and soft-delete mean deletion is not instantaneous. **Planned [RET-01]**
+## 9. Retention (RET-01)
+Packages expire 30 days after creation (`TRA_RETENTION_DAYS`). Blob lifecycle (`packages/`, `outputs/`, daily run) and Cosmos TTL (retention plus one day, a backstop) do the bulk; the `package_cleanup` timer function (`TRA_CLEANUP_SCHEDULE`, default every 15 minutes) removes search entries, Durable orchestration history, blobs, `jobs`/`results` items and finally the package document for expired packages and for manual deletion requests (`DELETE /api/packages/{id}` records the request and returns 202). Deletion is asynchronous, not instant; Cosmos periodic backups (about 4-hourly, latest two kept), optional blob soft delete (not configured by the template), Search internal merges and log retention mean copies can outlive the request briefly. See [architecture section 9](architecture.md#9-data-residency-and-retention).
+
+Operate: failures are logged as `retention.package_failed` (ID and error type only) and fail the invocation; the next run retries. To pause cleanup, set the app setting `AzureWebJobs.package_cleanup.Disabled=true`. The live check is `tests/integration/test_retention_live.py` (`RETENTION_LIVE=1`, see the [worker runbook](../infra/modules/worker/README.md#retention-cleanup-ret-01)); it deletes every due package in the target environment, so use dev only.

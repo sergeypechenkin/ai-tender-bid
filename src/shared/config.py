@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     environment: str = "dev"
     region: str = DEFAULT_REGION
     retention_days: int = Field(default=DEFAULT_RETENTION_DAYS, gt=0)
+    # Must equal the Bicep `retentionDays` (Blob lifecycle, Cosmos TTL): the web app stamps
+    # `retention_until` with this value, and a larger one lets Cosmos TTL expire packages first.
+    # NCRONTAB (six fields). The cleanup also processes manual deletion requests, so it runs often.
+    cleanup_schedule: str = "0 */15 * * * *"
 
     # User-assigned managed identity client id; None lets DefaultAzureCredential choose.
     managed_identity_client_id: str | None = None
@@ -68,6 +72,12 @@ class Settings(BaseSettings):
     # Catalog ingestion (SUG-01) reads each blob fully into worker memory (2048 MiB), so larger
     # catalog files are reported as `file_too_large` instead of being read.
     catalog_max_file_bytes: int = Field(default=64 * 1024**2, gt=0)
+
+    # Search indexing (ING-03). `embedding_dimensions` must match the index vector field
+    # (tools/search_bootstrap, text-embedding-3-small = 1536).
+    index_chunk_max_chars: int = Field(default=2000, gt=0)
+    index_embedding_batch_size: int = Field(default=16, gt=0)
+    embedding_dimensions: int = Field(default=1536, gt=0)
 
     # Preparation holds uploads and expanded ZIP entries in worker memory (2048 MiB), so the
     # aggregate declared upload size and total expanded size are capped well below that.
