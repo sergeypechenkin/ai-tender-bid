@@ -24,7 +24,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
@@ -59,6 +59,7 @@ log = get_logger("tra.commercial.summary")
 _MARKER = re.compile(r"\b(VTA|VTC)\b")
 _MARKER_MEANING = {"VTA": "Manufacturer to advise", "VTC": "To be confirmed"}
 _PASSAGE_TAG = re.compile(r"</?\s*passage", re.IGNORECASE)
+_TOKEN = re.compile(r"[^\W\d_]+|\d+(?:[.,]\d+)*|[%$€£]")
 
 
 # --------------------------------------------------------------------------------------
@@ -73,6 +74,7 @@ class ExtractedItem(BaseModel):
     text: str
     value: str | None
     unit: str | None
+    qualifier: str | None
     commitment: bool
     passage_id: str
     quote: str
@@ -273,6 +275,24 @@ def verify_quote(quote: str, content: str) -> bool:
     return len(wanted) >= MIN_QUOTE_CHARS and wanted in _norm(content)
 
 
+def _tokens(text: str) -> set[str]:
+    return {t.casefold() for t in _TOKEN.findall(text)}
+
+
+def supported_by_quote(text: str, quote: str) -> bool:
+    """Every word, number and currency/percent sign of ``text`` occurs in ``quote``."""
+    return bool(text.strip()) and _tokens(text) <= _tokens(quote)
+
+
+def _in_quote(part: str | None, quote: str) -> bool:
+    return part is None or _norm(part).casefold() in _norm(quote).casefold()
+
+
+def _display(item: ExtractedItem) -> str:
+    """Display text of a single-valued term, built only from its verified parts."""
+    return " ".join(p for p in (_norm(item.value or ""), item.unit, item.qualifier) if p)
+
+
 def _has_location(page: int | None, locator: str | None) -> bool:
     return page is not None or bool(locator)
 
@@ -349,10 +369,10 @@ def _decision(item: SummaryItem) -> SummaryItem:
 
 
 def _dedupe(items: Sequence[SummaryItem]) -> list[SummaryItem]:
-    seen: set[tuple[str, str, str, int | None, str | None]] = set()
+    seen: set[tuple[str, str, str, int | None, str | None, str | None]] = set()
     unique: list[SummaryItem] = []
     for item in items:
-        key = (item.label, item.text, item.source_document, item.page, item.locator)
+        key = (item.label, item.text, item.source_document, item.page, item.locator, item.quote)
         if key not in seen:
             seen.add(key)
             unique.append(item)
@@ -482,11 +502,18 @@ class _Run:
             passage = by_id.get(item.passage_id)
             if passage is None or not verify_quote(item.quote, passage.content):
                 dropped += 1
-            elif group.scalar and not (item.value and _norm(item.value) in _norm(item.quote)):
-                # A single value must appear in its own quote, otherwise it cannot be traced.
-                dropped += 1
-            else:
+            elif group.scalar:
+                # A single-valued term is shown only as its verified parts (value, unit and
+                # qualifier such as the reference event), each of which must be in the quote.
+                parts = (item.value, item.unit, item.qualifier)
+                if item.value and all(_in_quote(part, item.quote) for part in parts):
+                    kept.append((item.model_copy(update={"text": _display(item)}), passage))
+                else:
+                    dropped += 1
+            elif supported_by_quote(item.text, item.quote):
                 kept.append((item, passage))
+            else:
+                dropped += 1
         if dropped:
             self.issues.append(SummaryIssue("item_unverified", dropped, group.key))
         return kept
@@ -561,6 +588,10 @@ class _Run:
         return items
 
 
+def _qualifier(item: ExtractedItem) -> str:
+    return _norm(item.qualifier or "").casefold()
+
+
 def _conflict_for(
     parameter: str, label: str, found: Sequence[tuple[ExtractedItem, Passage]], *, by_text: bool
 ) -> tuple[Conflict, Risk] | None:
@@ -582,6 +613,15 @@ def _conflict_for(
         for item, passage in found
     ]
     detected = detect_conflicts(observations)
+    if not detected and not by_text and len({_qualifier(i) for i, _ in found}) > 1:
+        # Same number, different reference event or condition: compare the complete term.
+        observations = [
+            replace(
+                o, value=_norm(f"{i.value} {i.unit or ''} {i.qualifier or '(none)'}"), unit=None
+            )
+            for o, (i, _) in zip(observations, found, strict=True)
+        ]
+        detected = detect_conflicts(observations)
     if not detected:
         return None
     first, passage = found[0]
@@ -673,6 +713,16 @@ async def build_tender_summary(
             if reported:
                 conflicts.append(reported[0])
                 risks.append(reported[1])
+                # Both candidates stay unresolved; each flagged one is still a decision.
+                for found_item, found_passage in found:
+                    if found_item.commitment:
+                        candidate = _item(
+                            found_item.label or group.label,
+                            found_item.text,
+                            found_passage,
+                            found_item.quote,
+                        )
+                        decisions.append(_decision(candidate))
                 continue
             if not found:
                 continue
