@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from math import isfinite
 from typing import Protocol
 
@@ -72,12 +72,20 @@ async def start_hello(body: bytes, client: DurableClient) -> None:
     log.info("worker.hello_started", **ids)
 
 
-async def start_preparation(body: bytes, client: DurableClient) -> None:
+async def start_preparation(
+    body: bytes,
+    client: DurableClient,
+    package_available: Callable[[str], Awaitable[bool]] | None = None,
+) -> None:
     try:
         message = _message(JobMessage.model_validate_json(body).model_dump())
     except ValueError:
         log.error("worker.message_rejected", error_type="InvalidJobMessage")
         raise ValueError("Invalid ID-only worker message") from None
+    # Retention purges Durable history, so a redelivered message must not restart a deleted package.
+    if package_available is not None and not await package_available(message.package_id):
+        log.info("worker.start_skipped", package_id=message.package_id, job_id=message.job_id)
+        return
     if (await client.get_status(message.job_id)).runtime_status is not None:
         return
     await client.start_new("preparation_orchestrator", message.job_id, _ids(message))

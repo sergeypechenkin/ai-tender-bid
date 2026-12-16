@@ -61,8 +61,12 @@ class RetentionBackends:
         return sorted(ids)
 
     async def purge_search(self, package_id: str) -> int:
-        """Delete index entries until a filtered query finds none (package_id is validated)."""
-        removed = 0
+        """Delete index entries; ``package_id`` is validated by the caller.
+
+        Deleted entries can stay query-visible briefly. When a query returns only IDs already
+        submitted, stop and let the next sweep finish instead of resubmitting them.
+        """
+        submitted: set[str] = set()
         for _ in range(_SEARCH_ROUNDS):
             try:
                 results = await self.search.search(
@@ -71,13 +75,16 @@ class RetentionBackends:
                     select=["id"],
                     top=_SEARCH_PAGE,
                 )
-                ids = [row["id"] async for row in results]
+                ids = {row["id"] async for row in results}
             except ResourceNotFoundError:
-                ids = []
+                ids = set()
             if not ids:
-                return removed
-            await self.search.delete_documents([{"id": value} for value in ids])
-            removed += len(ids)
+                return len(submitted)
+            fresh = ids - submitted
+            if not fresh:
+                raise DeletionPending("Search deletes are not yet visible")
+            await self.search.delete_documents([{"id": value} for value in sorted(fresh)])
+            submitted |= fresh
         raise DeletionPending("Search entries are still being removed")
 
     async def _delete_prefix(self, container: Any, prefix: str) -> int:
@@ -91,12 +98,12 @@ class RetentionBackends:
         return removed
 
     async def delete_blobs(self, package_id: str) -> int:
-        """Uploads and prepared files live under ``<id>/``; outputs under ``<kind>/<id>/``."""
+        """Uploads and prepared files live under ``<id>/``; outputs under ``<kind>/<id>/`` only.
+
+        Only exact ``<kind>/<package_id>/`` prefixes are removed, so a package whose ID equals an
+        output kind cannot delete other packages' blobs.
+        """
         removed = await self._delete_prefix(self.package_blobs, f"{package_id}/")
-        removed += await self._delete_prefix(self.output_blobs, f"{package_id}/")
-        removed += await self._delete_prefix(
-            self.output_blobs, f"{self.settings.extract_output_prefix}/{package_id}/"
-        )
         kinds = [
             item.name
             async for item in self.output_blobs.walk_blobs(delimiter="/")

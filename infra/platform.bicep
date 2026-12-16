@@ -166,6 +166,7 @@ module worker 'modules/worker/main.bicep' = {
     documentIntelligenceEndpoint: data.outputs.DOCUMENT_INTELLIGENCE_ENDPOINT
     foundryProjectEndpoint: foundry.outputs.projectEndpoint
     classifierDeployment: smallDeployment.name
+    retentionDays: retentionDays
     workerEgressSubnetId: corePrivate ? network!.outputs.workerEgressSubnetId : ''
     privateEndpointSubnetId: corePrivate ? network!.outputs.privateEndpointSubnetId : ''
     privateDnsZoneIds: corePrivate ? network!.outputs.backendPrivateDnsZoneIds : {}

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from azure.core.exceptions import ResourceNotFoundError
+from azure.cosmos.exceptions import CosmosResourceNotFoundError
 
 from src.functions.retention import (
     DeletionPending,
@@ -218,18 +219,101 @@ async def test_search_entries_are_removed_by_package_filter() -> None:
     assert search.filters == ["package_id eq 'p1'", "package_id eq 'p1'"]
 
 
-async def test_search_removal_that_does_not_take_effect_is_retried_later() -> None:
-    backend = _adapter(search=FakeSearch({"1": "p1"}, sticky=True))
+async def test_search_deletes_that_are_not_yet_visible_are_not_resubmitted() -> None:
+    search = FakeSearch({"1": "p1"}, sticky=True)
+    submitted: list[list[dict[str, str]]] = []
+    original = search.delete_documents
+
+    async def record(documents: list[dict[str, str]]) -> None:
+        submitted.append(documents)
+        await original(documents)
+
+    search.delete_documents = record  # type: ignore[method-assign]
     with pytest.raises(DeletionPending):
-        await backend.purge_search("p1")
+        await _adapter(search=search).purge_search("p1")
+    assert submitted == [[{"id": "1"}]]
 
 
 async def test_blobs_are_removed_from_uploads_prepared_and_every_output_kind() -> None:
     packages = FakeBlobContainer(["p1/uploads/a", "p1/prepared/b", "p2/uploads/c"])
-    outputs = FakeBlobContainer(
-        ["extracted/p1/f.json", "preparation/p1/j.json", "extracted/p2/f.json", "p1/other"]
-    )
+    outputs = FakeBlobContainer(["extracted/p1/f.json", "preparation/p1/j.json", "extracted/p2/f"])
     removed = await _adapter(package_blobs=packages, output_blobs=outputs).delete_blobs("p1")
-    assert removed == 5
+    assert removed == 4
     assert packages.names == ["p2/uploads/c"]
-    assert outputs.names == ["extracted/p2/f.json"]
+    assert outputs.names == ["extracted/p2/f"]
+
+
+async def test_package_id_equal_to_an_output_kind_deletes_only_its_own_blobs() -> None:
+    outputs = FakeBlobContainer(
+        ["preparation/preparation/j.json", "preparation/other/j.json", "extracted/other/f.json"]
+    )
+    packages = FakeBlobContainer(["preparation/uploads/a", "other/uploads/b"])
+    removed = await _adapter(package_blobs=packages, output_blobs=outputs).delete_blobs(
+        "preparation"
+    )
+    assert removed == 2
+    assert packages.names == ["other/uploads/b"]
+    assert outputs.names == ["preparation/other/j.json", "extracted/other/f.json"]
+
+
+class FakeContainer:
+    """Cosmos container keyed by (partition key, id); ``query_items`` is partition-scoped."""
+
+    def __init__(self, items: dict[tuple[str, str], dict[str, Any]]) -> None:
+        self.items = items
+        self.queried: list[str | None] = []
+
+    def query_items(self, query: str, partition_key: str | None = None) -> AsyncIterator[Any]:
+        self.queried.append(partition_key)
+
+        async def rows() -> AsyncIterator[Any]:
+            for (pk, _), item in list(self.items.items()):
+                if partition_key is None or pk == partition_key:
+                    yield item
+
+        return rows()
+
+    async def read_item(self, item: str, partition_key: str) -> dict[str, Any]:
+        try:
+            return self.items[(partition_key, item)]
+        except KeyError:
+            raise CosmosResourceNotFoundError(message="gone") from None  # type: ignore[no-untyped-call]
+
+    async def delete_item(self, item: str, partition_key: str) -> None:
+        try:
+            del self.items[(partition_key, item)]
+        except KeyError:
+            raise CosmosResourceNotFoundError(message="gone") from None  # type: ignore[no-untyped-call]
+
+
+async def test_job_ids_merge_jobs_with_the_preparation_job_without_duplicates() -> None:
+    jobs = FakeContainer(
+        {("p1", "j1"): {"id": "j1"}, ("p1", "j2"): {"id": "j2"}, ("p2", "jx"): {"id": "jx"}}
+    )
+    packages = FakeContainer({("p1", "p1"): {"id": "p1", "preparation_job_id": "j2"}})
+    backend = _adapter(jobs=jobs, packages=packages)
+    assert await backend.list_job_ids("p1") == ["j1", "j2"]
+    packages.items[("p1", "p1")]["preparation_job_id"] = "j3"
+    assert await backend.list_job_ids("p1") == ["j1", "j2", "j3"]
+    assert jobs.queried == ["p1", "p1"]
+
+
+async def test_job_ids_survive_a_missing_package_or_preparation_job() -> None:
+    jobs = FakeContainer({("p1", "j1"): {"id": "j1"}})
+    backend = _adapter(jobs=jobs, packages=FakeContainer({}))
+    assert await backend.list_job_ids("p1") == ["j1"]
+    backend = _adapter(jobs=jobs, packages=FakeContainer({("p1", "p1"): {"id": "p1"}}))
+    assert await backend.list_job_ids("p1") == ["j1"]
+
+
+async def test_records_and_package_are_deleted_per_partition_and_tolerate_missing() -> None:
+    jobs = FakeContainer({("p1", "j1"): {"id": "j1"}, ("p2", "j2"): {"id": "j2"}})
+    results = FakeContainer({("p1", "r1"): {"id": "r1"}, ("p1", "r2"): {"id": "r2"}})
+    packages = FakeContainer({("p1", "p1"): {"id": "p1"}, ("p2", "p2"): {"id": "p2"}})
+    backend = _adapter(jobs=jobs, results=results, packages=packages)
+    assert await backend.delete_records("p1") == 3
+    assert list(jobs.items) == [("p2", "j2")] and not results.items
+    await backend.delete_package("p1")
+    await backend.delete_package("p1")  # already gone
+    assert list(packages.items) == [("p2", "p2")]
+    assert await backend.delete_records("p1") == 0

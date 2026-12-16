@@ -37,6 +37,7 @@ from src.webapp.ports import (
     EtagConflict,
     JobQueue,
     JobRepository,
+    PackageGone,
     PackageRepository,
 )
 
@@ -140,6 +141,8 @@ async def _mutate(
             await _deps(request).packages.replace(package, etag)
         except EtagConflict:
             continue
+        except PackageGone:
+            raise HTTPException(404, "Package not found") from None
         return package
     raise HTTPException(409, "Package is being updated; retry")
 

@@ -33,7 +33,19 @@ app = df.DFApp()
 @app.queue_trigger(arg_name="message", queue_name=settings.job_queue, connection="PackageJobs")
 @app.durable_client_input(client_name="client")
 async def package_job_starter(message: func.QueueMessage, client: DurableClient) -> None:
-    await start_preparation(message.get_body(), client)
+    from azure.cosmos.exceptions import CosmosResourceNotFoundError
+
+    from src.functions.preparation_backends import PreparationBackends
+
+    async with PreparationBackends(settings) as backend:
+
+        async def package_available(package_id: str) -> bool:
+            try:
+                return (await backend.get_package(package_id)).deletion_requested_at is None
+            except CosmosResourceNotFoundError:
+                return False
+
+        await start_preparation(message.get_body(), client, package_available)
 
 
 @app.orchestration_trigger(context_name="context")

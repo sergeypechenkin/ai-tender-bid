@@ -26,7 +26,7 @@ from azure.storage.queue.aio import QueueClient
 from src.shared.config import Settings
 from src.shared.schemas import Job, JobMessage
 from src.webapp.models import PackageDocument
-from src.webapp.ports import AlreadyExists, EtagConflict
+from src.webapp.ports import AlreadyExists, EtagConflict, PackageGone
 
 
 def _require(value: str | None, name: str) -> str:
@@ -67,6 +67,8 @@ class CosmosPackages:
             )
         except CosmosAccessConditionFailedError:
             raise EtagConflict from None
+        except CosmosResourceNotFoundError:
+            raise PackageGone from None
 
     @staticmethod
     def _parse(item: dict[str, Any]) -> PackageDocument:

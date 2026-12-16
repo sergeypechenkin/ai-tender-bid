@@ -16,7 +16,7 @@ az bicep build --file infra/modules/data/fixtures/private.bicep --stdout
 |---|---|---|
 | `location`, `tags`, `resourceToken` | required | `resourceToken` 1-22 chars (storage name is `st<token>`). |
 | `networkMode` | `public` | `private`: public access off, private endpoints and DNS groups created. |
-| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time, run by Azure about daily) and Cosmos container `defaultTtl` (retention plus one grace day; the worker cleanup removes expired packages and their search entries and orchestration history first). |
+| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time, run by Azure about daily) and Cosmos container `defaultTtl` (retention plus one grace day; the worker cleanup removes expired packages and their search entries and orchestration history first). The web app's `TRA_RETENTION_DAYS` must carry the same value (platform.bicep passes it to the worker as `TRA_RETENTION_DAYS`; set it on the web host too): a larger app value would let Cosmos TTL expire packages before the cleanup selects them. |
 | `logAnalyticsWorkspaceId` | required | Diagnostics (content-safe categories only, see Diagnostics notes). |
 | `webPrincipalId`, `workerPrincipalId` | required | Principal IDs of `id-web-*` / `id-worker-*` from `identity.bicep`. |
 | `bootstrapPrincipalId` | empty | Optional; gets Search Service Contributor to run the index bootstrap. |

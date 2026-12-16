@@ -82,6 +82,7 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
     }.items():
         assert settings[setting] == f"[parameters('{parameter}')]"
     assert settings["AzureWebJobs.package_job_starter.Disabled"] == "true"
+    assert settings["TRA_RETENTION_DAYS"] == "[string(parameters('retentionDays'))]"
     assert (
         "Authentication=ManagedIdentity;ClientID="
         in settings["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"]

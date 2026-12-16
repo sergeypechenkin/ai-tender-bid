@@ -43,7 +43,7 @@ class NoInstances:
 async def test_expired_synthetic_package_is_removed_everywhere() -> None:
     async with RetentionBackends(Settings()) as backend:
         s = backend.settings
-        expired = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        expired = (datetime.now(UTC) + timedelta(days=1)).isoformat()
         await backend.packages.upsert_item(
             {"id": PACKAGE_ID, "retention_until": expired, "name": "synthetic"}
         )
@@ -87,7 +87,9 @@ async def test_expired_synthetic_package_is_removed_everywhere() -> None:
 
         backend.list_package_retention = only_synthetic  # type: ignore[method-assign]
         await wait_for_index({"ret01-chunk"})
-        summary = await run_cleanup(backend, NoInstances())
+        # The package is future-dated so the deployed timer ignores it while seeding; this run
+        # evaluates expiry two days ahead.
+        summary = await run_cleanup(backend, NoInstances(), datetime.now(UTC) + timedelta(days=2))
 
         assert PACKAGE_ID in summary.deleted and not summary.failed
         assert not [b async for b in backend.package_blobs.list_blobs(name_starts_with=PACKAGE_ID)]
