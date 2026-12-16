@@ -1,0 +1,66 @@
+import type { Job, PackageDoc, PackageFile } from "../api/types";
+
+/** Only XLSX and DOCX forms can be filled in the MVP (webapp instructions). */
+export const FILLABLE_EXTENSIONS = [".xlsx", ".docx"];
+
+export function isFillable(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  return FILLABLE_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let i = 0;
+  while (value >= 1024 && i < units.length - 1) {
+    value /= 1024;
+    i++;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+export function formatDate(iso: string): string {
+  return new Date(iso).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+export function formatCost(value: number | null): string {
+  return value === null ? "Not available yet" : `${value.toFixed(2)} USD (estimate)`;
+}
+
+export function stepLabel(step: string): string {
+  const text = step.replaceAll("_", " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+export function isJobActive(job: Job | null): boolean {
+  return job !== null && (job.status === "queued" || job.status === "running");
+}
+
+export function fileLabel(files: PackageFile[], id: string): string {
+  return files.find((f) => f.id === id)?.name ?? id;
+}
+
+export type PackageStage = "upload" | "preparing" | "prepare_failed" | "roles" | "processing";
+
+/** Which screen section a package is in; the job (if any) decides between roles and processing. */
+export function stageOf(pkg: PackageDoc, processing: Job | null): PackageStage {
+  switch (pkg.preparation_status) {
+    case "none":
+      return "upload";
+    case "requested":
+      return "preparing";
+    case "failed":
+      return "prepare_failed";
+    case "prepared":
+      return processing ? "processing" : "roles";
+  }
+}
+
+export function daysUntil(iso: string, now: number = Date.now()): number {
+  return Math.ceil((new Date(iso).getTime() - now) / 86_400_000);
+}

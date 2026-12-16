@@ -10,3 +10,8 @@ __pycache__/
 .pytest_cache/
 .azure/
 local.settings.json
+
+node_modules/
+src/webapp/frontend/dist/
+src/webapp/frontend/.env*
+!src/webapp/frontend/.env.example
