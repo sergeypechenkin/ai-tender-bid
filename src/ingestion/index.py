@@ -135,8 +135,13 @@ class AzureSearchChunkIndex:
         return [item["id"] async for item in results]
 
     async def delete(self, ids: Sequence[str]) -> None:
-        if ids:
-            await self._client.delete_documents(documents=[{"id": i} for i in ids])
+        for start in range(0, len(ids), UPLOAD_BATCH_SIZE):
+            results = await self._client.delete_documents(
+                documents=[{"id": i} for i in ids[start : start + UPLOAD_BATCH_SIZE]]
+            )
+            failed = sum(1 for r in results if not r.succeeded)
+            if failed:
+                raise RuntimeError(f"Search rejected {failed} document deletions")
 
     async def search(
         self, *, text: str, vector: list[float], filter: str, top: int
@@ -184,13 +189,16 @@ def chunk_id(package_id: str, file_id: str, ordinal: int) -> str:
 
 def _hard_split(line: str, max_chars: int) -> list[str]:
     pieces: list[str] = []
-    while len(line) > max_chars:
-        cut = line.rfind(" ", 1, max_chars + 1)
-        if cut <= 0:
-            cut = max_chars
-        pieces.append(line[:cut])
-        line = line[cut:].lstrip(" ")
-    pieces.append(line)
+    start = 0
+    while len(line) - start > max_chars:
+        cut = line.rfind(" ", start + 1, start + max_chars + 1)
+        if cut <= start:
+            cut = start + max_chars
+        pieces.append(line[start:cut])
+        start = cut
+        while start < len(line) and line[start] == " ":
+            start += 1
+    pieces.append(line[start:])
     return pieces
 
 
