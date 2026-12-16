@@ -60,7 +60,14 @@ export function livePendingApi(getToken: TokenSource): PendingApi {
           `${pkg(id)}/files/${enc(citation.file_id)}/content`,
         );
         const blob = await response.blob();
-        const url = URL.createObjectURL(blob);
+        // Never render package-supplied HTML/SVG in the app origin: only a PDF is shown inline,
+        // re-typed so the server's content type cannot choose the renderer; all else downloads.
+        if (blob.type.split(";")[0].trim().toLowerCase() !== "application/pdf") {
+          tab.close();
+          saveBlob(blob, citation.file_name);
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
         const anchor = citation.page !== null ? `#page=${citation.page}` : "";
         try {
           tab.location.href = url + anchor;

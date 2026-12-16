@@ -2,6 +2,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseRoute } from "./App";
+import { rolesOf } from "./auth";
+import { ApiContext } from "./context";
+import { PackageList } from "./components/PackageList";
 import type { PackageFile } from "./api/types";
 import { Dropzone } from "./components/Dropzone";
 import { FileTable } from "./components/FileTable";
@@ -127,7 +130,34 @@ describe("Dropzone", () => {
   });
 });
 
+describe("PackageList", () => {
+  it("creates only one package for repeated submits while a request is pending", async () => {
+    let release: (p: { id: string }) => void = () => undefined;
+    const createPackage = vi.fn(() => new Promise<{ id: string }>((r) => (release = r)));
+    const api = { listPackages: async () => [], createPackage } as never;
+    const onOpen = vi.fn();
+    render(
+      <ApiContext.Provider value={api}>
+        <PackageList deletions={[]} onDeletionState={vi.fn()} onOpen={onOpen} />
+      </ApiContext.Provider>,
+    );
+    fireEvent.change(screen.getByLabelText("New package name"), { target: { value: "Tender" } });
+    const form = screen.getByLabelText("New package name").closest("form") as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(createPackage).toHaveBeenCalledTimes(1);
+    release({ id: "p1" });
+    await waitFor(() => expect(onOpen).toHaveBeenCalledWith("p1"));
+  });
+});
+
 describe("helpers", () => {
+  it("reads roles from an access token payload and tolerates garbage", () => {
+    const payload = btoa(JSON.stringify({ roles: ["Catalog.Admin", 1] })).replace(/=+$/, "");
+    expect(rolesOf(`h.${payload}.s`)).toEqual(["Catalog.Admin"]);
+    expect(rolesOf("not-a-jwt")).toEqual([]);
+  });
+
   it("only XLSX and DOCX are fillable", () => {
     expect(isFillable("a.XLSX")).toBe(true);
     expect(isFillable("a.docx")).toBe(true);

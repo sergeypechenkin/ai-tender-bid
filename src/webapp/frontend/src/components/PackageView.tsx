@@ -42,6 +42,11 @@ export function PackageView({ id, onBack, onDeleteRequested }: Props) {
       {pkgPoll.error && !pkg && <p className="error" role="alert">{pkgPoll.error}</p>}
       {pkgPoll.loading && !pkg && <p>Loading...</p>}
       {error && <p className="error" role="alert">{error}</p>}
+      {pkgPoll.error && pkg && (
+        <p className="error" role="alert">
+          Could not refresh this package ({pkgPoll.error}); the information below may be out of date.
+        </p>
+      )}
       {pkg && (
         <>
           <header className="package-head">
@@ -54,15 +59,25 @@ export function PackageView({ id, onBack, onDeleteRequested }: Props) {
               </button>
             </p>
           </header>
-          <Stage pkg={pkg} refresh={pkgPoll.refresh} />
+          <Stage pkg={pkg} refresh={pkgPoll.refresh} stale={pkgPoll.error !== null} />
         </>
       )}
     </div>
   );
 }
 
-function Stage({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> }) {
-  if (pkg.preparation_status === "prepared") return <Prepared pkg={pkg} refresh={refresh} />;
+function Stage({
+  pkg,
+  refresh,
+  stale,
+}: {
+  pkg: PackageDoc;
+  refresh(): Promise<void>;
+  stale: boolean;
+}) {
+  if (pkg.preparation_status === "prepared") {
+    return <Prepared pkg={pkg} refresh={refresh} stale={stale} />;
+  }
   return <Upload pkg={pkg} refresh={refresh} />;
 }
 
@@ -125,9 +140,10 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
             ))}
           </ul>
         )}
+        {stage === "prepare_failed" && <PreparationJobStatus pkg={pkg} />}
         {preparing ? (
           <>
-            <Preparing pkg={pkg} />
+            <PreparationJobStatus pkg={pkg} />
             <p className="actions">
               <button type="button" disabled={busy} onClick={() => void prepare()}>
                 Retry preparation request
@@ -158,28 +174,47 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
   );
 }
 
-function Preparing({ pkg }: { pkg: PackageDoc }) {
+/** The preparation Job is the only source of the failure message when no issues were recorded. */
+function PreparationJobStatus({ pkg }: { pkg: PackageDoc }) {
   const api = useApi();
+  const requested = pkg.preparation_status === "requested";
   const job = usePolling<Job | null>(
     () => (pkg.preparation_job_id ? api.getJob(pkg.id, pkg.preparation_job_id) : Promise.resolve(null)),
-    () => true,
-    [pkg.id, pkg.preparation_job_id],
+    () => requested,
+    [pkg.id, pkg.preparation_job_id, pkg.preparation_status],
   );
   return (
-    <div role="status">
-      <p>
-        <strong>Preparing the package.</strong> You can close the browser and come back; the file
-        list appears here when preparation has finished.
-      </p>
-      <progress value={job.data?.progress_percent ?? 0} max={100} aria-label="Preparation progress" />
+    <div role={requested ? "status" : undefined}>
+      {requested && (
+        <>
+          <p>
+            <strong>Preparing the package.</strong> You can close the browser and come back; the file
+            list appears here when preparation has finished.
+          </p>
+          <progress value={job.data?.progress_percent ?? 0} max={100} aria-label="Preparation progress" />
+        </>
+      )}
+      {job.error && (
+        <p className="error" role="alert">
+          Could not load the preparation job: {job.error}
+        </p>
+      )}
       {job.data?.errors.map((e, i) => (
-        <p key={i} className="error">{e.message}</p>
+        <p key={i} className="error" role="alert">{e.message}</p>
       ))}
     </div>
   );
 }
 
-function Prepared({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> }) {
+function Prepared({
+  pkg,
+  refresh,
+  stale,
+}: {
+  pkg: PackageDoc;
+  refresh(): Promise<void>;
+  stale: boolean;
+}) {
   const api = useApi();
   const job = usePolling<Job | null>(() => api.getProcessingJob(pkg.id), (current) => current === null || isJobActive(current), [pkg.id]);
   const [busyFile, setBusyFile] = useState<string | null>(null);
@@ -222,20 +257,25 @@ function Prepared({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> 
           Mark the forms the Manufacturer should fill. Only XLSX and DOCX forms are supported; all
           other files are read as sources.
         </p>
-        <FileTable files={pkg.files} editable={!processing && !job.loading && !job.error && !busy && busyFile === null} busyFileId={busyFile} onToggle={(f, t) => void toggle(f, t)} />
+        <FileTable files={pkg.files} editable={!processing && !job.loading && !job.error && !busy && busyFile === null && !stale} busyFileId={busyFile} onToggle={(f, t) => void toggle(f, t)} />
         {error && <p className="error" role="alert">{error}</p>}
         <Issues pkg={pkg} />
       </section>
       <section aria-labelledby="start-title">
         <h3 id="start-title">3. Process</h3>
         {job.loading && !processing && <p>Loading...</p>}
-        {job.error && !processing && <p className="error" role="alert">{job.error}</p>}
+        {job.error && (
+          <p className="error" role="alert">
+            Could not refresh the processing status ({job.error});{" "}
+            {processing ? "the status below may be out of date." : "starting is disabled until it loads."}
+          </p>
+        )}
         {!job.loading && !processing && !job.error && (
           <p className="actions">
             <button
               type="button"
               className="primary"
-              disabled={busy || busyFile !== null}
+              disabled={busy || busyFile !== null || stale}
               onClick={() => void act(() => api.startProcessing(pkg.id))}
             >
               Start processing

@@ -28,15 +28,19 @@ export function PackageList({ deletions, onDeletionState, onOpen }: Props) {
   const list = usePolling<PackageDoc[]>(() => api.listPackages(), () => false, []);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
 
   async function create(e: FormEvent) {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || creating) return;
+    setCreating(true);
+    setError(null);
     try {
       const created = await api.createPackage(name);
       onOpen(created.id);
     } catch (err) {
       setError(messageOf(err));
+      setCreating(false);
     }
   }
 
@@ -52,7 +56,7 @@ export function PackageList({ deletions, onDeletionState, onOpen }: Props) {
           aria-label="New package name"
           maxLength={200}
         />
-        <button type="submit" className="primary" disabled={!name.trim()}>
+        <button type="submit" className="primary" disabled={!name.trim() || creating}>
           Create package
         </button>
       </form>

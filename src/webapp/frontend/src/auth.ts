@@ -8,6 +8,17 @@ export interface Session {
   signOut(): void;
 }
 
+/** Reads the `roles` claim without verifying the signature; the backend enforces access. */
+export function rolesOf(accessToken: string): string[] {
+  try {
+    const payload = accessToken.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const roles = (JSON.parse(atob(payload)) as { roles?: unknown }).roles;
+    return Array.isArray(roles) ? roles.filter((r): r is string => typeof r === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 /** Entra ID sign-in (authorisation-code flow with PKCE; no client secret exists or is needed). */
 export async function signIn(config: AppConfig): Promise<Session | null> {
   if (config.mode === "mock") {
@@ -38,19 +49,21 @@ export async function signIn(config: AppConfig): Promise<Session | null> {
     await msal.loginRedirect({ scopes: [config.apiScope] });
     return null;
   }
-  const roles = (account.idTokenClaims?.roles as string[] | undefined) ?? [];
+  const getToken = async (): Promise<string> => {
+    try {
+      return (await msal.acquireTokenSilent({ scopes: [config.apiScope], account })).accessToken;
+    } catch (e) {
+      if (!(e instanceof Error) || e.name !== "InteractionRequiredAuthError") throw e;
+      await msal.acquireTokenRedirect({ scopes: [config.apiScope], account });
+      return new Promise<string>(() => undefined);
+    }
+  };
+  // The backend checks the role in the API access token, so read it from there (UI hint only).
+  const isAdmin = rolesOf(await getToken()).includes(config.adminRole);
   return {
     userName: account.name ?? account.username,
-    isAdmin: roles.includes(config.adminRole),
-    async getToken() {
-      try {
-        return (await msal.acquireTokenSilent({ scopes: [config.apiScope], account })).accessToken;
-      } catch (e) {
-        if (!(e instanceof Error) || e.name !== "InteractionRequiredAuthError") throw e;
-        await msal.acquireTokenRedirect({ scopes: [config.apiScope], account });
-        return new Promise<string>(() => undefined);
-      }
-    },
+    isAdmin,
+    getToken,
     signOut() {
       void msal.logoutRedirect({ account });
     },
