@@ -74,7 +74,8 @@ _COMMITMENT = re.compile(
 )
 # Offered prices and charges are the Manufacturer's to decide, whatever the field type.
 _OFFER = re.compile(
-    r"\b(?:prices?|costs?|discounts?|fees?|charges?|rates?|lump\s*sum|eur|usd|gbp|nok|sek)\b",
+    r"\b(?:prices?|costs?|discounts?|fees?|charges?|lump\s*sum|eur|usd|gbp|nok|sek"
+    r"|(?:unit|day|daily|hourly|labou?r)\s+rates?)\b",
     re.IGNORECASE,
 )
 _NEGATION = re.compile(r"\b(?:no|not|none|neither|nor|without|excluded|cannot|never)\b", re.I)

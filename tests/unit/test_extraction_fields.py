@@ -354,6 +354,18 @@ def test_numeric_fragments_next_to_identifiers_fractions_and_groups_are_rejected
 
 
 def test_quote_boundaries_cover_punctuation_signs_and_groups() -> None:
+    assert value_in_quote("150", "| PSV-101 | 150 barg |", "barg")  # a tag tail is not a group
+    assert quote_in_text("150 barg", "| PSV-101 | 150 barg |")
+    assert not quote_in_text("250 kg", "Tags 1 250 kg")
+    assert value_in_quote("-15", "Minimum temperature (-15 degC)", "degC")
+    assert not value_in_quote("15", "Minimum temperature (-15 degC)")
+    assert not quote_in_text("15 degC", "Minimum temperature (-15 degC)")
+    assert quote_in_text("-15 degC", "Minimum temperature (-15 degC)")
+    assert value_in_quote("10", "Mass flow 10 kg", "kg")
+    assert not value_in_quote("10", "Mass flow 10 kg/h", "kg")
+    assert not value_in_quote("10", "Area 10 mm^2", "mm")
+    assert not value_in_quote("10", "Area 10 mm\u00b2", "mm")
+    assert value_in_quote("12", "| PSV-B | 12 barg |", "barg")
     assert not quote_in_text("Set pressure 15.", "Set pressure 15.5 barg")
     assert quote_in_text("Set pressure 15.", "Set pressure 15. Next sentence")
     assert not quote_in_text("5 barg", "Set pressure .5 barg")
@@ -695,6 +707,49 @@ def test_missing_unit_cannot_change_the_meaning_of_a_number() -> None:
         FILES,
     )
     assert mixed.status is Status.NOT_SPECIFIED
+
+
+def test_a_technical_rate_is_extractable_but_a_commercial_rate_is_not() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fb", "Relieving flow rate 500 kg. Unit rate 40 EUR", page=1)
+    }
+    flow = FieldDef(
+        field_id="flow",
+        label="Relieving flow rate",
+        location="T!9",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="kg",
+    )
+    quote = "Relieving flow rate 500 kg"
+    value, _ = decide(flow, ("flow", None), [finding("C1", quote, "500", unit="kg")], chunks, FILES)
+    assert value.status is Status.EXTRACTED and value.value == "500"
+    unit_rate = FieldDef(
+        field_id="r", label="Unit rate", location="T!10", expected_type=ExpectedType.NUMBER
+    )
+    offered, _ = decide(
+        unit_rate, ("r", None), [finding("C1", "Unit rate 40 EUR", "40", unit="EUR")], chunks, FILES
+    )
+    assert offered.status is Status.MANUFACTURER_DECISION and offered.value is None
+
+
+def test_a_row_value_is_not_taken_from_inside_a_longer_number() -> None:
+    cells = ContextChunk("C1", "fb", "| PSV-A | 112 barg |\n| PSV-B | 12 barg |", locator="table 1")
+    pressure = FieldDef(
+        field_id="p",
+        label="Set pressure",
+        location="T!11",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+        per_line_item=True,
+    )
+    good, _ = decide(
+        pressure, ("p", "PSV-B"), [finding("C1", "12 barg", "12")], {"C1": cells}, FILES
+    )
+    assert good.status is Status.EXTRACTED
+    bad, rejected = decide(
+        pressure, ("p", "PSV-A"), [finding("C1", "12 barg", "12")], {"C1": cells}, FILES
+    )
+    assert bad.status is Status.NOT_SPECIFIED and rejected == 1  # 12 barg is inside 112 barg
 
 
 def test_a_line_item_value_must_come_from_a_row_that_names_the_item() -> None:

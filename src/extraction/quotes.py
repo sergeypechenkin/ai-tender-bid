@@ -25,7 +25,7 @@ from src.extraction.units import AmbiguousNumberError, UnitError, parse_number, 
 MIN_QUOTE_CHARS: Final = 3
 _SEPARATORS = re.compile(r"[\s|]+")
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)*|\.\d+")
-_GROUP_LEFT = re.compile(r"\d $")
+_GROUP_LEFT = re.compile(r"(?<![\w.,/\-\u2212])\d{1,3} $")  # a standalone digit run, not a tag tail
 _GROUP_HEAD = re.compile(r"\d{3}(?!\d)")
 _GROUP_RIGHT = re.compile(r" \d{3}(?!\d)")
 _SIGNS: Final = "-+\u2212"
@@ -35,6 +35,11 @@ _RECORD_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 def normalise_text(text: str) -> str:
     text = unicodedata.normalize("NFC", text).replace("\\|", " ")
     return _SEPARATORS.sub(" ", text).strip()
+
+
+def _is_unary(before: str) -> bool:
+    """A sign after this character is a unary sign, not a range dash or subtraction."""
+    return not (before and (before.isalnum() or before in ")%]}"))
 
 
 def _edges_ok(hay: str, start: int, end: int) -> bool:
@@ -51,7 +56,7 @@ def _edges_ok(hay: str, start: int, end: int) -> bool:
                 before = hay[start - 2] if start >= 2 else ""
                 if before.isalpha():
                     return False  # identifier such as PSV-101
-                if (not before or before == " ") and (first.isdigit() or first == "."):
+                if _is_unary(before) and (first.isdigit() or first == "."):
                     return False  # would drop a unary sign
             if first.isdigit() and prev == " " and _GROUP_LEFT.search(hay[:start]):
                 if _GROUP_HEAD.match(hay, start):
@@ -110,7 +115,7 @@ def _numbers(text: str) -> list[tuple[int, int, Fraction | str]]:
         sign = ""
         if start > 0 and text[start - 1] in _SIGNS:
             before = text[start - 2] if start >= 2 else ""
-            if not before or before == " ":  # unary; a dash after a digit is a range separator
+            if _is_unary(before):  # a dash after a digit is a range separator
                 sign, start = ("-" if text[start - 1] in "-\u2212" else ""), start - 1
         if not _edges_ok(text, start, end):
             continue
@@ -136,8 +141,11 @@ def _unit_names(unit: str) -> set[str]:
 def _unit_follows(text: str, end: int, unit: str) -> bool:
     rest = text[end:].lstrip(" ").casefold()
     for name in _unit_names(unit):
-        if rest.startswith(name) and not rest[len(name) : len(name) + 1].isalnum():
-            return True
+        if rest.startswith(name):
+            nxt = rest[len(name) : len(name) + 1]
+            # A compound unit (kg/h, mm^2, mm²) is a different unit than its prefix.
+            if not nxt.isalnum() and nxt not in ("/", "^", "*", "\u00b7"):
+                return True
     return False
 
 
@@ -194,6 +202,6 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
     needle = normalise_text(quote)
     wanted = normalise_text(name).casefold()
     return any(
-        needle in normalise_text(r) and _bounded(wanted, normalise_text(r).casefold())
+        _bounded(needle, normalise_text(r)) and _bounded(wanted, normalise_text(r).casefold())
         for r in records
     )
