@@ -10,13 +10,17 @@ record (Markdown plus optional JSON) to paste into the issue:
 Tested capacity means the deployed capacity (K TPM) reached `Succeeded` and the calls were not
 throttled; listing and quota alone are not a capacity guarantee.
 
-Uses Entra ID only. The account is private (public access disabled), so run this from a machine on
-the peered network that resolves the private endpoint (a pre-flight DNS check reports this).
+Uses Entra ID only and no Azure CLI: it signs in with `DefaultAzureCredential` (on an Azure VM the
+VM's managed identity works; elsewhere `az login`) and discovers the subscription, resource group
+`rg-tender-dev` and the Foundry account unless you pass them. The account is private (public
+access disabled), so run this from a machine on the peered network that resolves the private
+endpoint (a pre-flight DNS check reports this).
 Output holds statuses, token counts and vector sizes only, never prompts or completions.
 
-Usage (from the repo root):
-    python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> \
-        --account-name <ais-...> [--also-check gpt-5.4-nano:2026-03-17:50] [--output <path>]
+Usage (from the repo root; needs `pip install azure-identity`):
+    python scripts/foundry/validate_models.py [--also-check gpt-5.4-nano:2026-03-17:50] \
+        [--output <path>]
+Override only if needed: --subscription-id, --resource-group, --account-name.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import base64
 import datetime
 import ipaddress
 import json
+import os
 import socket
 import sys
 import urllib.error
@@ -250,11 +255,62 @@ def run_data_plane(
         recorder.add(f"embeddings ({embeddings})", False, _failure(error))
 
 
+DEFAULT_RESOURCE_GROUP = "rg-tender-dev"
+
+
+def _arm_list(url: str, token: str) -> list[dict[str, Any]]:
+    """Read every page of an ARM list response (read-only)."""
+    items: list[dict[str, Any]] = []
+    next_url: str | None = url
+    while next_url:
+        page = smoke._request(next_url, token)
+        items.extend(page.get("value", []))
+        next_url = page.get("nextLink")
+    return items
+
+
+def discover_target(args: argparse.Namespace, token: str) -> list[str]:
+    """Fill in subscription, resource group and account name from the signed-in identity.
+
+    Returns problems; explicit arguments always win, discovery only fills what was omitted.
+    """
+    if not args.subscription_id:
+        subscriptions = [
+            s
+            for s in _arm_list(f"{smoke.ARM}/subscriptions?api-version=2022-12-01", token)
+            if s.get("state") == "Enabled"
+        ]
+        if len(subscriptions) != 1:
+            return [
+                f"found {len(subscriptions)} enabled subscriptions; pass --subscription-id "
+                "(or set AZURE_SUBSCRIPTION_ID)"
+            ]
+        args.subscription_id = subscriptions[0]["subscriptionId"]
+    if not args.account_name:
+        accounts = [
+            a
+            for a in _arm_list(
+                f"{smoke.ARM}/subscriptions/{args.subscription_id}/resourceGroups/"
+                f"{args.resource_group}/providers/Microsoft.CognitiveServices/accounts"
+                "?api-version=" + smoke.ARM_API,
+                token,
+            )
+            if a.get("kind") == "AIServices"
+        ]
+        if len(accounts) != 1:
+            return [
+                f"found {len(accounts)} AIServices accounts in {args.resource_group}; "
+                "pass --account-name"
+            ]
+        args.account_name = accounts[0]["name"]
+    return []
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--subscription-id", required=True)
-    parser.add_argument("--resource-group", required=True)
-    parser.add_argument("--account-name", required=True)
+    parser.add_argument("--subscription-id", default=os.environ.get("AZURE_SUBSCRIPTION_ID"))
+    parser.add_argument("--resource-group", default=DEFAULT_RESOURCE_GROUP)
+    parser.add_argument("--account-name", help="Foundry account; discovered if omitted")
     parser.add_argument("--location", choices=["swedencentral"], default="swedencentral")
     parser.add_argument("--network-mode", choices=["public", "private"], default="private")
     parser.add_argument("--default-policy", default="Microsoft.DefaultV2")
@@ -273,8 +329,19 @@ def main() -> int:
     try:
         from azure.identity import DefaultAzureCredential
     except ImportError:
-        print("azure-identity is required: install the project's Azure client dependencies.")
+        print("azure-identity is required: pip install azure-identity")
         return 2
+
+    credential = DefaultAzureCredential()
+    try:
+        discovery = discover_target(args, credential.get_token(smoke.ARM_SCOPE).token)
+    except Exception as error:  # noqa: BLE001 - credential and network errors vary
+        print(f"Could not sign in or discover the target: {_failure(error)}")
+        return 2
+    if discovery:
+        print("; ".join(discovery))
+        return 2
+    print(f"Target: subscription {args.subscription_id}, {args.resource_group}/{args.account_name}")
 
     candidates = load_candidates(args.config)
     recorder = Recorder()
@@ -293,15 +360,15 @@ def main() -> int:
 
     combinations: list[dict[str, Any]] = []
     try:
-        subscription = ["--subscription", args.subscription_id]
-        models = availability._az_json(
-            ["cognitiveservices", "model", "list", "-l", args.location, *subscription]
+        regional = (
+            f"{smoke.ARM}/subscriptions/{args.subscription_id}/providers/Microsoft.CognitiveServices"
+            f"/locations/{args.location}"
         )
-        usages = availability._az_json(
-            ["cognitiveservices", "usage", "list", "-l", args.location, *subscription]
-        )
-    except (OSError, SystemExit, availability.subprocess.CalledProcessError) as error:
-        recorder.add("model listing and quota", False, type(error).__name__)
+        arm_token = credential.get_token(smoke.ARM_SCOPE).token
+        models = _arm_list(f"{regional}/models?api-version={smoke.ARM_API}", arm_token)
+        usages = _arm_list(f"{regional}/usages?api-version={smoke.ARM_API}", arm_token)
+    except DATA_ERRORS as error:
+        recorder.add("model listing and quota", False, _failure(error))
         models, usages = [], []
     listings: dict[str, dict[str, Any]] = {}
     for role, item in candidates.items():
@@ -323,7 +390,6 @@ def main() -> int:
             "; ".join(extra["problems"]) or f"quota left {extra['quotaRemainingKTpm']}K TPM",
         )
 
-    credential = DefaultAzureCredential()
     identity: dict[str, Any] = {}
     try:
         arm_token = credential.get_token(smoke.ARM_SCOPE).token

@@ -360,3 +360,47 @@ def test_failed_data_zone_or_control_plane_blocks_inference() -> None:
     dns = {"step": "endpoint resolves to a private address", "status": "FAIL", "detail": ""}
     listing = {"step": "listing and quota (reasoning: m 1)", "status": "FAIL", "detail": ""}
     assert validation.blocking_failures([failed, dns, listing]) == [failed["step"], dns["step"]]
+
+
+def _args(**values: Any) -> Any:
+    import argparse
+
+    base = {"subscription_id": None, "resource_group": "rg-tender-dev", "account_name": None}
+    return argparse.Namespace(**{**base, **values})
+
+
+def test_discovery_fills_omitted_target_and_keeps_explicit_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_list(url: str, token: str) -> list[dict[str, Any]]:
+        if "/subscriptions?" in url:
+            return [
+                {"subscriptionId": "sub-1", "state": "Enabled"},
+                {"subscriptionId": "sub-2", "state": "Disabled"},
+            ]
+        return [{"name": "ais-x", "kind": "AIServices"}, {"name": "di-x", "kind": "FormRecognizer"}]
+
+    monkeypatch.setattr(validation, "_arm_list", fake_list)
+    discovered = _args()
+    assert validation.discover_target(discovered, "t") == []
+    assert (discovered.subscription_id, discovered.account_name) == ("sub-1", "ais-x")
+    explicit = _args(subscription_id="s", account_name="a")
+    assert validation.discover_target(explicit, "t") == []
+    assert (explicit.subscription_id, explicit.account_name) == ("s", "a")
+
+
+def test_discovery_reports_ambiguity_instead_of_guessing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        validation,
+        "_arm_list",
+        lambda url, token: [
+            {"subscriptionId": "a", "state": "Enabled"},
+            {"subscriptionId": "b", "state": "Enabled"},
+        ],
+    )
+    assert "2 enabled subscriptions" in validation.discover_target(_args(), "t")[0]
+    monkeypatch.setattr(validation, "_arm_list", lambda url, token: [])
+    problem = validation.discover_target(_args(subscription_id="s"), "t")[0]
+    assert "0 AIServices accounts" in problem
