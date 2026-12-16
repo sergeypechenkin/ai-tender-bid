@@ -1,0 +1,598 @@
+"""Field extraction with code-verified quotes (EXT-01).
+
+For each field group (a template section, split per line item for per-line-item fields) this
+retrieves package-scoped chunks, asks a model for structured findings and then decides every
+status in code:
+
+* ``extracted`` / ``vta`` / ``vtc`` / ``manufacturer_decision`` need a quote that occurs verbatim
+  in the chunk the finding cites (``quotes.quote_in_text``); a numeric value must also appear in
+  its quote. A finding that fails verification is dropped, never kept as ``extracted``.
+* Findings that disagree across documents or revisions become a ``conflict`` through
+  ``conflicts.detect_conflicts``; nothing is resolved here.
+* Fields without a verified finding are ``not_specified``. Profile and catalog values are filled
+  by later steps from those; this module never produces ``profile`` or ``suggested``.
+* A ``VTA``/``VTC`` marker already in the Contractor's template is kept as is.
+
+The model is reached through the injectable ``FieldExtractor`` so tests use fakes. Document
+content, prompts and completions are never logged.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import time
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Final, Literal, Protocol
+
+from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
+from src.extraction.quotes import quote_in_text, value_in_quote
+from src.ingestion.index import ChunkIndex, Embedder, search_package
+from src.shared.config import Settings
+from src.shared.safe_logging import get_logger
+from src.shared.schemas import (
+    ExpectedType,
+    FieldDef,
+    FieldSchema,
+    FieldValue,
+    LineItem,
+    PackageFile,
+    Status,
+    TokenUsage,
+)
+from src.templates.docx_parser import DocxFormParse
+from src.templates.xlsx_parser import ParsedXlsxTemplate, parse_location
+
+PROMPT_PATH: Final = Path(__file__).resolve().parent.parent / "prompts" / "field_extraction.md"
+MAX_FIELDS_PER_CALL: Final = 12
+RETRIEVAL_TOP: Final = 4  # hits per field
+MAX_CONTEXT_CHUNKS: Final = 12
+MAX_NOTE_LOOKUPS: Final = 4
+NOTE_LOOKUP_TOP: Final = 10
+MAX_QUERY_CHARS: Final = 400
+MARKERS: Final = frozenset({"VTA", "VTC"})
+DECISION_VALUE: Final = "manufacturer_decision"
+
+_NOTE_REF = re.compile(r"\bnotes?\s+(\d+[A-Za-z]?)\b", re.IGNORECASE)
+_NOTE_DEF = re.compile(r"^[\s|*#>-]*notes?\s+(\d+[A-Za-z]?)\s*[:.)|\u2013\u2014-]", re.I | re.M)
+
+log = get_logger("tra.extraction.fields")
+
+FieldKey = tuple[str, str | None]  # (field_id, line_item_key)
+
+
+class ModelOutputError(ValueError):
+    """The model's structured output did not match the schema; the activity can be retried."""
+
+
+# --- structured output (JSON Schema is generated from these models) -------------------------
+
+
+class Finding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: Literal["extracted", "vta", "vtc", "manufacturer_decision"]
+    value: str | None
+    unit: str | None
+    source_ref: str
+    quote: str
+
+
+class FieldResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: str
+    findings: list[Finding]
+
+
+class GroupResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    results: list[FieldResult]
+
+
+# --- model interface ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    text: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class FieldExtractor(Protocol):
+    deployment: str
+
+    async def complete(self, *, instructions: str, payload: str) -> ModelReply: ...
+
+
+class FoundryFieldExtractor:
+    """Structured-output chat call through the Foundry project client (managed identity)."""
+
+    def __init__(self, project_client: Any, deployment: str) -> None:
+        self._project = project_client
+        self.deployment = deployment
+
+    async def complete(self, *, instructions: str, payload: str) -> ModelReply:
+        schema = GroupResult.model_json_schema()
+        async with self._project.get_openai_client() as openai:
+            response = await openai.chat.completions.create(
+                model=self.deployment,
+                messages=[
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": payload},
+                ],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {"name": "GroupResult", "schema": schema, "strict": True},
+                },
+            )
+        usage = response.usage
+        return ModelReply(
+            response.choices[0].message.content or "",
+            int(getattr(usage, "prompt_tokens", 0) or 0),
+            int(getattr(usage, "completion_tokens", 0) or 0),
+        )
+
+
+@dataclass(frozen=True)
+class Prompt:
+    version: int
+    text: str
+
+
+@lru_cache
+def load_prompt() -> Prompt:
+    first, _, body = PROMPT_PATH.read_text(encoding="utf-8").partition("\n")
+    match = re.fullmatch(r"version:\s*(\d+)", first.strip())
+    if match is None:
+        raise ValueError("Prompt file has no version header")
+    return Prompt(int(match.group(1)), body.strip())
+
+
+# --- groups and retrieval -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FieldGroup:
+    section_id: str | None
+    fields: tuple[FieldDef, ...]
+    line_item: LineItem | None = None
+
+    def key(self, field_def: FieldDef) -> FieldKey:
+        return (field_def.field_id, self.line_item.key if self.line_item else None)
+
+
+@dataclass(frozen=True)
+class ContextChunk:
+    ref: str
+    file_id: str
+    content: str
+    page: int | None = None
+    locator: str | None = None
+
+
+@dataclass
+class FieldExtractionOutcome:
+    values: list[FieldValue] = field(default_factory=list)
+    token_usage: list[TokenUsage] = field(default_factory=list)
+    rejected_findings: int = 0  # proposed by the model but not verifiable; dropped
+    ignored_results: int = 0  # for fields that were not requested
+    duration_seconds: float = 0.0
+
+    def merge(self, other: FieldExtractionOutcome) -> None:
+        self.values.extend(other.values)
+        self.token_usage.extend(other.token_usage)
+        self.rejected_findings += other.rejected_findings
+        self.ignored_results += other.ignored_results
+        self.duration_seconds += other.duration_seconds
+
+
+def schema_keys(schema: FieldSchema) -> list[FieldKey]:
+    """Every (field, line item) slot the schema asks for, in schema order."""
+    keys: list[FieldKey] = []
+    for f in schema.fields:
+        if f.per_line_item:
+            keys.extend((f.field_id, item.key) for item in schema.line_items)
+        else:
+            keys.append((f.field_id, None))
+    return keys
+
+
+def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[FieldGroup]:
+    """Section groups, split per line item for per-line-item fields and into model-sized batches."""
+    section_order: list[str | None] = [s.section_id for s in schema.sections]
+    by_section: dict[str | None, list[FieldDef]] = {}
+    for f in schema.fields:
+        by_section.setdefault(f.section_id, []).append(f)
+    ordered = [s for s in section_order if s in by_section]
+    ordered += [s for s in by_section if s not in section_order]
+
+    groups: list[FieldGroup] = []
+
+    def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
+        key = item.key if item else None
+        wanted = [f for f in fields if (f.field_id, key) not in skip]
+        for start in range(0, len(wanted), MAX_FIELDS_PER_CALL):
+            batch = tuple(wanted[start : start + MAX_FIELDS_PER_CALL])
+            groups.append(FieldGroup(section, batch, item))
+
+    for section in ordered:
+        fields = by_section[section]
+        add(section, [f for f in fields if not f.per_line_item], None)
+        for item in schema.line_items:
+            add(section, [f for f in fields if f.per_line_item], item)
+    return groups
+
+
+def _query(group: FieldGroup, field_def: FieldDef) -> str:
+    parts = [field_def.label, *field_def.synonyms]
+    if group.line_item is not None:
+        parts.insert(0, group.line_item.label)
+    return " ".join(parts)[:MAX_QUERY_CHARS]
+
+
+def _refs(text: str) -> set[str]:
+    return {m.upper() for m in _NOTE_REF.findall(text)}
+
+
+def _defs(text: str) -> set[str]:
+    return {m.upper() for m in _NOTE_DEF.findall(text)}
+
+
+def _round_robin(ranked: Sequence[Sequence[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
+    chosen: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for rank in range(max((len(r) for r in ranked), default=0)):
+        for hits in ranked:
+            if rank < len(hits) and hits[rank]["id"] not in seen and len(chosen) < limit:
+                seen.add(hits[rank]["id"])
+                chosen.append(hits[rank])
+    return chosen
+
+
+async def retrieve_context(
+    group: FieldGroup,
+    *,
+    package_id: str,
+    files: Mapping[str, PackageFile],
+    index: ChunkIndex,
+    embedder: Embedder,
+    settings: Settings,
+) -> tuple[list[ContextChunk], int]:
+    """Relevant chunks for a group plus the notes they refer to; also the embedding tokens used."""
+    tokens = 0
+
+    async def search(query: str, top: int) -> list[dict[str, Any]]:
+        nonlocal tokens
+        result = await search_package(
+            index=index,
+            embedder=embedder,
+            settings=settings,
+            package_id=package_id,
+            query=query,
+            top=top,
+        )
+        tokens += result.input_tokens
+        return [h for h in result.hits if h.get("file_id") in files and h.get("content")]
+
+    ranked = [await search(_query(group, f), RETRIEVAL_TOP) for f in group.fields]
+    hits = _round_robin(ranked, MAX_CONTEXT_CHUNKS)
+
+    # One hop: notes referenced from the retrieved text, defined in the same document.
+    defined = {(h["file_id"], ref) for h in hits for ref in _defs(h["content"])}
+    wanted = sorted(
+        {(h["file_id"], ref) for h in hits for ref in _refs(h["content"])} - defined,
+        key=lambda pair: (str(pair[0]), pair[1]),
+    )
+    present = {h["id"] for h in hits}
+    for file_id, ref in wanted[:MAX_NOTE_LOOKUPS]:
+        for hit in await search(f"Note {ref}", NOTE_LOOKUP_TOP):
+            if (
+                hit["file_id"] == file_id
+                and hit["id"] not in present
+                and ref in _defs(hit["content"])
+            ):
+                present.add(hit["id"])
+                hits.append(hit)
+
+    chunks = [
+        ContextChunk(f"C{i}", h["file_id"], h["content"], h.get("page"), h.get("locator"))
+        for i, h in enumerate(hits, 1)
+    ]
+    return chunks, tokens
+
+
+def build_payload(
+    group: FieldGroup, chunks: Sequence[ContextChunk], files: Mapping[str, PackageFile]
+) -> str:
+    item = group.line_item
+    return json.dumps(
+        {
+            "fields": [
+                {
+                    "field_id": f.field_id,
+                    "label": f.label,
+                    "expected_type": f.expected_type.value,
+                    "unit_hint": f.unit_hint,
+                    "synonyms": f.synonyms,
+                }
+                for f in group.fields
+            ],
+            "line_item": {"key": item.key, "label": item.label} if item else None,
+            "context": [
+                {
+                    "ref": c.ref,
+                    "document": files[c.file_id].name,
+                    "revision": files[c.file_id].revision,
+                    "page": c.page,
+                    "locator": c.locator,
+                    "text": c.content,
+                }
+                for c in chunks
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
+# --- verification and status decisions ------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Verified:
+    finding: Finding
+    chunk: ContextChunk
+    file: PackageFile
+    value: str | None
+
+
+def _verify(
+    finding: Finding,
+    field_def: FieldDef,
+    chunks: Mapping[str, ContextChunk],
+    files: Mapping[str, PackageFile],
+) -> _Verified | None:
+    chunk = chunks.get(finding.source_ref)
+    if chunk is None or (chunk.page is None and not chunk.locator):
+        return None
+    if not quote_in_text(finding.quote, chunk.content):
+        return None
+    value: str | None
+    if finding.outcome == "extracted":
+        value = (finding.value or "").strip()
+        if not value:
+            return None
+        if field_def.expected_type is ExpectedType.NUMBER and not value_in_quote(
+            value, finding.quote
+        ):
+            return None
+    elif finding.outcome in ("vta", "vtc"):
+        value = finding.outcome.upper()
+    else:
+        value = None
+    return _Verified(finding, chunk, files[chunk.file_id], value)
+
+
+def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
+    return FieldValue(
+        field_id=key[0], line_item_key=key[1], status=Status.NOT_SPECIFIED, notes=notes
+    )
+
+
+def _observation(field_def: FieldDef, key: FieldKey, v: _Verified) -> Observation:
+    return Observation(
+        parameter=field_def.field_id,
+        label=field_def.label,
+        value=v.value if v.value is not None else DECISION_VALUE,
+        unit=v.finding.unit if v.finding.outcome == "extracted" else None,
+        source_document=v.file.name,
+        line_item_key=key[1],
+        page=v.chunk.page,
+        locator=v.chunk.locator,
+        quote=v.finding.quote.strip(),
+        revision=v.file.revision,
+        revision_status=v.file.revision_status,
+        document_number=v.file.document_number,
+    )
+
+
+def decide(
+    field_def: FieldDef,
+    key: FieldKey,
+    findings: Sequence[Finding],
+    chunks: Mapping[str, ContextChunk],
+    files: Mapping[str, PackageFile],
+) -> tuple[FieldValue, int]:
+    """The final value for one field and line item, and how many findings were rejected."""
+    verified = [v for f in findings if (v := _verify(f, field_def, chunks, files)) is not None]
+    rejected = len(findings) - len(verified)
+    note = f"{rejected} proposed finding(s) dropped: quote not verified." if rejected else None
+    if not verified:
+        return _not_specified(key, note), rejected
+
+    conflicts = detect_conflicts([_observation(field_def, key, v) for v in verified])
+    if conflicts:
+        return to_field_value(conflicts[0]), rejected
+
+    # Same value everywhere: cite the latest revision (by label); no value is being chosen.
+    first = max(verified, key=lambda v: (len(v.file.revision or ""), v.file.revision or ""))
+    outcome = first.finding.outcome
+    notes = [
+        n for n in (note, f"Stated in {len(verified)} places." if len(verified) > 1 else None) if n
+    ]
+    if outcome == "manufacturer_decision":
+        notes.insert(0, "Requires a Manufacturer decision; nothing is accepted on its behalf.")
+    status = Status(outcome)
+    return (
+        FieldValue(
+            field_id=key[0],
+            line_item_key=key[1],
+            value=first.value,
+            unit=first.finding.unit if outcome == "extracted" else None,
+            status=status,
+            source_document=first.file.name,
+            page=first.chunk.page,
+            locator=first.chunk.locator,
+            quote=first.finding.quote.strip(),
+            quote_verified=True,
+            notes=" ".join(notes) or None,
+        ),
+        rejected,
+    )
+
+
+def docx_markers(parse: DocxFormParse) -> dict[FieldKey, str]:
+    """``VTA``/``VTC`` texts found in a DOCX form's fill positions."""
+    found: dict[FieldKey, str] = {}
+    for marker in parse.markers:
+        word = marker.text.strip().split(maxsplit=1)[0].upper() if marker.text.strip() else ""
+        if word in MARKERS:
+            found[(marker.field_id, None)] = word
+    return found
+
+
+def xlsx_markers(parsed: ParsedXlsxTemplate, template: bytes) -> dict[FieldKey, str]:
+    """``VTA``/``VTC`` texts found in an XLSX template's fill cells."""
+    workbook = load_workbook(io.BytesIO(template), read_only=False)
+    found: dict[FieldKey, str] = {}
+    for f in parsed.schema.fields:
+        sheet, c1, r1, c2, r2 = parse_location(f.location)
+        cells: dict[str | None, tuple[int, int]] = {}
+        if f.per_line_item:
+            for slot_key, ref in parsed.slots.get(f.field_id, {}).items():
+                cells[slot_key] = coordinate_to_tuple(ref)
+        elif (c1, r1) == (c2, r2):
+            cells[None] = (r1, c1)
+        for item_key, (row, col) in cells.items():
+            text = workbook[sheet].cell(row, col).value
+            if isinstance(text, str) and text.strip().upper() in MARKERS:
+                found[(f.field_id, item_key)] = text.strip().upper()
+    return found
+
+
+def marker_value(key: FieldKey, marker: str) -> FieldValue:
+    text = marker.strip().upper()
+    if text not in MARKERS:
+        raise ValueError("Unsupported template marker")
+    return FieldValue(
+        field_id=key[0],
+        line_item_key=key[1],
+        value=text,
+        status=Status(text.lower()),
+        notes="Original template marker preserved.",
+    )
+
+
+# --- activity bodies ------------------------------------------------------------------------
+
+
+async def extract_group(
+    group: FieldGroup,
+    *,
+    package_id: str,
+    files: Mapping[str, PackageFile],
+    index: ChunkIndex,
+    embedder: Embedder,
+    model: FieldExtractor,
+    settings: Settings,
+) -> FieldExtractionOutcome:
+    """Extract one group; safe to re-run (activity body). ``ModelOutputError`` on bad output."""
+    started = time.monotonic()
+    outcome = FieldExtractionOutcome()
+    chunks, embedding_tokens = await retrieve_context(
+        group, package_id=package_id, files=files, index=index, embedder=embedder, settings=settings
+    )
+    if embedding_tokens:
+        outcome.token_usage.append(
+            TokenUsage(
+                deployment=settings.embeddings_deployment,
+                input_tokens=embedding_tokens,
+                output_tokens=0,
+            )
+        )
+
+    findings: dict[str, list[Finding]] = {f.field_id: [] for f in group.fields}
+    if chunks:
+        prompt = load_prompt()
+        reply = await model.complete(
+            instructions=prompt.text, payload=build_payload(group, chunks, files)
+        )
+        outcome.token_usage.append(
+            TokenUsage(
+                deployment=model.deployment,
+                prompt_version=str(prompt.version),
+                input_tokens=reply.input_tokens,
+                output_tokens=reply.output_tokens,
+            )
+        )
+        try:
+            parsed = GroupResult.model_validate_json(reply.text)
+        except ValidationError:
+            raise ModelOutputError("Model output did not match the schema") from None
+        for result in parsed.results:
+            if result.field_id in findings:
+                findings[result.field_id].extend(result.findings)
+            else:
+                outcome.ignored_results += 1
+
+    by_ref = {c.ref: c for c in chunks}
+    for f in group.fields:
+        value, rejected = decide(f, group.key(f), findings[f.field_id], by_ref, files)
+        outcome.values.append(value)
+        outcome.rejected_findings += rejected
+    outcome.duration_seconds = time.monotonic() - started
+    log.info(
+        "extraction.group_done",
+        package_id=package_id,
+        count=len(group.fields),
+        input_tokens=sum(u.input_tokens for u in outcome.token_usage),
+        duration_ms=int(outcome.duration_seconds * 1000),
+    )
+    return outcome
+
+
+async def extract_fields(
+    schema: FieldSchema,
+    *,
+    package_id: str,
+    files: Sequence[PackageFile],
+    index: ChunkIndex,
+    embedder: Embedder,
+    model: FieldExtractor,
+    settings: Settings,
+    markers: Mapping[FieldKey, str] | None = None,
+) -> FieldExtractionOutcome:
+    """Values for every field and line item of one template, in schema order.
+
+    ``markers`` are the ``VTA``/``VTC`` texts already present in the template; those slots are
+    kept as written and are not sent to the model.
+    """
+    wanted = schema_keys(schema)
+    kept = {key: marker_value(key, text) for key, text in (markers or {}).items() if key in wanted}
+    by_id = {f.id: f for f in files}
+    outcome = FieldExtractionOutcome()
+    for group in build_groups(schema, kept):
+        outcome.merge(
+            await extract_group(
+                group,
+                package_id=package_id,
+                files=by_id,
+                index=index,
+                embedder=embedder,
+                model=model,
+                settings=settings,
+            )
+        )
+    produced = {(v.field_id, v.line_item_key): v for v in [*outcome.values, *kept.values()]}
+    outcome.values = [produced[key] for key in wanted if key in produced]
+    return outcome
