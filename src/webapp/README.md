@@ -36,8 +36,9 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 ## Known prerequisites not met by merged infra
 - The grants above need a reviewed deployment before these endpoints work in an environment.
 - Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
-- Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing is
-  not implemented.
+- Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
+  exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
+  has no trigger or deployed worker yet.
 - Not in this issue: start-processing, status/retry/cancel, downloads, chat.
 
 ## Human-run preparation acceptance

@@ -21,6 +21,10 @@ PACKAGE_FIELDS = {
     "vector",
 }
 CATALOG_FIELDS = {
+    "source_document",
+    "source_hash",
+    "chunk_count",
+    "locator",
     "product_line",
     "model",
     "materials",

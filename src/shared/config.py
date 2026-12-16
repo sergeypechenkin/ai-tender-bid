@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     extract_vision_max_pages: int = Field(default=20, ge=0)
     extract_output_prefix: str = "extracted"
 
+    # Catalog ingestion (SUG-01) reads each blob fully into worker memory (2048 MiB), so larger
+    # catalog files are reported as `file_too_large` instead of being read.
+    catalog_max_file_bytes: int = Field(default=64 * 1024**2, gt=0)
+
     # Search indexing (ING-03). `embedding_dimensions` must match the index vector field
     # (tools/search_bootstrap, text-embedding-3-small = 1536).
     index_chunk_max_chars: int = Field(default=2000, gt=0)

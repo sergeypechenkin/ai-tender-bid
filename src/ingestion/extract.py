@@ -434,6 +434,39 @@ async def extract_paginated(
     return blocks
 
 
+async def extract_blocks(
+    file_id: str,
+    data: bytes,
+    ext: str,
+    layout: LayoutAnalyzer,
+    vision: PageTranscriber | None,
+    settings: Settings,
+    usage: Usage,
+    issues: list[ExtractionIssue],
+) -> list[Block]:
+    """Extract ordered blocks for one file by extension; gaps are appended to ``issues``."""
+    if ext in LAYOUT_EXTS:
+        blocks = await extract_paginated(data, ext, layout, vision, settings, usage, issues)
+    elif ext in (".docx", ".xlsx") or ext in TEXT_EXTS:
+        try:
+            blocks = (
+                extract_docx(data)
+                if ext == ".docx"
+                else extract_xlsx(data, issues)
+                if ext == ".xlsx"
+                else extract_text(data)
+            )
+        except Exception as exc:  # noqa: BLE001 - parser errors vary; never log their text
+            log.warning("extract.unreadable", file_id=file_id, error_type=type(exc).__name__)
+            blocks = []
+            issues.append(ExtractionIssue("file_unreadable", "File could not be parsed"))
+    else:
+        raise ValueError("Unsupported file type for extraction")
+    if not blocks and not issues:
+        issues.append(ExtractionIssue("no_content", "No text content was found"))
+    return blocks
+
+
 def build_document(
     package_id: str,
     file: PackageFile,
@@ -529,25 +562,7 @@ async def extract_file(
     ext = PurePosixPath(file.name).suffix.lower()
     usage = Usage()
     issues: list[ExtractionIssue] = []
-    if ext in LAYOUT_EXTS:
-        blocks = await extract_paginated(data, ext, layout, vision, settings, usage, issues)
-    elif ext in (".docx", ".xlsx") or ext in TEXT_EXTS:
-        try:
-            blocks = (
-                extract_docx(data)
-                if ext == ".docx"
-                else extract_xlsx(data, issues)
-                if ext == ".xlsx"
-                else extract_text(data)
-            )
-        except Exception as exc:  # noqa: BLE001 - parser errors vary; never log their text
-            log.warning("extract.unreadable", file_id=file.id, error_type=type(exc).__name__)
-            blocks = []
-            issues.append(ExtractionIssue("file_unreadable", "File could not be parsed"))
-    else:
-        raise ValueError("Unsupported file type for extraction")
-    if not blocks and not issues:
-        issues.append(ExtractionIssue("no_content", "No text content was found"))
+    blocks = await extract_blocks(file.id, data, ext, layout, vision, settings, usage, issues)
 
     document = build_document(package_id, file, blocks, issues)
     duration_seconds = time.monotonic() - started

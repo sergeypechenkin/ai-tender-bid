@@ -179,8 +179,12 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
 - When a real profile exists, an operator places it in an access-controlled Blob container using their own Entra identity and RBAC, and sets only the blob identifier in configuration. The app reads it with managed identity. Never commit it or put its contents in app settings.
 - Schema: `docs/architecture.md` §8 and `config/manufacturer_profile.example.yaml`. **Planned [FND-02]**
 
-## 6. Catalog refresh (Planned [SUG-01], [WEB-02])
-Admins upload catalog documents (admin role); a background job re-indexes into `catalog-chunks`. Catalog values appear only as `suggested`, with a catalog reference. Document the exact steps when SUG-01 is validated.
+## 6. Catalog refresh (SUG-01 ingestion available; [WEB-02] admin operations planned)
+Admins upload catalog documents (PDF, DOCX, XLSX; admin role) through `PUT /api/catalog/uploads`. A background run then mirrors the `catalog` container into `catalog-chunks`; see [Catalog ingestion](ingestion.md#catalog-ingestion-sug-01). Catalog values appear only as `suggested`, with a catalog reference. Steps:
+1. Upload the catalog files (synthetic only in `dev`).
+2. Run `python -m src.suggestions.catalog` from the VNet-integrated worker or a VNet-connected host with Entra credentials (`TRA_*` endpoint settings, same RBAC as the worker). It prints counts only.
+3. Re-running is safe; to remove a document, delete its blob from the `catalog` container (no delete endpoint yet) and run it again. An empty container empties the index.
+This run is not yet wired to a trigger or deployed worker, and has not been run live (`tests/integration/test_catalog_live.py`, `CATALOG_LIVE=1`).
 
 ## 7. Change model deployments (Planned [INF-02], [INF-06])
 Deployment names and versions are Bicep parameters (reasoning, small, embeddings) loaded from `infra/model-deployments.json`. To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
