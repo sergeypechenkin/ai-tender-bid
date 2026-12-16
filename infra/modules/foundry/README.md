@@ -262,26 +262,30 @@ criterion is open.
 
 Prerequisites: INF-02 deployed (`state=Succeeded`); a machine on the peered network whose DNS resolves
 the account's private endpoint (the script's first step fails otherwise, because public access is
-disabled); `az login` as a human holding these roles (the script uses the Azure CLI session for the
-listings and `DefaultAzureCredential` for the rest):
+disabled); Python with `pip install azure-identity` (the Azure CLI is **not** needed). Sign in with
+`DefaultAzureCredential`: on an Azure VM with a managed identity it uses that identity (no login);
+elsewhere run `az login` first. The signed-in identity needs these roles:
 
 | Scope | Role (or actions) | Used for |
 |---|---|---|
-| Subscription | `Reader` (or a custom role with `Microsoft.CognitiveServices/locations/models/read` and `Microsoft.CognitiveServices/locations/usages/read`) | `az cognitiveservices model list` and `usage list` (regional listing and quota; these are subscription-level, so account-scoped Reader is not enough) |
+| Subscription | `Reader` (or a custom role with `Microsoft.CognitiveServices/locations/models/read` and `Microsoft.CognitiveServices/locations/usages/read`) | regional model listing and quota (subscription-level, so account-scoped Reader is not enough); also finds the subscription |
 | Foundry account | `Reader` (inherited from the subscription role; also needs `Microsoft.Insights/diagnosticSettings/read`, included in Reader) | account, deployments and diagnostic settings (control plane) |
 | Foundry account | `Cognitive Services OpenAI User` | structured output, image and embeddings calls (data plane) |
 
 An authorization failure on the listings is reported as a failed `model listing and quota` step.
-`azure-identity` must be installed (`pip install -e .` or `pip install azure-identity`). Synthetic inputs only.
+Synthetic inputs only.
 
 If the control-plane check finds a non-`DataZoneStandard` deployment (for example `GlobalStandard`), a
 failed candidate check or (in private mode) a non-private endpoint, the script reports
 `data-plane smoke tests: FAIL (skipped ...)` and sends no inference requests.
 
 ```powershell
-python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> `
-  --account-name <ais-token> --output $env:TEMP\inf06-validation.json
+python scripts/foundry/validate_models.py --output $env:TEMP\inf06-validation.json
 ```
+
+The subscription (the only enabled one the identity can see, or `AZURE_SUBSCRIPTION_ID`), the resource
+group (`rg-tender-dev`) and the Foundry account (the only `AIServices` account in it) are discovered.
+Pass `--subscription-id`, `--resource-group` or `--account-name` only to override.
 
 Optionally add `--also-check NAME:VERSION:K_TPM` (repeatable) to list and quota-check an alternative
 (for example a lower-cost model) without deploying or calling it. Use `--network-mode public` only for a
