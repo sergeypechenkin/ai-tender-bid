@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
@@ -12,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from uvicorn.logging import AccessFormatter
 
 from src.ingestion.index import package_filter as indexer_package_filter
 from src.shared.config import Settings
@@ -157,9 +159,9 @@ async def test_answer_is_validated_then_delivered_with_file_and_page_citations()
     model = FakeModel("Delivery is within ", "20 weeks [1].")
     service, _, _ = _service(BOTH, model)
     events = await _events(service, PACKAGE_A, "What is the delivery time?")
-    assert [e["type"] for e in events] == ["delta", "citations"]
-    assert events[0]["text"] == "Delivery is within 20 weeks [1]."
-    assert events[1]["citations"] == [
+    assert [e["type"] for e in events] == ["citations", "delta"]
+    assert events[1]["text"] == "Delivery is within 20 weeks [1]."
+    assert events[0]["citations"] == [
         {
             "ref": 1,
             "source": "package",
@@ -190,13 +192,13 @@ async def test_foreign_hits_are_dropped_even_if_the_index_ignores_the_filter() -
     events = await _events(service, PACKAGE_A, "Delivery?")
     prompt = model.calls[0][1]
     assert SECRET_A in prompt and SECRET_B not in prompt
-    assert {c["file_id"] for c in events[-1]["citations"]} == {"file-a1"}
+    assert {c["file_id"] for c in events[0]["citations"]} == {"file-a1"}
     # Package B asking about its own content sees only its own file.
     model_b = FakeModel("Payment is 60 days [1].")
     service_b, _, _ = _service(docs, model_b, index_cls=LeakyIndex)
     events_b = await _events(service_b, PACKAGE_B, "Payment?")
     assert SECRET_A not in model_b.calls[0][1]
-    assert events_b[-1]["citations"][0]["file_id"] == "file-b1"
+    assert events_b[0]["citations"][0]["file_id"] == "file-b1"
 
 
 async def test_package_without_matching_content_is_declined_without_a_model_call() -> None:
@@ -225,6 +227,8 @@ async def test_out_of_scope_answer_is_declined_and_nothing_leaks_before_it(
         ("Delivery is 20 weeks [9].",),
         ("Delivery is 20 weeks [1]. Payment is 60 days ", "[99]."),
         ("Delivery is 20 weeks [1, 99].",),
+        ("Delivery is 20 weeks [1]. Payment is 60 days [99 ].",),
+        ("Delivery is 20 weeks [ 1 , 99 ].",),
     ],
 )
 async def test_answer_without_only_valid_citations_never_reaches_the_client(
@@ -249,7 +253,7 @@ async def test_catalog_documents_with_the_same_filename_stay_distinct() -> None:
     ]
     service, _, _ = _service([], FakeModel("A [1]. B [2]."), catalog_docs=catalog)
     events = await _events(service, PACKAGE_A, "Materials?")
-    citations = events[-1]["citations"]
+    citations = events[0]["citations"]
     assert [c["file_id"] for c in citations] == ["u1/Valves.pdf", "u2/Valves.pdf"]
     assert {c["file_name"] for c in citations} == {"Valves.pdf"}
 
@@ -260,7 +264,7 @@ async def test_citations_keep_the_real_locator_and_only_the_prompt_is_sanitised(
     model = FakeModel("20 weeks [1]")
     service, _, _ = _service(docs, model)
     events = await _events(service, PACKAGE_A, "Delivery?")
-    assert events[-1]["citations"][0]["locator"] == locator
+    assert events[0]["citations"][0]["locator"] == locator
     assert "location=\"'Valve  A '!A1:B4\"" in model.calls[0][1]
 
 
@@ -270,7 +274,7 @@ async def test_catalog_and_package_passages_are_both_cited() -> None:
     service, _, catalog_index = _service(BOTH, model, catalog_docs=catalog)
     events = await _events(service, PACKAGE_A, "Delivery and materials?")
     assert catalog_index.filters == [None]
-    citations = events[-1]["citations"]
+    citations = events[0]["citations"]
     assert [(c["ref"], c["source"], c["file_name"], c["page"]) for c in citations] == [
         (1, "package", "Specification.pdf", 7),
         (2, "catalog", "Valves.pdf", 2),
@@ -281,8 +285,8 @@ async def test_locator_is_cited_when_there_is_no_page() -> None:
     docs = [{**_doc("pkg-a", "file-a2", "Delivery: 20 weeks", page=None), "locator": "Prices!B4"}]
     service, _, _ = _service(docs, FakeModel("20 weeks [1]"))
     events = await _events(service, PACKAGE_A, "Delivery?")
-    assert events[-1]["citations"][0]["locator"] == "Prices!B4"
-    assert events[-1]["citations"][0]["page"] is None
+    assert events[0]["citations"][0]["locator"] == "Prices!B4"
+    assert events[0]["citations"][0]["page"] is None
 
 
 async def test_model_failure_mid_stream_is_reported_and_no_partial_text_is_sent() -> None:
@@ -366,10 +370,22 @@ def test_web_startup_installs_the_safe_logging_policy(monkeypatch: pytest.Monkey
     get_settings.cache_clear()
     root = logging.getLogger()
     before = list(root.handlers)
+    access = logging.getLogger("uvicorn.access")
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s'))
+    errors: list[object] = []
+    handler.handleError = errors.append  # type: ignore[assignment]
+    access.addHandler(handler)
     try:
         create()
+        access.info('%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", "/api/packages", "1.1", 200)
+        assert errors == []
+        assert "/api/packages" not in stream.getvalue()
+        assert json.loads(stream.getvalue())["event"] == "unstructured_log_suppressed"
         assert any(getattr(h, "_tra_safe", False) for h in root.handlers)
     finally:
+        access.removeHandler(handler)
         get_settings.cache_clear()
         root.handlers[:] = before
 
@@ -396,7 +412,7 @@ def test_user_message_numbers_passages_and_cleans_names() -> None:
 def test_prompt_file_is_versioned_and_states_the_required_rules() -> None:
     version, body = load_prompt()
     assert version == "1"
-    for phrase in ("Use only the provided passages", "verbatim", "not specified", "never invent"):
+    for phrase in ("Use only the provided passages", "verbatim", "do not state it", "never invent"):
         assert phrase.lower() in body.lower()
 
 
@@ -448,7 +464,7 @@ async def test_chat_endpoint_streams_ndjson_for_the_requested_package_only() -> 
         r = await c.post("/api/packages/pkg-a/chat", json={"question": "Delivery?"})
     assert r.status_code == 200 and r.headers["content-type"].startswith("application/x-ndjson")
     events = [json.loads(line) for line in r.text.splitlines()]
-    assert [e["type"] for e in events] == ["delta", "citations"]
+    assert [e["type"] for e in events] == ["citations", "delta"]
     assert SECRET_B not in r.text
 
 

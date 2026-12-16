@@ -51,10 +51,11 @@ any hit that is not for this package or for a file outside it, then read the ans
 `TRA_REASONING_DEPLOYMENT` model. Search is queried over its REST data plane with the Entra token
 (the web identity is read-only there); embeddings and the answer use the Foundry project client.
 
-- **Events** (`application/x-ndjson`, one JSON object per line): `delta {text}` (the validated
-  answer), `citations {citations[]}` (each `ref`, `source` = `package`|`catalog`, `file_id`,
-  `file_name`, `page`, `locator`; a catalog `file_id` is the full catalog blob path),
-  `declined {message}`, and `error {message}` (the model failed, was cut off by a length or
+- **Events** (`application/x-ndjson`, one JSON object per line): `citations {citations[]}` (each
+  `ref`, `source` = `package`|`catalog`, `file_id`, `file_name`, `page`, `locator`; a catalog
+  `file_id` is the full catalog blob path) is sent first, then `delta {text}` (the validated
+  answer), so a displayed answer always has its sources. A refused or failed question gets only
+  `declined {message}` or `error {message}` (the model failed, was cut off by a length or
   content-filter stop, or returned nothing). The model output is validated on the server before
   any text is sent, so the client never shows an unvalidated answer; the response itself is
   streamed only in this event sense.

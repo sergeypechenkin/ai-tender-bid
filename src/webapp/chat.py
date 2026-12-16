@@ -49,7 +49,7 @@ PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "chat_answer.md"
 log = get_logger("tra.webapp.chat")
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_MARKER = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_MARKER = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
 _TAG = re.compile(r"<(?=/?\s*(?:passage|question)\b)", re.IGNORECASE)
 
 
@@ -331,8 +331,8 @@ class ChatService:
                 status = "unsupported"
                 yield DeclinedEvent(message=UNSUPPORTED_MESSAGE)
             else:
-                yield DeltaEvent(text=answer)
                 yield CitationsEvent(citations=[to_citation(p) for p in cited])
+                yield DeltaEvent(text=answer)
         finally:
             log.info(
                 "chat.done",

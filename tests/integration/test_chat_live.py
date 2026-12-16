@@ -151,9 +151,13 @@ async def test_chat_is_cited_package_scoped_and_declines_off_topic_questions() -
 
             a, b = (packages[p] for p in texts)
             events = [e async for e in await service.start(a, "How long is the delivery period?")]
-            last = events[-1]
-            assert isinstance(last, CitationsEvent), events
-            assert {c.file_id for c in last.citations} == {"f1"}
+            citations = next((e for e in events if isinstance(e, CitationsEvent)), None)
+            assert citations is not None, events
+            assert events.index(citations) < next(
+                i for i, e in enumerate(events) if isinstance(e, DeltaEvent)
+            )
+            # The catalog may legitimately be cited as well, whatever it holds.
+            assert {c.file_id for c in citations.citations if c.source == "package"} == {"f1"}
             answer = "".join(e.text for e in events if isinstance(e, DeltaEvent))
             assert "20" in answer and "99" not in answer
 
