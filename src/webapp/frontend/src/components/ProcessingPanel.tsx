@@ -1,0 +1,83 @@
+import type { Job, JobStatus } from "../api/types";
+import { formatCost, isJobActive, stepLabel } from "../lib/format";
+
+const STATUS_TEXT: Record<JobStatus, string> = {
+  queued: "Queued",
+  running: "Running",
+  succeeded: "Finished",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+
+interface Props {
+  job: Job;
+  busy: boolean;
+  onRetry(): void;
+  onCancel(): void;
+}
+
+export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
+  const active = isJobActive(job);
+  const failedSteps = new Set(job.errors.map((e) => e.step));
+  const steps = [...job.completed_steps];
+  for (const s of [job.current_step, ...failedSteps]) if (s && !steps.includes(s)) steps.push(s);
+
+  return (
+    <section aria-labelledby="progress-title">
+      <h3 id="progress-title">Processing</h3>
+      <p>
+        <span className={`badge ${job.status}`}>{STATUS_TEXT[job.status]}</span>
+        {job.attempt > 1 && <span className="muted"> attempt {job.attempt}</span>}
+        {job.cancel_requested && active && <span className="muted"> (cancel requested)</span>}
+      </p>
+      <progress value={job.progress_percent} max={100} aria-label="Overall progress" />{" "}
+      <span>{job.progress_percent}%</span>
+      <ol className="steps">
+        {steps.map((step) => {
+          const state = failedSteps.has(step)
+            ? "failed"
+            : job.completed_steps.includes(step)
+              ? "done"
+              : "current";
+          return (
+            <li key={step} className={state}>
+              {state === "done" ? "Done" : state === "failed" ? "Failed" : "In progress"}:{" "}
+              {stepLabel(step)}
+              {job.timings[step] !== undefined && (
+                <span className="muted"> ({job.timings[step].toFixed(0)} s)</span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      {job.errors.length > 0 && (
+        <ul className="errors" role="alert">
+          {job.errors.map((e, i) => (
+            <li key={i}>
+              <strong>{stepLabel(e.step)}:</strong> {e.message}
+            </li>
+          ))}
+        </ul>
+      )}
+      <p>
+        Cost estimate for this package: <strong>{formatCost(job.cost_estimate)}</strong>
+      </p>
+      <p className="actions">
+        {active && (
+          <button type="button" disabled={busy || job.cancel_requested} onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+        {(job.status === "failed" || job.status === "cancelled") && (
+          <button type="button" className="primary" disabled={busy} onClick={onRetry}>
+            Retry
+          </button>
+        )}
+      </p>
+      <p className="muted">
+        You can close the browser; processing continues and this page shows the latest state when you
+        return.
+      </p>
+    </section>
+  );
+}

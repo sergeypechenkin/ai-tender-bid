@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     environment: str = "dev"
     region: str = DEFAULT_REGION
     retention_days: int = Field(default=DEFAULT_RETENTION_DAYS, gt=0)
+    # Must equal the Bicep `retentionDays` (Blob lifecycle, Cosmos TTL): the web app stamps
+    # `retention_until` with this value, and a larger one lets Cosmos TTL expire packages first.
+    # NCRONTAB (six fields). The cleanup also processes manual deletion requests, so it runs often.
+    cleanup_schedule: str = "0 */15 * * * *"
 
     # User-assigned managed identity client id; None lets DefaultAzureCredential choose.
     managed_identity_client_id: str | None = None
@@ -56,6 +60,36 @@ class Settings(BaseSettings):
     cosmos_results_container: str = "results"
     search_index: str = "package-chunks"
     catalog_search_index: str = "catalog-chunks"
+
+    # Content extraction (ING-02): a page is sent to the vision fallback when OCR returns fewer
+    # characters than the minimum or a lower mean word confidence than the threshold.
+    # The vision fallback uses the small `classifier_deployment` model.
+    extract_min_page_chars: int = Field(default=20, ge=0)
+    extract_min_confidence: float = Field(default=0.5, ge=0, le=1)
+    extract_vision_max_pages: int = Field(default=20, ge=0)
+    extract_output_prefix: str = "extracted"
+
+    # Catalog ingestion (SUG-01) reads each blob fully into worker memory (2048 MiB), so larger
+    # catalog files are reported as `file_too_large` instead of being read.
+    catalog_max_file_bytes: int = Field(default=64 * 1024**2, gt=0)
+
+    # Search indexing (ING-03). `embedding_dimensions` must match the index vector field
+    # (tools/search_bootstrap, text-embedding-3-small = 1536).
+    index_chunk_max_chars: int = Field(default=2000, gt=0)
+    index_embedding_batch_size: int = Field(default=16, gt=0)
+    embedding_dimensions: int = Field(default=1536, gt=0)
+
+    # Preparation holds uploads and expanded ZIP entries in worker memory (2048 MiB), so the
+    # aggregate declared upload size and total expanded size are capped well below that.
+    prepare_max_input_bytes: int = Field(default=256 * 1024**2, gt=0)
+    prepare_max_expanded_bytes: int = Field(default=512 * 1024**2, gt=0)
+
+    # Web app: Entra ID token validation (identifiers only), one allowed group, one admin role.
+    entra_tenant_id: str | None = None
+    entra_audience: str | None = None
+    allowed_group_id: str | None = None
+    admin_role: str = "Catalog.Admin"
+    max_upload_bytes: int = Field(default=2 * 1024**3, gt=0)
 
     # Manufacturer profile location only (never its contents). Unset blob = no profile.
     profile_container: str = "config"

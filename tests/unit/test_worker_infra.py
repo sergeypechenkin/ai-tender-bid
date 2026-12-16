@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from functools import lru_cache
@@ -71,7 +72,17 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
         assert settings[f"{connection}__credential"] == "managedidentity"
         assert settings[f"{connection}__clientId"] == "[parameters('workerClientId')]"
     assert "parameters('storageQueueEndpoint')" in settings["PackageJobs__queueServiceUri"]
+    for setting, parameter in {
+        "TRA_STORAGE_BLOB_ENDPOINT": "storageBlobEndpoint",
+        "TRA_COSMOS_ENDPOINT": "cosmosEndpoint",
+        "TRA_SEARCH_ENDPOINT": "searchEndpoint",
+        "TRA_DOCUMENT_INTELLIGENCE_ENDPOINT": "documentIntelligenceEndpoint",
+        "TRA_FOUNDRY_PROJECT_ENDPOINT": "foundryProjectEndpoint",
+        "TRA_CLASSIFIER_DEPLOYMENT": "classifierDeployment",
+    }.items():
+        assert settings[setting] == f"[parameters('{parameter}')]"
     assert settings["AzureWebJobs.package_job_starter.Disabled"] == "true"
+    assert settings["TRA_RETENTION_DAYS"] == "[string(parameters('retentionDays'))]"
     assert (
         "Authentication=ManagedIdentity;ClientID="
         in settings["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"]
@@ -131,11 +142,27 @@ def test_network_fixtures_compile_with_private_dns_and_endpoint_conditions(mode:
         for r in resources
         if r["type"] == "Microsoft.Resources/deployments" and "pe-" in r["name"]
     ]
-    assert len(endpoint_modules) == 2  # host storage loop plus scheduler
+    assert len(endpoint_modules) == 3  # host storage loop, scheduler and Function app
     assert all("isPrivate" in r["condition"] for r in endpoint_modules)
+    app_endpoint = next(r for r in endpoint_modules if r["name"] == "pe-worker-app")
+    assert app_endpoint["condition"] == "[variables('isPrivate')]"
+    app_params = app_endpoint["properties"]["parameters"]
+    assert app_params["groupId"] == {"value": "sites"}
+    assert "privateEndpointSubnetId" in app_params["subnetId"]["value"]
+    assert app_params["privateDnsZoneId"] == (
+        "[if(variables('isPrivate'), "
+        "createObject('value', parameters('privateDnsZoneIds')['privatelink.azurewebsites.net']), "
+        "createObject('value', ''))]"
+    )
+    assert all(
+        r["properties"]["allow"] is False
+        for r in resources
+        if r["type"] == "Microsoft.Web/sites/basicPublishingCredentialsPolicies"
+    )
     if mode == "private":
         zones = parameters["privateDnsZoneIds"]["value"]
-        assert len(zones) == 4 and "privatelink.durabletask.io" in zones
+        assert len(zones) == 5
+        assert {"privatelink.durabletask.io", "privatelink.azurewebsites.net"} <= set(zones)
         for service in ("blob", "queue", "table"):
             (zone,) = (key for key in zones if f"privatelink.{service}." in key)
             assert "environment().suffixes.storage" in zone
@@ -150,6 +177,15 @@ def test_root_wires_existing_identities_monitoring_and_returned_endpoints() -> N
     assert "workerId" in parameters["workerIdentityId"]["value"]
     assert "appInsightsName" in parameters["appInsightsName"]["value"]
     assert "STORAGE_QUEUE_ENDPOINT" in parameters["storageQueueEndpoint"]["value"]
+    for parameter, output in {
+        "storageBlobEndpoint": "STORAGE_BLOB_ENDPOINT",
+        "cosmosEndpoint": "COSMOS_ENDPOINT",
+        "searchEndpoint": "SEARCH_ENDPOINT",
+        "documentIntelligenceEndpoint": "DOCUMENT_INTELLIGENCE_ENDPOINT",
+        "foundryProjectEndpoint": "projectEndpoint",
+    }.items():
+        assert output in parameters[parameter]["value"]
+    assert "smallDeployment" in parameters["classifierDeployment"]["value"]
     assert "workerEgressSubnetId" in str(parameters["workerEgressSubnetId"])
     assert "schedulerEndpoint" in template["outputs"]["DURABLE_TASK_SCHEDULER_ENDPOINT"]["value"]
 
@@ -213,6 +249,12 @@ def test_worker_only_root_references_backends_without_deploying_them() -> None:
     assert "appi-" in params["appInsightsName"]["value"]
     assert "log-" in params["logAnalyticsWorkspaceId"]["value"]
     assert "primaryEndpoints.queue" in params["storageQueueEndpoint"]["value"]
+    assert "primaryEndpoints.blob" in params["storageBlobEndpoint"]["value"]
+    assert "documentEndpoint" in params["cosmosEndpoint"]["value"]
+    assert "srch-" in params["searchEndpoint"]["value"]
+    assert "di-" in params["documentIntelligenceEndpoint"]["value"]
+    assert "foundryProjectName" in params["foundryProjectEndpoint"]["value"]
+    assert params["classifierDeployment"]["value"] == "[parameters('classifierDeployment')]"
     assignments = [r for r in resources if r["type"] == "Microsoft.Authorization/roleAssignments"]
     # Host storage has a three-role loop; the remaining three grants are individual.
     assert len(assignments) == 4
@@ -237,12 +279,16 @@ def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
         (job,) = workflow["jobs"].values()
         assert job["if"] == "github.ref == 'refs/heads/main'"
         assert job["env"]["DEPLOYMENT_SCOPE"] == "${{ inputs.scope }}"
-        assert "platform) template=infra/platform.bicep ;;" in source
-        assert "template=infra/worker.bicep ;;" in source
+        assert re.search(r"platform\) template=infra/platform\.bicep ?;", source)
+        assert re.search(r"template=infra/worker\.bicep ?;", source) or "worker) echo" in source
         assert ".scope == $scope and .template == $template" in source
         assert "--arg scope" in source and "--arg template" in source
         assert ".head_branch" in source and ".head_sha == $sha" in source
     assert infra_source.count('--template-file "$TEMPLATE_FILE"') == 2
+    # The infrastructure workflow deploys the private topology and rejects the public worker slice.
+    assert infra_source.count("networkMode=private") == 2
+    assert "networkMode=public" not in infra_source
+    assert infra_source.count('"peerVirtualNetworkId=$PEER_VIRTUAL_NETWORK_ID"') == 2
     assert 'az bicep build --file "$TEMPLATE_FILE"' in infra_source
     assert "scope: $scope, template: $template" in infra_source
     assert "plan_run: $plan_run, infrastructure_run: $infrastructure_run" in infra_source

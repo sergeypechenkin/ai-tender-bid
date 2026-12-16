@@ -71,6 +71,17 @@
           "default": null,
           "title": "Revision"
         },
+        "revision_flags": {
+          "items": {
+            "enum": [
+              "superseded",
+              "conflicting"
+            ],
+            "type": "string"
+          },
+          "title": "Revision Flags",
+          "type": "array"
+        },
         "revision_status": {
           "anyOf": [
             {

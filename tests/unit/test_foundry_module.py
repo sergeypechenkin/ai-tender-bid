@@ -29,6 +29,7 @@ def _load(name: str) -> ModuleType:
 
 availability = _load("check_model_availability")
 smoke = _load("smoke_test")
+validation = _load("validate_models")
 
 
 def _build(file: Path) -> dict[str, Any]:
@@ -186,10 +187,176 @@ def test_control_plane_flags_violations() -> None:
         _account(disableLocalAuth=False), bad, ["Trace"], "private", "embedding"
     )
     joined = " | ".join(problems)
-    for expected in ("key", "Disabled", "guardrail", "content filter", "GlobalStandard", "Trace"):
+    for expected in (
+        "key",
+        "Disabled",
+        "guardrail",
+        "non-default policy",
+        "GlobalStandard",
+        "Trace",
+    ):
         assert expected in joined
 
 
 def test_synthetic_png_is_valid() -> None:
     png = smoke._png(2, 2, (255, 0, 0))
     assert png.startswith(b"\x89PNG\r\n\x1a\n") and png.endswith(b"IEND\xaeB`\x82")
+
+
+def _jwt(claims: dict[str, Any]) -> str:
+    import base64
+
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+def test_identity_check_separates_managed_identity_from_developer() -> None:
+    developer = smoke.token_claims(_jwt({"oid": "u1", "idtyp": "user"}))
+    workload = smoke.token_claims(_jwt({"oid": "m1", "idtyp": "app", "xms_mirid": "/x"}))
+    assert smoke.evaluate_identity(developer, False, None) == []
+    assert smoke.evaluate_identity(developer, True, None)
+    assert smoke.evaluate_identity(workload, True, "m1") == []
+    assert smoke.evaluate_identity(workload, True, "other")
+    assert smoke.token_claims("not-a-jwt") == {}
+
+
+def test_account_state_checks_region_and_provisioning() -> None:
+    good = {"location": "Sweden Central", "properties": {"provisioningState": "Succeeded"}}
+    assert smoke.evaluate_account_state(good, "swedencentral") == []
+    bad = {"location": "westeurope", "properties": {"provisioningState": "Failed"}}
+    assert len(smoke.evaluate_account_state(bad, "swedencentral")) == 2
+
+
+def test_describe_deployments_emits_metadata_only() -> None:
+    line = smoke.describe_deployments(
+        [
+            {
+                "name": "reasoning",
+                "sku": {"name": "DataZoneStandard", "capacity": 50},
+                "properties": {
+                    "model": {"name": "m", "version": "1"},
+                    "provisioningState": "Succeeded",
+                },
+            }
+        ]
+    )[0]
+    assert "m 1 DataZoneStandard capacity=50 state=Succeeded" in line
+
+
+def test_embedding_service_default_policy_is_not_a_violation() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding") == []
+    deployments[1]["properties"] = {"raiPolicyName": "custom"}
+    assert smoke.evaluate_control_plane(_account(), deployments, [], "public", "embedding")
+
+
+def test_default_embedding_policy_is_reported_unverified() -> None:
+    deployments = _deployments()
+    deployments[1]["properties"] = {"raiPolicyName": "Microsoft.DefaultV2"}
+    notes = smoke.unverified_notes(deployments, "embedding", "Microsoft.DefaultV2")
+    assert len(notes) == 1 and "NOT verified" in notes[0]
+    assert smoke.unverified_notes(_deployments(), "embedding", "Microsoft.DefaultV2") == []
+
+
+def _candidates() -> dict[str, dict[str, Any]]:
+    return {
+        "reasoning": {
+            "name": "reasoning",
+            "modelName": "m",
+            "modelVersion": "1",
+            "skuName": "DataZoneStandard",
+            "capacity": 50,
+        }
+    }
+
+
+def _deployed(**overrides: Any) -> list[dict[str, Any]]:
+    deployment: dict[str, Any] = {
+        "name": "reasoning",
+        "sku": {"name": "DataZoneStandard", "capacity": 50},
+        "properties": {"model": {"name": "m", "version": "1"}, "provisioningState": "Succeeded"},
+    }
+    deployment.update(overrides)
+    return [deployment]
+
+
+def test_validation_candidates_match_the_bicep_defaults_and_stay_data_zone() -> None:
+    candidates = validation.load_candidates()
+    assert set(candidates) == {"reasoning", "classifier", "embeddings"}
+    assert validation.evaluate_candidates(candidates) == []
+    candidates["reasoning"]["skuName"] = "GlobalStandard"
+    assert "GlobalStandard" in validation.evaluate_candidates(candidates)[0]
+
+
+def test_validation_flags_deployed_combination_drift() -> None:
+    assert validation.evaluate_deployments(_candidates(), _deployed()) == []
+    assert validation.evaluate_deployments(_candidates(), [])
+    drift = _deployed(sku={"name": "DataZoneStandard", "capacity": 10})
+    assert "differs" in validation.evaluate_deployments(_candidates(), drift)[0]
+    failed = _deployed(properties={"model": {"name": "m", "version": "1"}})
+    assert "provisioningState" in validation.evaluate_deployments(_candidates(), failed)[0]
+
+
+def test_validation_listing_records_quota_and_capabilities() -> None:
+    models = [
+        {
+            "model": {
+                "name": "m",
+                "version": "1",
+                "skus": [{"name": "DataZoneStandard"}],
+                "capabilities": {"chatCompletion": "true", "fineTune": "false"},
+            }
+        }
+    ]
+    usages = [{"name": {"value": "OpenAI.DataZoneStandard.m"}, "limit": 100, "currentValue": 70}]
+    listing = validation.describe_listing(availability.Requested("m", "1", 30), models, usages)
+    assert listing["quotaRemainingKTpm"] == 30 and listing["capabilities"] == ["chatCompletion"]
+    assert listing["problems"] == []
+    missing = validation.describe_listing(availability.Requested("x", "1", 1), models, usages)
+    assert missing["listed"] is False and missing["problems"]
+
+
+def test_private_resolution_detects_public_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    def resolver(address: str) -> Any:
+        return lambda *_args, **_kwargs: [(0, 0, 0, "", (address, 443))]
+
+    monkeypatch.setattr(validation.socket, "getaddrinfo", resolver("10.1.2.3"))
+    assert validation.check_private_resolution("h")[1] is True
+    monkeypatch.setattr(validation.socket, "getaddrinfo", resolver("20.1.2.3"))
+    assert validation.check_private_resolution("h")[1] is False
+
+
+def test_validation_markdown_has_no_free_text_beyond_metadata() -> None:
+    record = {
+        "generatedAtUtc": "2026-01-01 00:00",
+        "location": "swedencentral",
+        "networkMode": "private",
+        "identity": {"idtyp": "user", "managedIdentity": False},
+        "combinations": [
+            {
+                "role": "reasoning",
+                "deployment": "reasoning",
+                "model": "m",
+                "version": "1",
+                "capacityKTpm": 50,
+                "state": "Succeeded",
+                "quotaRemainingKTpm": 30.0,
+            }
+        ],
+        "checks": [{"step": "embeddings (e)", "status": "PASS", "detail": "dimensions=3"}],
+        "unverified": ["embeddings policy"],
+    }
+    text = validation.render_markdown(record)
+    assert "| reasoning | reasoning | m | 1 | 50 | Succeeded | 30.0 |" in text
+    assert "| embeddings (e) | PASS | dimensions=3 |" in text
+    assert "UNVERIFIED: embeddings policy" in text
+
+
+def test_failed_data_zone_or_control_plane_blocks_inference() -> None:
+    passed = {"step": "deployed combinations and control plane", "status": "PASS", "detail": ""}
+    assert validation.blocking_failures([passed]) == []
+    failed = {**passed, "status": "FAIL", "detail": "deployment x is GlobalStandard"}
+    dns = {"step": "endpoint resolves to a private address", "status": "FAIL", "detail": ""}
+    listing = {"step": "listing and quota (reasoning: m 1)", "status": "FAIL", "detail": ""}
+    assert validation.blocking_failures([failed, dns, listing]) == [failed["step"], dns["step"]]

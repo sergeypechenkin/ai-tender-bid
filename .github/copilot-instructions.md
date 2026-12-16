@@ -32,7 +32,8 @@ A web app where a user uploads a tender package (any mix of PDF, DOCX, XLSX, ima
 - Never commit tender documents, tender data, generated outputs or a populated Manufacturer profile. Fixtures are synthetic. Load a populated profile only at runtime from access-controlled Blob Storage using managed identity.
 
 ## Environments and networking
-- `dev`: public service endpoints are allowed to speed up development, but still Entra ID + RBAC only (no keys), and synthetic data by default.
+- The deployment target is one shared environment for development and demonstrations. Prepare the existing `dev` environment for the private backend topology below; the migration and access path are not yet validated. Do not create a second environment without separate approval.
+- `dev`: public service endpoints are allowed to speed up development, but still Entra ID + RBAC only (no keys), and synthetic data by default. Key Vault, Storage, Cosmos DB and AI Search may be private in `dev` via `devPrivateBackends` (see infra instructions); the other dev backends stay public.
 - `demo`: public Entra-protected web ingress; App Service and Functions use VNet-integrated private egress to private backend services. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. Write modules so dev and demo both work; never hard-code public access for backend data services.
 
 ## Workflow

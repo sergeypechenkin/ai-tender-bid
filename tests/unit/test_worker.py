@@ -6,6 +6,7 @@ import json
 import runpy
 import subprocess
 import sys
+import typing
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -43,6 +44,66 @@ def test_worker_telemetry_uses_sync_managed_identity_only(
     )
 
 
+async def test_registered_activities_initialize_only_required_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(managed_identity_client_id="synthetic-worker-client-id")
+    monkeypatch.setattr("src.shared.config.get_settings", lambda: settings)
+    monkeypatch.setattr("src.shared.safe_logging.configure_logging", Mock())
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", Mock())
+    monkeypatch.setattr("src.shared.telemetry.configure_telemetry", Mock())
+
+    import src.functions.preparation as preparation
+    import src.functions.preparation_backends as preparation_backends
+
+    class Backend:
+        def __init__(self) -> None:
+            self.storage_calls = 0
+            self.extraction_calls = 0
+            self.store, self.layout, self.vision = object(), object(), object()
+
+        async def __aenter__(self) -> Backend:
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        async def initialize_storage(self) -> None:
+            self.storage_calls += 1
+
+        async def initialize_extraction(self) -> None:
+            self.extraction_calls += 1
+
+    created: list[Backend] = []
+
+    def create_backend(_: Settings) -> Backend:
+        backend = Backend()
+        created.append(backend)
+        return backend
+
+    monkeypatch.setattr(preparation_backends, "PreparationBackends", create_backend)
+    monkeypatch.setattr(preparation, "normalise", AsyncMock(return_value=["file-1"]))
+    monkeypatch.setattr(
+        preparation,
+        "extract",
+        AsyncMock(return_value={"input_tokens": 0, "output_tokens": 0, "duration_seconds": 0.1}),
+    )
+    monkeypatch.setattr(preparation, "classify", AsyncMock())
+    monkeypatch.setattr(preparation, "fail_preparation", AsyncMock())
+    module = runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+
+    await module["normalise_activity"](IDS)
+    assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
+    await module["extract_activity"]({**IDS, "file_id": "file-1"})
+    assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 1)
+    await module["classify_activity"](
+        {**IDS, "input_tokens": 0, "output_tokens": 0, "extraction_seconds": 0.1}
+    )
+    assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
+    await module["preparation_failure_activity"](IDS)
+    assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
+
+
 @pytest.mark.parametrize("status", ["Running", "Pending", "Completed", "Failed", "Terminated"])
 async def test_redelivery_does_not_restart_even_terminal_instances(status: str) -> None:
     client = Mock(
@@ -63,6 +124,31 @@ async def test_sdk_missing_instance_object_starts_with_only_ids() -> None:
     )
     await start_hello(json.dumps({**IDS, "schema_version": 1}).encode(), client)
     client.start_new.assert_awaited_once_with("infra_hello_orchestrator", IDS["job_id"], IDS)
+
+
+async def test_preparation_start_is_skipped_for_a_deleted_package() -> None:
+    from src.functions.worker import start_preparation
+
+    client = Mock(
+        get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
+        start_new=AsyncMock(),
+    )
+    seen: list[str] = []
+
+    async def gone(package_id: str) -> bool:
+        seen.append(package_id)
+        return False
+
+    await start_preparation(json.dumps(IDS).encode(), client, gone)
+    assert seen == [IDS["package_id"]]
+    client.get_status.assert_not_awaited()
+    client.start_new.assert_not_awaited()
+
+    async def present(package_id: str) -> bool:
+        return True
+
+    await start_preparation(json.dumps(IDS).encode(), client, present)
+    client.start_new.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -155,11 +241,37 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         "package_job_starter",
         "infra_hello_orchestrator",
         "infra_hello_activity",
+        "preparation_orchestrator",
+        "normalise_activity",
+        "extract_activity",
+        "classify_activity",
+        "preparation_failure_activity",
+        "package_cleanup",
     }
+    cleanup_bindings = indexed["package_cleanup"]["bindings"]
+    timer = next(binding for binding in cleanup_bindings if binding["type"] == "timerTrigger")
+    assert timer["schedule"] == "0 */15 * * * *"
+    assert any(binding["type"] == "durableClient" for binding in cleanup_bindings)
     starter_bindings = indexed["package_job_starter"]["bindings"]
     queue = next(binding for binding in starter_bindings if binding["type"] == "queueTrigger")
     assert queue["queueName"] == "package-jobs"
     assert queue["connection"] == "PackageJobs"
+
+
+def test_handler_parameter_annotations_pass_azure_functions_worker_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # azure_functions_worker.functions.Registry.add_function rejects a bound parameter whose
+    # annotation is not a plain class (for example dict[str, str]) with FunctionLoadError.
+    monkeypatch.delenv("APPLICATIONINSIGHTS_CONNECTION_STRING", raising=False)
+    module = runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+    functions = module["app"].get_functions()
+    assert functions
+    for function in functions:
+        hints = typing.get_type_hints(function.get_user_function())
+        for name, annotation in hints.items():
+            if name != "return":
+                assert isinstance(annotation, type), (function.get_function_name(), name)
 
 
 def test_host_has_dts_without_content_tracing_or_legacy_provider() -> None:

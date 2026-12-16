@@ -18,11 +18,12 @@ def build_package(destination: Path) -> None:
     files[ROOT / "pyproject.toml"] = "pyproject.toml"
     files[ROOT / "infra" / "modules" / "worker" / "LICENSE.txt"] = "THIRD_PARTY_NOTICES.txt"
     files[ROOT / "src" / "__init__.py"] = "src/__init__.py"
-    for package in ("functions", "shared"):
+    for package in ("functions", "shared", "ingestion"):
         for path in sorted((ROOT / "src" / package).glob("*.py")):
             if path.name == "function_app.py":
                 continue
             files[path] = path.relative_to(ROOT).as_posix()
+    files[ROOT / "src" / "prompts" / "page_transcription.md"] = "src/prompts/page_transcription.md"
     with ZipFile(destination, "w", compression=ZIP_DEFLATED) as archive:
         for path, name in files.items():
             archive.write(path, name)

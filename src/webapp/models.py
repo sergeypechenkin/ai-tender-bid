@@ -1,0 +1,56 @@
+"""Web-app-owned records and request/response bodies.
+
+``PackageDocument`` is the Cosmos ``packages`` item: the shared ``Package`` contract plus the
+upload and preparation state the web app and workers coordinate on. Workers own ``files`` and
+the transition to ``prepared``/``failed``; the web app owns ``uploads`` and role assignment.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.shared.schemas import FileRole, PreparedPackage
+from src.shared.schemas import UploadRecord as UploadRecord
+
+PackageDocument = PreparedPackage
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CreatePackageRequest(_Body):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class SetRoleRequest(_Body):
+    role: FileRole
+
+
+class PrepareResponse(_Body):
+    package_id: str
+    job_id: str
+    status: Literal["queued"] = "queued"
+
+
+class DeleteResponse(_Body):
+    package_id: str
+    requested_at: datetime
+    # Deletion is asynchronous: the background cleanup removes the data after this response.
+    status: Literal["deletion_requested"] = "deletion_requested"
+
+
+class UploadResponse(_Body):
+    upload_id: str
+    filename: str
+    size_bytes: int
+    content_type: str | None = None
+
+
+class CatalogUploadResponse(_Body):
+    blob_name: str
+    filename: str
+    size_bytes: int

@@ -6,6 +6,7 @@ param resourceToken string
 
 @allowed(['public', 'private'])
 param networkMode string = 'public'
+param devPrivateBackends bool = false
 
 @description('Days before packages/outputs blobs and Cosmos items expire.')
 param retentionDays int = 30
@@ -37,20 +38,21 @@ param searchSku string = 'basic'
 @allowed(['free', 'standard'])
 param semanticRankerPlan string = 'free'
 
-@description('Private mode only: subnet for private endpoints.')
+@description('Subnet for private endpoints when core backends or all services are private.')
 param privateEndpointSubnetId string = ''
-@description('Private mode only: privatelink.blob.core.windows.net zone ID.')
+@description('Private core backends: privatelink.blob.core.windows.net zone ID.')
 param blobDnsZoneId string = ''
-@description('Private mode only: privatelink.queue.core.windows.net zone ID.')
+@description('Private core backends: privatelink.queue.core.windows.net zone ID.')
 param queueDnsZoneId string = ''
-@description('Private mode only: privatelink.documents.azure.com zone ID.')
+@description('Private core backends: privatelink.documents.azure.com zone ID.')
 param cosmosDnsZoneId string = ''
-@description('Private mode only: privatelink.search.windows.net zone ID.')
+@description('Private core backends: privatelink.search.windows.net zone ID.')
 param searchDnsZoneId string = ''
 @description('Private mode only: privatelink.cognitiveservices.azure.com zone ID.')
 param cognitiveDnsZoneId string = ''
 
 var isPrivate = networkMode == 'private'
+var corePrivate = isPrivate || devPrivateBackends
 
 module storage 'storage.bicep' = {
   name: 'data-storage'
@@ -59,7 +61,7 @@ module storage 'storage.bicep' = {
     tags: tags
     resourceToken: resourceToken
     retentionDays: retentionDays
-    isPrivate: isPrivate
+    isPrivate: corePrivate
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
     webPrincipalId: webPrincipalId
     workerPrincipalId: workerPrincipalId
@@ -77,7 +79,7 @@ module cosmos 'cosmos.bicep' = {
     tags: tags
     resourceToken: resourceToken
     retentionDays: retentionDays
-    isPrivate: isPrivate
+    isPrivate: corePrivate
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
     webPrincipalId: webPrincipalId
     workerPrincipalId: workerPrincipalId
@@ -94,7 +96,7 @@ module search 'search.bicep' = {
     location: location
     tags: tags
     resourceToken: resourceToken
-    isPrivate: isPrivate
+    isPrivate: corePrivate
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
     webPrincipalId: webPrincipalId
     workerPrincipalId: workerPrincipalId

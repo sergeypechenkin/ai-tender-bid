@@ -11,7 +11,11 @@ param databaseName string
 param privateEndpointSubnetId string
 param cosmosDnsZoneId string
 
-var ttlSeconds = retentionDays * 86400
+// TTL restarts on every write and only removes Cosmos items. The retention cleanup deletes expired
+// packages explicitly (search entries and orchestration history cannot expire by TTL), so TTL
+// waits one extra day as a backstop and cannot remove the package document before the cleanup.
+var cleanupGraceDays = 1
+var ttlSeconds = (retentionDays + cleanupGraceDays) * 86400
 var containerNames = [
   { name: 'packages', partitionKey: '/id' }
   { name: 'jobs', partitionKey: '/package_id' }
@@ -67,7 +71,7 @@ resource containers 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containe
 var dataActionPrefix = 'Microsoft.DocumentDB/databaseAccounts'
 var containerActionPrefix = '${dataActionPrefix}/sqlDatabases/containers'
 
-// Web app: create and read only. No replace, upsert or delete.
+// Web app: create and read only (jobs). No replace, upsert or delete.
 resource webRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions@2024-11-15' = if (deployCosmosRbac) {
   parent: account
   name: guid(account.id, 'web-create-read')
@@ -81,6 +85,28 @@ resource webRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions@2024-
           '${dataActionPrefix}/readMetadata'
           '${containerActionPrefix}/items/create'
           '${containerActionPrefix}/items/read'
+          '${containerActionPrefix}/executeQuery'
+        ]
+      }
+    ]
+  }
+}
+
+// Web app on packages only: also replace (upload records, preparation state, roles). No upsert or delete.
+resource webPackagesRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions@2024-11-15' = if (deployCosmosRbac) {
+  parent: account
+  name: guid(account.id, 'web-package-write')
+  properties: {
+    roleName: 'tender-web-package-write'
+    type: 'CustomRole'
+    assignableScopes: [account.id]
+    permissions: [
+      {
+        dataActions: [
+          '${dataActionPrefix}/readMetadata'
+          '${containerActionPrefix}/items/create'
+          '${containerActionPrefix}/items/read'
+          '${containerActionPrefix}/items/replace'
           '${containerActionPrefix}/executeQuery'
         ]
       }
@@ -112,9 +138,9 @@ resource workerRole 'Microsoft.DocumentDB/databaseAccounts/sqlRoleDefinitions@20
 // Web app gets access to packages and jobs only; results has no web assignment.
 resource webAssignments 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-11-15' = [for name in ['packages', 'jobs']: if (deployCosmosRbac) {
   parent: account
-  name: guid(account.id, 'web-create-read', name, webPrincipalId)
+  name: guid(account.id, name == 'packages' ? 'web-package-write' : 'web-create-read', name, webPrincipalId)
   properties: {
-    roleDefinitionId: webRole.id
+    roleDefinitionId: name == 'packages' ? webPackagesRole.id : webRole.id
     principalId: webPrincipalId
     scope: '${account.id}/dbs/${databaseName}/colls/${name}'
   }

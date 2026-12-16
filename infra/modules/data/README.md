@@ -16,7 +16,7 @@ az bicep build --file infra/modules/data/fixtures/private.bicep --stdout
 |---|---|---|
 | `location`, `tags`, `resourceToken` | required | `resourceToken` 1-22 chars (storage name is `st<token>`). |
 | `networkMode` | `public` | `private`: public access off, private endpoints and DNS groups created. |
-| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time) and Cosmos container `defaultTtl`. |
+| `retentionDays` | `30` | Blob lifecycle (`packages/`, `outputs/` by creation time, run by Azure about daily) and Cosmos container `defaultTtl` (retention plus one grace day; the worker cleanup removes expired packages and their search entries and orchestration history first). The web app's `TRA_RETENTION_DAYS` must carry the same value (platform.bicep passes it to the worker as `TRA_RETENTION_DAYS`; set it on the web host too): a larger app value would let Cosmos TTL expire packages before the cleanup selects them. |
 | `logAnalyticsWorkspaceId` | required | Diagnostics (content-safe categories only, see Diagnostics notes). |
 | `webPrincipalId`, `workerPrincipalId` | required | Principal IDs of `id-web-*` / `id-worker-*` from `identity.bicep`. |
 | `bootstrapPrincipalId` | empty | Optional; gets Search Service Contributor to run the index bootstrap. |
@@ -35,7 +35,7 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 ## Resources
 
 - Storage: `Standard_LRS`, shared key off, public blob access off. Containers `packages`, `outputs`, `catalog`, `config`; queues `package-jobs` and its standard Functions failure queue `package-jobs-poison`; lifecycle deletes `packages/` and `outputs/` blobs `retentionDays` after creation. `catalog` and the out-of-band Manufacturer profile in `config` are persistent.
-- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = retentionDays * 86400` on all three.
+- Cosmos DB (NoSQL, serverless, local auth off): database `tender`; containers `packages` (pk `/id`), `jobs` and `results` (pk `/package_id`); `defaultTtl = (retentionDays + 1) * 86400` on all three (TTL restarts on each write and only removes Cosmos items, so the worker cleanup is the primary deletion).
 - AI Search `basic` (lowest tier with private endpoints), local auth off, semantic ranker on.
 - Document Intelligence (`FormRecognizer`, `S0`) in the deployment region (`swedencentral`), local auth off.
 - Private endpoints (private mode): blob, queue, Cosmos `Sql`, `searchService`, DI `account`.
@@ -46,11 +46,12 @@ Outputs: `STORAGE_ACCOUNT_NAME`, `STORAGE_BLOB_ENDPOINT`, `STORAGE_QUEUE_ENDPOIN
 |---|---|---|
 | Blob container `packages` | Storage Blob Data Contributor | Storage Blob Data Contributor |
 | Blob container `outputs` | Storage Blob Data Reader | Storage Blob Data Contributor |
-| Blob container `catalog` | none | Storage Blob Data Contributor |
+| Blob container `catalog` | Storage Blob Data Contributor (WEB-01 admin catalog upload; built-in role, no narrower one exists) | Storage Blob Data Contributor |
 | Blob container `config` | none | Storage Blob Data Reader |
 | Queue `package-jobs` | Storage Queue Data Message Sender | Storage Queue Data Contributor |
 | Queue `package-jobs-poison` (INF-04 proposal) | none | Storage Queue Data Contributor |
-| Cosmos `packages`, `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
+| Cosmos `packages` | custom `tender-web-package-write` (readMetadata, items create/read/replace, executeQuery) | `tender-worker-items` (database scope) |
+| Cosmos `jobs` | custom `tender-web-create-read` (readMetadata, items create/read, executeQuery) | `tender-worker-items` (database scope) |
 | Cosmos `results` | **none** | `tender-worker-items` |
 | AI Search service | Search Index Data Reader | Search Index Data Contributor |
 | Document Intelligence | none | Cognitive Services User |
@@ -65,8 +66,8 @@ role is added. See the [worker runbook](../worker/README.md).
 ## Open decisions (not silently widened)
 
 - Search roles are service-scoped: index objects are data-plane and cannot be ARM role scopes. The web app is read-only; `package_id` isolation is enforced by the query filter in application code.
-- Web has no `replace`/`upsert`/`delete` on Cosmos `packages`/`jobs`. If the web flow needs to update package metadata (for example marking templates) or delete, that needs a reviewed role change.
-- Web has no access to `catalog` blobs. If the admin catalog-upload page runs in the web app, it needs a reviewed Blob write grant on `catalog`.
+- Web has `replace` only on Cosmos `packages` (WEB-01: uploads, preparation state, roles, RET-01 deletion request) and no `upsert`/`delete`; `jobs` stays create/read. Deletion itself is done by the worker (RET-01), so no web role change is needed.
+- Web gets Blob Data Contributor on `catalog` only for the admin catalog upload (WEB-01); the admin check is enforced in application code.
 - Functions host/deployment storage is a separate account/role set in the
   [worker module](../worker/README.md). Durable history uses DTS only, not this
   account or an Azure Storage provider fallback.
@@ -74,6 +75,12 @@ role is added. See the [worker runbook](../worker/README.md).
 - Container TTL applies to every item; items need no per-item `ttl`.
 - Bootstrap (index create/update) requires Search Service Contributor; no workload gets it by default.
 - Diagnostics export Search and Document Intelligence `AllMetrics`; Cosmos log `ControlPlaneRequests` + metric `Requests`; Storage metrics `Transaction` (account, blob, queue) and `Capacity` (blob). Omitted on purpose: Search `OperationLogs` (records query requests), Cosmos `DataPlaneRequests`/`QueryRuntimeStatistics`/`PartitionKeyStatistics` (query text, partition key values), all Document Intelligence resource logs (no documented content-exclusion guarantee, as for Foundry), Storage `StorageRead/Write/Delete` (object names). Compile cannot verify diagnostics support; confirm category availability at the deployment preflight.
+
+## Search access and resource logs (issue #75)
+
+- Network: `publicNetworkAccess` is `disabled` and a `searchService` private endpoint with `privatelink.search.windows.net` is deployed in `private` mode; local auth is off in every mode; access is Entra ID + RBAC with managed identities. In `public` (dev) mode Search stays publicly reachable (still RBAC-only). Covered by `tests/unit/test_search_infra.py`.
+- **Open conflict (not implemented):** a "mixed dev" design (private Search/Key Vault/Cosmos DB, other backends public) contradicts `infra.instructions.md` (backend private endpoints and DNS only when `networkMode == 'private'`) and needs an approved networking-rule change plus dev VNet connectivity (VNet-integrated workloads, a linked `privatelink.search.windows.net` zone, and a VNet-connected path for the index bootstrap). Shared VNet/DNS changes are being handled in separate work, so this module is unchanged for it. The mixed-dev direction (private-only Key Vault, Cosmos DB and Search; other dev backends may stay public) has been approved by the owner, but implementation waits for the shared networking-rule update (prepared in the Key Vault work) and a decision on the developer VPN/connectivity route; no instructions are overridden here. Until then, setting `publicNetworkAccess: disabled` in dev would leave workloads unable to reach Search.
+- **Blocker, resource logs not enabled:** per Microsoft Learn ([data reference](https://learn.microsoft.com/azure/search/monitor-azure-cognitive-search-data-reference)), `OperationLogs` is the only Search resource-log category and the data reference documents no field-level exclusion. Its `Properties.Query_s` records query parameters (e.g. `?search=beach access&...`), so it can contain content derived from tenders. The [supported-logs reference](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-logs/microsoft-search-searchservices-logs) lists `OperationLogs` in `AzureDiagnostics` with "Supports ingestion-time transformation: No", so a Log Analytics transformation cannot be relied on to drop `Query_s`. This violates "never log document content, extracted values, prompts or completions", so it stays off; only `AllMetrics` is exported. Retention is the Log Analytics workspace default. Remaining uncertainty: other destinations (e.g. Storage or Event Hubs) were not assessed, and whether Microsoft redacts `Query_s` is undocumented; do not enable the category without a documented, tested guarantee and an approved policy decision. The audit policy "Resource logs in Search services should be enabled" is therefore **not** satisfied; it needs an exemption or an explicit decision to accept query-string logging.
 
 ## Search indexes and bootstrap
 
@@ -110,5 +117,5 @@ Offline tests and compile do not prove these acceptance criteria. After deployme
    It seeds two synthetic documents, checks a `package_id` filter returns only one, then deletes them.
 2. Negative RBAC: the same file asserts the web identity gets 403 writing indexes and querying Cosmos `results`.
 3. Negative tests require an authenticated positive control first (a permitted call with the same token must succeed), then the denied call must return 403; 401 is a failure (invalid token). Search isolation retries the filtered query for a bounded time to allow indexing visibility and checks per-document upload results; unexpected denied-write successes are cleaned up.
-4. Also confirm manually: web can create/read `packages` and `jobs` items but not replace/delete; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not read `catalog` or receive queue messages; Document Intelligence rejects the web identity.
+4. Also confirm manually: web can create/read/replace `packages` and create/read `jobs` items but not replace `jobs` or delete either; web can write `catalog` blobs; web can upload to `packages`, read `outputs`, send to `package-jobs`, but not receive queue messages; Document Intelligence rejects the web identity.
 5. Private mode: repeat from the VNet-integrated app/worker; confirm public access is rejected and DNS resolves to private IPs.

@@ -1,0 +1,54 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "blob_name": {
+      "title": "Blob Name",
+      "type": "string"
+    },
+    "content_type": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Content Type"
+    },
+    "filename": {
+      "title": "Filename",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "size_bytes": {
+      "minimum": 0,
+      "title": "Size Bytes",
+      "type": "integer"
+    },
+    "upload_id": {
+      "title": "Upload Id",
+      "type": "string"
+    },
+    "uploaded_at": {
+      "format": "date-time",
+      "title": "Uploaded At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "upload_id",
+    "filename",
+    "size_bytes",
+    "blob_name",
+    "uploaded_at"
+  ],
+  "title": "UploadRecord",
+  "type": "object"
+}

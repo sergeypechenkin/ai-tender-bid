@@ -1,0 +1,17 @@
+# Synthetic Manufacturer profile for tests. All values are invented and non-identifying.
+schema_version: 1
+legal_name: "Fixture Manufacturer Ltd"
+trading_name: "Fixture Valves"
+registered_address: "1 Example Street, Exampletown, 00000"
+contact_name: "Test Contact"
+contact_email: "contact@example.invalid"
+contact_phone: "+00 000 000 0000"
+company_registration_no: "FX-000000"
+vat_no: "XX000000000"
+bank_details: "[TBD]"
+quality_certifications: ["ISO 9001:2015"]
+country_of_origin: "Exampleland"
+standard_payment_terms: "60 days net"
+standard_incoterms: "FCA"
+standard_warranty: "12 months from delivery"
+standard_quote_validity_days: 60

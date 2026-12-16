@@ -4,17 +4,27 @@ param tags object
 param resourceToken string
 @allowed(['public', 'private'])
 param networkMode string = 'public'
+param devPrivateBackends bool = false
 param workerIdentityId string
 param workerClientId string
 param workerPrincipalId string
 param appInsightsName string
 param logAnalyticsWorkspaceId string
 param storageQueueEndpoint string
+param storageBlobEndpoint string
+param cosmosEndpoint string
+param searchEndpoint string
+param documentIntelligenceEndpoint string
+param foundryProjectEndpoint string
+param classifierDeployment string
+@description('Same value as the data module retentionDays; the web app must use it too (TRA_RETENTION_DAYS).')
+param retentionDays int = 30
 param workerEgressSubnetId string = ''
 param privateEndpointSubnetId string = ''
 param privateDnsZoneIds object = {}
 
 var isPrivate = networkMode == 'private'
+var corePrivate = isPrivate || devPrivateBackends
 
 module storage 'host-storage.bicep' = {
   name: 'worker-host-storage'
@@ -22,7 +32,7 @@ module storage 'host-storage.bicep' = {
     location: location
     tags: tags
     resourceToken: resourceToken
-    isPrivate: isPrivate
+    isPrivate: corePrivate
     workerPrincipalId: workerPrincipalId
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
     privateEndpointSubnetId: privateEndpointSubnetId
@@ -79,6 +89,13 @@ var appSettings = [
   { name: 'PackageJobs__credential', value: 'managedidentity' }
   { name: 'PackageJobs__clientId', value: workerClientId }
   { name: 'TRA_MANAGED_IDENTITY_CLIENT_ID', value: workerClientId }
+  { name: 'TRA_STORAGE_BLOB_ENDPOINT', value: storageBlobEndpoint }
+  { name: 'TRA_COSMOS_ENDPOINT', value: cosmosEndpoint }
+  { name: 'TRA_SEARCH_ENDPOINT', value: searchEndpoint }
+  { name: 'TRA_DOCUMENT_INTELLIGENCE_ENDPOINT', value: documentIntelligenceEndpoint }
+  { name: 'TRA_FOUNDRY_PROJECT_ENDPOINT', value: foundryProjectEndpoint }
+  { name: 'TRA_CLASSIFIER_DEPLOYMENT', value: classifierDeployment }
+  { name: 'TRA_RETENTION_DAYS', value: string(retentionDays) }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
   { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'ClientId=${workerClientId};Authorization=AAD' }
   {
@@ -103,7 +120,7 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     serverFarmId: plan.id
     httpsOnly: true
     publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
-    virtualNetworkSubnetId: isPrivate ? workerEgressSubnetId : null
+    virtualNetworkSubnetId: corePrivate ? workerEgressSubnetId : null
     functionAppConfig: {
       runtime: { name: 'python', version: '3.12' }
       scaleAndConcurrency: {
@@ -130,6 +147,20 @@ resource app 'Microsoft.Web/sites@2024-04-01' = {
     }
   }
   dependsOn: [telemetryAccess]
+}
+
+// Full private mode only: the app's main and SCM hostnames resolve privately through the sites group.
+module appEndpoint '../data/private-endpoint.bicep' = if (isPrivate) {
+  name: 'pe-worker-app'
+  params: {
+    name: 'pe-worker-app-${resourceToken}'
+    location: location
+    tags: tags
+    subnetId: privateEndpointSubnetId
+    targetResourceId: app.id
+    groupId: 'sites'
+    privateDnsZoneId: isPrivate ? privateDnsZoneIds['privatelink.azurewebsites.net'] : ''
+  }
 }
 
 resource scmBasicAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-04-01' = {

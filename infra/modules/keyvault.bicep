@@ -1,17 +1,19 @@
 param location string
 param tags object
 param resourceToken string
-param retentionDays int
+@description('Soft-delete retention in days (7-90). Immutable after vault creation; also the period the name stays reserved and, with purge protection, the irreversible period.')
+@minValue(7)
+@maxValue(90)
+param softDeleteRetentionInDays int = 7
 @allowed(['public', 'private'])
 param networkMode string
+param devPrivateBackends bool = false
 param logAnalyticsWorkspaceId string
 param secretReaderPrincipalIds array
 param privateEndpointSubnetId string = ''
 param privateDnsZoneId string = ''
 
-var isPrivate = networkMode == 'private'
-// Key Vault soft-delete retention must be 7-90 days.
-var softDeleteDays = min(max(retentionDays, 7), 90)
+var isPrivate = networkMode == 'private' || devPrivateBackends
 var secretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6'
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
@@ -23,11 +25,12 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     sku: { family: 'A', name: 'standard' }
     enableRbacAuthorization: true
     enableSoftDelete: true
-    softDeleteRetentionInDays: softDeleteDays
+    enablePurgeProtection: true
+    softDeleteRetentionInDays: softDeleteRetentionInDays
     publicNetworkAccess: isPrivate ? 'Disabled' : 'Enabled'
     networkAcls: {
       defaultAction: isPrivate ? 'Deny' : 'Allow'
-      bypass: 'AzureServices'
+      bypass: isPrivate ? 'None' : 'AzureServices'
     }
   }
 }

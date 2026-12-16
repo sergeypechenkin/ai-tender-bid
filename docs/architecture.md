@@ -53,9 +53,10 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.
 
 ## 5. Environments and networking
-- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default.
-- `demo`: the web app has public ingress protected by Entra ID and one allowed security group. The App Service and Functions use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. This is a new deployment, not an in-place switch.
-- Data-plane bootstrap and smoke tests in `demo` run from the VNet-integrated application/workers. CI performs Bicep builds but does not run authenticated private-network `what-if` or data-plane tests.
+- **Target:** one shared environment for development and demonstrations, using the full-private backend topology described below. An in-place migration of existing `dev` is being prepared; it is not deployed or validated. Do not create a second environment without separate approval. The existing public and mixed configurations are retained for compatibility, not as the target topology.
+- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default. With `devPrivateBackends=true`, Key Vault, Storage (application and Functions host accounts; only the endpoints their usage requires), Cosmos DB and AI Search use private endpoints and private DNS with public access disabled and the apps use VNet integration; other backends stay public. Developers reach those data planes through the selected route: private endpoints reached via VNet peering from another network in a VNet with private DNS resolution. This route is selected but not yet provisioned or validated; its setup is a separate approved issue.
+- Full-private topology: the web app has public ingress protected by Entra ID and one allowed security group. The App Service and Functions use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. An in-place switch requires the reviewed migration and validation described in the infrastructure instructions.
+- Private data-plane bootstrap and smoke tests run from the VNet-integrated application/workers. CI performs Bicep builds but does not run authenticated private-network `what-if` or data-plane tests.
 - Network modules support public and private backend modes without changing the public web ingress. Private endpoint support, DNS, service SKU requirements and Foundry sample compatibility are validated before deployment.
 
 ## 6. Repository layout
@@ -82,7 +83,7 @@ Modules are independent behind the contracts in `src/shared`, so issues can be b
 ## 7. Core data contracts (`src/shared/schemas.py`)
 Implement once, reuse everywhere, never create parallel variants. Every model has `schema_version` and is JSON-serialisable; JSON Schemas are generated from them for structured outputs.
 - `Package`: id, name, uploaded_by, created_at, retention_until, files[]
-- `PackageFile`: id, name, sha256, mime_type, role (`source` | `template_to_fill`), doc_type, document_number, revision, revision_status, duplicate_of
+- `PackageFile`: id, name, sha256, mime_type, role (`source` | `template_to_fill`), doc_type, document_number, revision, revision_status, revision_flags (`superseded` | `conflicting`), duplicate_of
 - `FieldSchema`: template_file_id, template_hash, sections[], line_items[], fields[] (`field_id`, `label`, `location`, `expected_type`, `unit_hint`, `synonyms`, `per_line_item`)
 - `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes; provenance is status-specific and includes a stable structural locator where page numbers do not apply
 - `TenderSummary`: key dates, validity, guarantees, T&C highlights, LDs, Incoterms, delivery, SDRL items, VTA/VTC list, risks[], conflicts[], manufacturer_decisions[]
@@ -98,12 +99,22 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 
 ## 9. Data residency and retention
 - Model deployments are Data Zone Standard (EU); data at rest stays in `swedencentral`.
-- Packages are scheduled for deletion after 30 days by default using Blob lifecycle policy and Cosmos DB TTL, plus background cleanup for search entries and orchestration history. Manual deletion is asynchronous and its completion is visible to the user.
-- Service-level backup, soft-delete, and lifecycle execution windows mean deletion is not necessarily physically immediate. Document these limits; never claim that all copies disappear at the instant a delete request is accepted.
+- Packages expire 30 days (`retention_days`) after creation. Three mechanisms cooperate; none is instant:
+  - **Blob lifecycle** deletes `packages/` and `outputs/` blobs 30 days after blob creation. Azure runs lifecycle policies about once a day, so removal can lag by up to a day or more.
+  - **Cosmos DB TTL** on `packages`, `jobs` and `results` is a backstop set one day longer than retention (it restarts on every write and cannot reach search or orchestration history).
+  - **Cleanup function** (timer, every 15 minutes by default) deletes every package whose `retention_until` has passed or whose deletion was requested: it terminates and purges the package's Durable orchestration history, removes its `package-chunks` search entries, its blobs (`packages/<id>/`, `outputs/<kind>/<id>/`), its `jobs` and `results` items, and finally the package document. The package document goes last so an interrupted deletion is found and resumed by the next run.
+- **Manual deletion** is asynchronous. `DELETE /api/packages/{id}` only records `deletion_requested_at` (the web identity cannot delete Cosmos items, search entries or history) and returns `202`; further changes to the package are refused. The next cleanup run performs the deletion, typically within about 15 minutes, longer if an orchestration is still stopping. Once the package document disappears (`404`), the active data is gone.
+- Search entries are removed with a `package_id` filter; the catalog index is never touched.
+- Service-level backup, soft-delete, and lifecycle execution windows mean deletion is not necessarily physically immediate. Document these limits; never claim that all copies disappear at the instant a delete request is accepted. What applies to this deployment:
+  - **Cosmos DB:** the account uses Azure's default periodic backup (a full backup about every 4 hours, the latest two kept; the template does not override `backupPolicy`). Deleted items can remain in those service backups for a few hours and are restorable only through Azure support.
+  - **Blob Storage:** the template configures no blob/container soft delete or versioning. If someone enables them on the account out of band, deleted blobs stay recoverable until that window ends.
+  - **AI Search:** deletes take effect for queries once applied; physical removal from index storage follows the service's internal merges. There is no customer-visible soft delete or backup.
+  - **Durable Task Scheduler:** history is purged explicitly on deletion; the scheduler's own auto-purge (30 days after a terminal state by default) covers anything missed.
+  - **Logs:** Log Analytics and Application Insights keep IDs, counts and durations (no content) for the workspace retention period (`retentionDays`).
 
 ## 10. Local development and validation
 - Unit tests use mocks; do not require a storage emulator configured with shared keys.
-- Azure integration tests use developer Entra credentials against the public `dev` environment and are explicitly marked and skipped by default.
-- `demo` private-service smoke tests run through the VNet-integrated application/workers; no VNet-connected CI runner is assumed.
+- Azure integration tests use developer Entra credentials and are explicitly marked and skipped by default. Private-service access requires a VNet-connected route.
+- Private-service smoke tests run through the VNet-integrated application/workers; no VNet-connected CI runner is assumed.
 - Validate model availability, deployment type, structured-output and vision support, content-filter applicability, quota and deployable capacity before provisioning. Embedding deployments do not receive text-model content filters.
 - Evaluation uses labelled synthetic fixtures, reports unsupported formats and unmeasured criteria, and may read a Manufacturer-approved sample package uploaded through the authenticated web app to Blob Storage. Never copy sample documents into the repository.

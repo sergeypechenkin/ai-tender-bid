@@ -1,0 +1,281 @@
+"""Tender summary and risk report (DOCX) built from ``TenderSummary`` and ``FieldValue``s.
+
+Pure rendering: nothing is inferred or decided here. Every item shows only the provenance it
+actually carries; items without a source say so instead of inventing one.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from io import BytesIO
+from pathlib import Path
+
+from docx import Document
+from docx.document import Document as DocumentType
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.table import _Cell  # pyright: ignore[reportPrivateUsage]
+
+from src.shared.schemas import (
+    STATUS_COLOURS,
+    Candidate,
+    FieldValue,
+    Risk,
+    Status,
+    SummaryItem,
+    TenderSummary,
+)
+
+_NL = chr(10)
+NO_SOURCE = "No source cited"
+NONE_FOUND = "None identified."
+SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+SEVERITY_COLOURS = {"high": "FF9999", "medium": "FFC000", "low": "C6EFCE"}
+
+# Field values surfaced as open points, in report order.
+_OPEN_STATUSES = (Status.VTA, Status.VTC, Status.MANUFACTURER_DECISION, Status.CONFLICT)
+
+
+def format_location(page: int | None, locator: str | None) -> str:
+    parts = []
+    if page is not None:
+        parts.append(f"p. {page}")
+    if locator:
+        parts.append(locator)
+    return ", ".join(parts)
+
+
+def format_source(document: str | None, page: int | None, locator: str | None) -> str:
+    if not document:
+        return NO_SOURCE
+    location = format_location(page, locator)
+    return f"{document}, {location}" if location else document
+
+
+def format_candidate(candidate: Candidate) -> str:
+    value = candidate.value + (f" {candidate.unit}" if candidate.unit else "")
+    revision = f" (rev {candidate.revision})" if candidate.revision else ""
+    source = format_source(candidate.source_document, candidate.page, candidate.locator)
+    return f"{value} - {source}{revision}"
+
+
+def field_value_source(fv: FieldValue) -> str:
+    """Status-appropriate provenance for a field value; never fabricated."""
+    if fv.status is Status.EXTRACTED:
+        return format_source(fv.source_document, fv.page, fv.locator)
+    if fv.status is Status.SUGGESTED and fv.catalog_reference is not None:
+        ref = fv.catalog_reference
+        return "Catalog: " + format_source(ref.document, ref.page, ref.locator)
+    if fv.status is Status.PROFILE and fv.profile_reference:
+        return f"Manufacturer profile: {fv.profile_reference}"
+    if fv.status is Status.CONFLICT:
+        return "; ".join(format_candidate(c) for c in fv.candidates)
+    if fv.source_document:
+        return format_source(fv.source_document, fv.page, fv.locator)
+    return NO_SOURCE
+
+
+def _shade(cell: _Cell, colour: str) -> None:
+    props = cell._tc.get_or_add_tcPr()  # pyright: ignore[reportPrivateUsage]
+    shading = OxmlElement("w:shd")
+    shading.set(qn("w:val"), "clear")
+    shading.set(qn("w:color"), "auto")
+    shading.set(qn("w:fill"), colour)
+    props.append(shading)
+
+
+def _table(doc: DocumentType, headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    table = doc.add_table(rows=1, cols=len(headers))
+    table.style = "Table Grid"
+    for cell, header in zip(table.rows[0].cells, headers, strict=True):
+        cell.text = ""
+        cell.paragraphs[0].add_run(header).bold = True
+    for row in rows:
+        cells = table.add_row().cells
+        for cell, text in zip(cells, row, strict=True):
+            cell.text = text
+
+
+def _items_section(doc: DocumentType, title: str, items: Sequence[SummaryItem]) -> None:
+    doc.add_heading(title, level=2)
+    if not items:
+        doc.add_paragraph(NONE_FOUND)
+        return
+    rows = []
+    for item in items:
+        source = format_source(item.source_document, item.page, item.locator)
+        rows.append([item.label, item.text, source, item.quote or ""])
+    _table(doc, ["Item", "Detail", "Source", "Quote"], rows)
+
+
+def _risks_section(doc: DocumentType, risks: Sequence[Risk]) -> None:
+    doc.add_heading("Risks", level=1)
+    if not risks:
+        doc.add_paragraph(NONE_FOUND)
+        return
+    ordered = sorted(risks, key=lambda r: SEVERITY_ORDER[r.severity])
+    _table(
+        doc,
+        ["Severity", "Risk", "Description", "Source", "Quote"],
+        [
+            [
+                r.severity.upper(),
+                r.title,
+                r.description,
+                format_source(r.source_document, r.page, r.locator),
+                r.quote or "",
+            ]
+            for r in ordered
+        ],
+    )
+    table = doc.tables[-1]
+    for risk, row in zip(ordered, table.rows[1:], strict=True):
+        _shade(row.cells[0], SEVERITY_COLOURS[risk.severity])
+
+
+def _conflicts_section(
+    doc: DocumentType,
+    summary: TenderSummary,
+    values: Sequence[FieldValue],
+    labels: Mapping[str, str],
+) -> None:
+    doc.add_heading("Conflicts", level=1)
+    doc.add_paragraph(
+        "Conflicts are reported, not resolved. Any recommendation is labelled as such and "
+        "needs a decision by the Manufacturer."
+    )
+    rows: list[list[str]] = []
+    for conflict in summary.conflicts:
+        rows.append(
+            [
+                conflict.label,
+                _NL.join(format_candidate(c) for c in conflict.candidates),
+                f"Recommendation (not a decision): {conflict.recommendation}"
+                if conflict.recommendation
+                else "",
+            ]
+        )
+    for fv in values:
+        if fv.status is Status.CONFLICT:
+            rows.append(
+                [
+                    _label(fv, labels),
+                    _NL.join(format_candidate(c) for c in fv.candidates),
+                    fv.notes or "",
+                ]
+            )
+    if not rows:
+        doc.add_paragraph(NONE_FOUND)
+        return
+    _table(doc, ["Conflict", "Candidates and sources", "Recommendation / notes"], rows)
+
+
+def _label(fv: FieldValue, labels: Mapping[str, str]) -> str:
+    label = labels.get(fv.field_id, fv.field_id)
+    return f"{label} [{fv.line_item_key}]" if fv.line_item_key else label
+
+
+def _field_values_section(
+    doc: DocumentType,
+    title: str,
+    statuses: Sequence[Status],
+    values: Sequence[FieldValue],
+    labels: Mapping[str, str],
+) -> list[FieldValue]:
+    doc.add_heading(title, level=2)
+    matching = [fv for fv in values if fv.status in statuses]
+    if not matching:
+        doc.add_paragraph(NONE_FOUND)
+        return matching
+    _table(
+        doc,
+        ["Field", "Status", "Value", "Source / reference", "Notes"],
+        [
+            [
+                _label(fv, labels),
+                fv.status.value,
+                (fv.value or "") + (f" {fv.unit}" if fv.value and fv.unit else ""),
+                field_value_source(fv),
+                fv.notes or "",
+            ]
+            for fv in matching
+        ],
+    )
+    table = doc.tables[-1]
+    for fv, row in zip(matching, table.rows[1:], strict=True):
+        _shade(row.cells[1], STATUS_COLOURS[fv.status])
+    return matching
+
+
+def build_summary_report(
+    summary: TenderSummary,
+    field_values: Sequence[FieldValue] = (),
+    field_labels: Mapping[str, str] | None = None,
+    *,
+    title: str = "Tender Summary and Risk Report",
+) -> DocumentType:
+    """Render the report. ``field_labels`` maps ``field_id`` to a human label."""
+    labels = field_labels or {}
+    doc = Document()
+    doc.add_heading(title, level=0)
+    doc.add_paragraph(
+        "Draft for Manufacturer review. Nothing in this report accepts terms, prices or "
+        "deviations on behalf of the Manufacturer."
+    )
+
+    doc.add_heading("Key terms", level=1)
+    _items_section(doc, "Key dates", summary.key_dates)
+    singles = [
+        item for item in (summary.validity, summary.incoterms, summary.delivery) if item is not None
+    ]
+    _items_section(doc, "Validity, Incoterms and delivery", singles)
+    _items_section(doc, "Guarantees", summary.guarantees)
+    _items_section(doc, "Terms and conditions highlights", summary.tc_highlights)
+    _items_section(doc, "Liquidated damages", summary.liquidated_damages)
+    _items_section(doc, "SDRL items", summary.sdrl_items)
+
+    doc.add_heading("Open points", level=1)
+    _items_section(doc, "VTA / VTC", summary.vta_vtc)
+    _field_values_section(
+        doc, "VTA / VTC field values", (Status.VTA, Status.VTC), field_values, labels
+    )
+    _items_section(doc, "Manufacturer decisions", summary.manufacturer_decisions)
+    _field_values_section(
+        doc,
+        "Manufacturer decision field values",
+        (Status.MANUFACTURER_DECISION,),
+        field_values,
+        labels,
+    )
+
+    _conflicts_section(doc, summary, field_values, labels)
+    _risks_section(doc, summary.risks)
+
+    doc.add_heading("Status legend", level=1)
+    legend = doc.add_table(rows=0, cols=2)
+    legend.style = "Table Grid"
+    for status in Status:
+        cells = legend.add_row().cells
+        cells[0].text = status.value
+        _shade(cells[0], STATUS_COLOURS[status])
+        cells[1].text = "Open point" if status in _OPEN_STATUSES else ""
+    return doc
+
+
+def write_summary_report(
+    path: Path | str,
+    summary: TenderSummary,
+    field_values: Sequence[FieldValue] = (),
+    field_labels: Mapping[str, str] | None = None,
+) -> None:
+    build_summary_report(summary, field_values, field_labels).save(str(path))
+
+
+def summary_report_bytes(
+    summary: TenderSummary,
+    field_values: Sequence[FieldValue] = (),
+    field_labels: Mapping[str, str] | None = None,
+) -> bytes:
+    buffer = BytesIO()
+    build_summary_report(summary, field_values, field_labels).save(buffer)
+    return buffer.getvalue()

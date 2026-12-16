@@ -88,6 +88,7 @@ class PackageFile(ContractModel):
     document_number: str | None = None
     revision: str | None = None
     revision_status: str | None = None
+    revision_flags: list[Literal["superseded", "conflicting"]] = Field(default_factory=list)
     duplicate_of: str | None = None
 
 
@@ -98,6 +99,31 @@ class Package(ContractModel):
     created_at: datetime
     retention_until: datetime
     files: list[PackageFile] = Field(default_factory=list)
+
+
+class UploadRecord(ContractModel):
+    upload_id: str
+    filename: str
+    size_bytes: int = Field(ge=0)
+    content_type: str | None = None
+    blob_name: str
+    uploaded_at: datetime
+
+
+class PreparationIssue(ContractModel):
+    code: str
+    message: str
+    path: str | None = None
+    file_id: str | None = None
+
+
+class PreparedPackage(Package):
+    uploads: list[UploadRecord] = Field(default_factory=list)
+    preparation_status: Literal["none", "requested", "prepared", "failed"] = "none"
+    preparation_job_id: str | None = None
+    preparation_issues: list[PreparationIssue] = Field(default_factory=list)
+    # Manual deletion request: the web app only records it; the retention cleanup removes the data.
+    deletion_requested_at: datetime | None = None
 
 
 # --- Template field schema -----------------------------------------------------------------
@@ -365,6 +391,9 @@ class ManufacturerProfile(ContractModel):
 ALL_CONTRACTS: Final[tuple[type[ContractModel], ...]] = (
     Package,
     PackageFile,
+    UploadRecord,
+    PreparationIssue,
+    PreparedPackage,
     FieldSchema,
     FieldValue,
     TenderSummary,

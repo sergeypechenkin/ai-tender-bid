@@ -1,0 +1,105 @@
+// Mirrors src/shared/schemas.py and src/webapp/models.py. Keep field names identical.
+
+export type FileRole = "source" | "template_to_fill";
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type PreparationStatus = "none" | "requested" | "prepared" | "failed";
+
+export interface PackageFile {
+  id: string;
+  name: string;
+  sha256: string;
+  mime_type: string;
+  role: FileRole;
+  doc_type: string | null;
+  document_number: string | null;
+  revision: string | null;
+  revision_status: string | null;
+  revision_flags: ("superseded" | "conflicting")[];
+  duplicate_of: string | null;
+}
+
+export interface UploadRecord {
+  upload_id: string;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+  blob_name: string;
+  uploaded_at: string;
+}
+
+export interface PreparationIssue {
+  code: string;
+  message: string;
+  path: string | null;
+  file_id: string | null;
+}
+
+export interface PackageDoc {
+  id: string;
+  name: string;
+  uploaded_by: string;
+  created_at: string;
+  retention_until: string;
+  files: PackageFile[];
+  uploads: UploadRecord[];
+  preparation_status: PreparationStatus;
+  preparation_job_id: string | null;
+  preparation_issues: PreparationIssue[];
+}
+
+export interface JobError {
+  step: string;
+  message: string;
+}
+
+export interface Job {
+  job_id: string;
+  package_id: string;
+  status: JobStatus;
+  current_step: string | null;
+  completed_steps: string[];
+  progress_percent: number;
+  attempt: number;
+  cancel_requested: boolean;
+  timings: Record<string, number>;
+  cost_estimate: number | null;
+  errors: JobError[];
+}
+
+export interface UploadResponse {
+  upload_id: string;
+  filename: string;
+  size_bytes: number;
+  content_type: string | null;
+}
+
+export interface CatalogUploadResponse {
+  blob_name: string;
+  filename: string;
+  size_bytes: number;
+}
+
+// --- Contracts not served by the backend yet (WEB-03 / ORC-02). Assumed shapes. -------------
+
+export type OutputKind = "filled_template" | "summary_report" | "draft_answers";
+
+export interface OutputFile {
+  id: string;
+  name: string;
+  kind: OutputKind;
+  size_bytes: number;
+}
+
+export interface Citation {
+  file_id: string;
+  file_name: string;
+  page: number | null;
+  locator: string | null;
+}
+
+export type ChatEvent =
+  | { type: "delta"; text: string }
+  | { type: "citations"; citations: Citation[] }
+  | { type: "declined"; message: string };
+
+export type DeletionState = "deleting" | "deleted";

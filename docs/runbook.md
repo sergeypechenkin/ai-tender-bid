@@ -7,15 +7,20 @@ Labels: **Available** = exists in the repo today; **Planned [ID]** = depends on 
 Users (Entra ID, one security group)
    |  public HTTPS
 App Service (FastAPI + React) --enqueue--> Storage Queue package-jobs
-   |  VNet egress (demo)                         |
+   |  VNet egress (target)                       |
    v                                             v
-Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet egress in demo)
+Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet egress in target)
 ```
-- `dev`: backend services have public endpoints; access is Entra ID + RBAC only, keys disabled.
-- `demo`: only the web ingress is public. Backends use private endpoints and private DNS, public network access disabled where supported. This is a fresh deployment, not an in-place switch from `dev`.
+- The target is one shared environment for development and demonstrations, with private backend endpoints and public Entra-protected web ingress. In-place migration of the existing `dev` environment is being prepared; it is not deployed or validated.
+- The existing `dev` configuration uses public backend endpoints. The mixed-dev option below is an undeployed compatibility configuration, not the target full-private topology.
 - Mode is selected by the Bicep `networkMode` parameter (`public` | `private`).
   Foundation and Wave 2 are reported deployed in the implementation handoff;
   the complete app topology and acceptance remain incomplete.
+
+### Cosmos DB network access
+- `private`: `publicNetworkAccess` is `Disabled`; a `Sql` private endpoint in the private-endpoint subnet registers in `privatelink.documents.azure.com`. Data-plane access is Entra ID/RBAC only (`disableLocalAuth`). Callers must be VNet-integrated (web app, worker) and resolve the account through that private DNS zone; there is no VNet-connected CI runner, so bootstrap and smoke tests run from the workers.
+- `public` (`dev`): `publicNetworkAccess` stays `Enabled` (Entra ID + RBAC, keys off). This is deliberate: `infra.instructions.md` allows private endpoints only in `private` mode and dev has no VNet. Making Cosmos DB private-only in `public` mode needs a repository-rule change (the issue #72 conflict) plus a dev network with the endpoint, DNS and VNet-integrated callers.
+- Switching a deployed account between modes is a new deployment, not an in-place change.
 
 ## 2. Prerequisites (Planned [INF-01..INF-05])
 - Azure subscription with quota for the Foundry model deployments in `swedencentral` (Data Zone Standard EU, never Global Standard); validate per [INF-06].
@@ -29,6 +34,7 @@ Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet
 ```powershell
 az bicep build --file infra\main.bicep --stdout > $null
 az bicep build-params --file infra\main.public.bicepparam --stdout > $null
+az bicep build-params --file infra\main.mixed.bicepparam --stdout > $null
 az bicep build-params --file infra\main.private.bicepparam --stdout > $null
 ```
 The templates include foundation, Wave 2 and the new **undeployed** INF-04
@@ -36,6 +42,96 @@ worker slice. Worker infrastructure uses the existing worker identity, separate
 keyless host/deployment storage and DTS only, without an Azure Storage durable
 provider fallback. The hello queue starter is disabled by default. There is no
 root `azure.yaml`: **do not use `azd up`**.
+
+### Single-environment migration preparation
+
+`infra/private-network-preparation.bicep` is an undeployed, resource-group
+scoped network-only preparation template. It uses the same VNet, private DNS
+zones, worker NAT and local-side peering as the full-private platform template.
+It does not create backend private endpoints or change backend public access.
+Its peer ID is required; the remote owner separately manages reverse peering
+and DNS forwarding. Review permissions, policy, costs and an exact-revision
+what-if before any deployment. Later endpoint setup, worker/package access,
+cutover and rollback remain separate unresolved migration steps.
+
+`infra/private-endpoints-preparation.bicep` stages private endpoints for the
+existing services after the network and DNS zones exist, without modifying
+their public access. It has not been deployed or validated against Azure.
+Creation alone does not make the services private; an independently reviewed
+cutover and private connectivity verification remain necessary.
+
+For the network owner, the full-private design uses the `privatelink` zones
+for Key Vault, Blob, Queue, Table, Cosmos DB, AI Search, Document Intelligence,
+Foundry, Durable Task Scheduler and the Function app. Custom DNS must resolve
+the services' normal hostnames to the intended private endpoint addresses;
+linking zones to the application VNet alone does not configure the peer's
+custom DNS. Agree on a forwarding/resolver design with the owner, check both
+peering directions and address-space overlap, then verify resolution from the
+actual client network. Neither peering nor DNS changes are authorized by this
+runbook.
+
+### Mixed-dev private networking
+
+This earlier configuration and its fresh-resource-group workflow do **not**
+implement the approved single-environment target. Do not dispatch that workflow
+for the in-place migration.
+
+The optional `devPrivateBackends=true` configuration creates a VNet and private
+DNS for Key Vault, application Storage (Blob and Queue), worker host Storage
+(Blob, Queue and Table), Cosmos DB and AI Search. Their public network access
+and trusted-service firewall bypasses are disabled; service access uses Entra
+ID and RBAC. Document Intelligence, Foundry and Durable Task Scheduler remain
+public in this mode. Worker VNet integration and a NAT gateway with a public
+outbound IP provide access to the remaining public services; NAT does not
+provide an inbound route. Native Azure Monitor platform metrics monitor NAT:
+[NAT Gateway metrics cannot be exported through diagnostic settings](https://learn.microsoft.com/en-us/azure/nat-gateway/monitor-nat-gateway-reference).
+The web host is not yet provisioned; the template outputs its future egress
+subnet. This configuration has not been deployed or integration-tested.
+
+Set `peerVirtualNetworkId` to the approved peer VNet resource ID; it creates
+only the application VNet's side of the peering. Mixed-dev deployment rejects
+an empty peer ID. The peer owner must create
+the reverse peering. Peering is not transitive, and the address spaces must
+not overlap. A linked private DNS zone on the application VNet alone does
+not make the peer's custom DNS resolve private endpoints. Coordinate
+conditional forwarding and private-zone resolution with the DNS owner.
+The checked peer uses custom DNS; its forwarding and effective routes are
+not verified. `infra/main.mixed.bicepparam` is an offline fixture with a
+synthetic peer ID, not deployment configuration.
+
+The separate manual `deploy-private-dev.yml` workflow targets a **fresh,
+already-created empty** resource group named `rg-tender-<environment_name>`
+in `swedencentral`; it rejects the existing `dev` and `demo` names. It binds
+the peer ID, subscription, tenant, environment, issue, cost review and exact
+commit to a what-if receipt, which a later deploy must match. It checks that
+the issue is open, but does not verify issue approval or the cost review;
+these require human review. Provisioning the resource group,
+deployment, remote peering and DNS changes are not authorized by code review.
+Before enabling the flag, obtain a separately approved network setup issue,
+review permissions on both VNets, resource-provider registration, model and
+network quotas, full cost (including eight private endpoints, DNS, NAT, public
+IP, peering and data transfer), and complete Azure validation. A successful
+what-if alone is not approval. The existing public-dev and worker-only
+workflows do not deploy this configuration; the private workflow does not
+authorize worker package deployment.
+
+A human must verify both peerings show `Connected`, private FQDNs resolve to the
+intended endpoint IPs from the actual DNS client network, private services
+reject access outside the private path, and the worker can reach the private
+backends and remaining public services. Validate package deployment and startup
+separately; no private runner or worker smoke endpoint is assumed. The Search
+resource-log confidentiality and existing Azure Policy findings remain open.
+The updated full-private templates also disable trusted-service bypass for
+Key Vault and application Storage, and provide worker outbound NAT. These
+changes are undeployed and require migration and connectivity validation.
+
+A read-only comparison of the exploratory full-private what-if's 25
+unclassified role assignments found 23 matching by principal, role and scope,
+one missing web catalog Blob Data Contributor grant, and one web Cosmos packages
+assignment using a different role than the template. The expected Cosmos
+package-write role definition is absent. Assignment resource names and
+idempotency were not verified; do not apply grants until the exact change set
+and permissions are reviewed.
 
 The [worker runbook](../infra/modules/worker/README.md) documents the offline
 package build, manual OIDC/OneDeploy path and a human-triggered synthetic
@@ -48,7 +144,7 @@ The initial OIDC deployment setup is manual-dispatch only, with plan and cost
 review before deployment; see [deployment access](../infra/bootstrap/README.md).
 Automatic application deployment on merge remains future INF-05 work.
 
-**Worker-only scope:** use the public-dev `infra/worker.bicep` entry point via
+**Worker-only scope (superseded by the private deployment; `scope=worker` is now rejected in `deploy-dev.yml`):** use the public-dev `infra/worker.bicep` entry point via
 manual `deploy-dev.yml`, explicitly choosing `scope=worker` for the plan and
 deployment. Review a fresh exact-commit worker-only preview; do not apply the
 full platform's unrelated backend reconciliation under that approval. Select
@@ -74,8 +170,8 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
   ID-only hello, duplicate/invalid messages, service failure propagation,
   keyless identity/network wiring and symmetric worker-only delegation. They
   do not prove a running Functions host or live Azure acceptance.
-- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials against public `dev`. Never run against real tender data. **Planned**
-- **`demo` smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
+- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned**
+- **Private smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 
 ## 5. Manufacturer profile (future, out of band)
 - No profile upload feature exists in the MVP, and no real profile is available.
@@ -83,16 +179,29 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
 - When a real profile exists, an operator places it in an access-controlled Blob container using their own Entra identity and RBAC, and sets only the blob identifier in configuration. The app reads it with managed identity. Never commit it or put its contents in app settings.
 - Schema: `docs/architecture.md` §8 and `config/manufacturer_profile.example.yaml`. **Planned [FND-02]**
 
-## 6. Catalog refresh (Planned [SUG-01], [WEB-02])
-Admins upload catalog documents (admin role); a background job re-indexes into `catalog-chunks`. Catalog values appear only as `suggested`, with a catalog reference. Document the exact steps when SUG-01 is validated.
+## 6. Catalog refresh (SUG-01 ingestion available; [WEB-02] admin operations planned)
+Admins upload catalog documents (PDF, DOCX, XLSX; admin role) through `PUT /api/catalog/uploads`. A background run then mirrors the `catalog` container into `catalog-chunks`; see [Catalog ingestion](ingestion.md#catalog-ingestion-sug-01). Catalog values appear only as `suggested`, with a catalog reference. Steps:
+1. Upload the catalog files (synthetic only in `dev`).
+2. Run `python -m src.suggestions.catalog` from the VNet-integrated worker or a VNet-connected host with Entra credentials (`TRA_*` endpoint settings, same RBAC as the worker). It prints counts only.
+3. Re-running is safe; to remove a document, delete its blob from the `catalog` container (no delete endpoint yet) and run it again. An empty container empties the index.
+This run is not yet wired to a trigger or deployed worker, and has not been run live (`tests/integration/test_catalog_live.py`, `CATALOG_LIVE=1`).
 
 ## 7. Change model deployments (Planned [INF-02], [INF-06])
-Deployment names and versions are Bicep parameters (reasoning, small, embeddings). To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+Deployment names and versions are Bicep parameters (reasoning, small, embeddings) loaded from `infra/model-deployments.json`. To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+
+**Available, human-run (INF-06):** `python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> --account-name <ais-token>` from a machine on the peered network (the account has public access disabled). It checks listing, `DataZoneStandard` SKU, quota, deployed model/version/capacity, structured output, image input and embeddings, and prints a content-free Markdown record for the issue. See the [INF-06 runbook](../infra/modules/foundry/README.md#inf-06-model-validation-runbook-human-run). No live result has been recorded yet, so the INF-06 acceptance criterion is open.
+
+Current issue follow-up status for #5/#10 is tracked in the [Foundry module runbook](../infra/modules/foundry/README.md#evidence-status-user-reported-not-independently-verified):
+- User-reported **human-identity** data-plane smoke evidence exists for structured output, vision input and embeddings.
+- `Microsoft.DefaultV2` was observed on all three deployments in control-plane metadata.
+- This is partial evidence only: managed-identity smoke execution has not been run, and embeddings-policy behavior remains explicitly `UNVERIFIED`.
 
 ## 8. Cost visibility (Planned [ORC-01], [WEB-02], [INF-03])
 - Per package: token usage and cost estimate stored in the `Job` record and shown in the UI.
 - Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.
 - Logs contain IDs, counts, durations, tokens and cost only, never content.
 
-## 9. Retention
-Packages and outputs are scheduled for deletion after 30 days (Blob lifecycle, Cosmos TTL, background cleanup). Backups and soft-delete mean deletion is not instantaneous. **Planned [RET-01]**
+## 9. Retention (RET-01)
+Packages expire 30 days after creation (`TRA_RETENTION_DAYS`). Blob lifecycle (`packages/`, `outputs/`, daily run) and Cosmos TTL (retention plus one day, a backstop) do the bulk; the `package_cleanup` timer function (`TRA_CLEANUP_SCHEDULE`, default every 15 minutes) removes search entries, Durable orchestration history, blobs, `jobs`/`results` items and finally the package document for expired packages and for manual deletion requests (`DELETE /api/packages/{id}` records the request and returns 202). Deletion is asynchronous, not instant; Cosmos periodic backups (about 4-hourly, latest two kept), optional blob soft delete (not configured by the template), Search internal merges and log retention mean copies can outlive the request briefly. See [architecture section 9](architecture.md#9-data-residency-and-retention).
+
+Operate: failures are logged as `retention.package_failed` (ID and error type only) and fail the invocation; the next run retries. To pause cleanup, set the app setting `AzureWebJobs.package_cleanup.Disabled=true`. The live check is `tests/integration/test_retention_live.py` (`RETENTION_LIVE=1`, see the [worker runbook](../infra/modules/worker/README.md#retention-cleanup-ret-01)); it deletes every due package in the target environment, so use dev only.

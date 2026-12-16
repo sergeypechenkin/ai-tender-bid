@@ -25,12 +25,15 @@ from src.shared.schemas import (
     ManufacturerProfile,
     Package,
     PackageFile,
+    PreparationIssue,
+    PreparedPackage,
     Risk,
     Section,
     Status,
     SummaryItem,
     TenderSummary,
     TokenUsage,
+    UploadRecord,
 )
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -50,6 +53,23 @@ def samples() -> list[ContractModel]:
             files=[PackageFile(id="f1", name="a.xlsx", sha256="0" * 64, mime_type="x/y")],
         ),
         PackageFile(id="f1", name="a.xlsx", sha256="0" * 64, mime_type="x/y", revision="B"),
+        UploadRecord(
+            upload_id="upload1",
+            filename="package.zip",
+            size_bytes=100,
+            blob_name="p1/uploads/upload1",
+            uploaded_at=NOW,
+        ),
+        PreparationIssue(code="unsupported_type", message="Unsupported file type", path="a.bin"),
+        PreparedPackage(
+            id="p1",
+            name="pkg",
+            uploaded_by="u1",
+            created_at=NOW,
+            retention_until=NOW,
+            preparation_status="requested",
+            preparation_job_id="j1",
+        ),
         FieldSchema(
             template_file_id="f1",
             template_hash="h",

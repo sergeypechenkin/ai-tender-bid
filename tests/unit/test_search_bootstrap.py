@@ -14,11 +14,17 @@ PACKAGE_FIELDS = {
     "document_number",
     "revision",
     "page",
+    "locator",
+    "section",
     "line_item_keys",
     "content",
     "vector",
 }
 CATALOG_FIELDS = {
+    "source_document",
+    "source_hash",
+    "chunk_count",
+    "locator",
     "product_line",
     "model",
     "materials",
