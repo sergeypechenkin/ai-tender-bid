@@ -34,7 +34,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
-from src.extraction.quotes import quote_in_text, unit_in_quote, value_in_quote
+from src.extraction.quotes import is_number, quote_in_text, record_mentions, value_in_quote
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
@@ -67,10 +67,17 @@ _MARKER_EVIDENCE: Final = {
 }
 # Yes/No questions that ask the Manufacturer to accept or commit are never answered from text.
 _COMMITMENT = re.compile(
-    r"\b(?:comply|compliance|accept|agree|commit|guarantee|undertake|willing|deviat\w*)\b"
+    r"\b(?:compl(?:y|ies|ied|iance|iant)|accept\w*|agree\w*|commit\w*|guarantee\w*"
+    r"|undertak\w*|willing\w*|deviat\w*)\b"
     r"|\b(?:can|will|would|shall)\s+the\s+manufacturer\b",
     re.IGNORECASE,
 )
+# Offered prices and charges are the Manufacturer's to decide, whatever the field type.
+_OFFER = re.compile(
+    r"\b(?:prices?|costs?|discounts?|fees?|charges?|rates?|lump\s*sum|eur|usd|gbp|nok|sek)\b",
+    re.IGNORECASE,
+)
+_NEGATION = re.compile(r"\b(?:no|not|none|neither|nor|without|excluded|cannot|never)\b", re.I)
 
 _NOTE_REF = re.compile(r"\bnotes?\s+(\d+[A-Za-z]?)\b", re.IGNORECASE)
 _NOTE_DEF = re.compile(r"^[\s|*#>-]*notes?\s+(\d+[A-Za-z]?)\s*[:.)|\u2013\u2014-]", re.I | re.M)
@@ -370,16 +377,47 @@ class _Verified:
     compare: str  # what disagreement between sources is judged on
 
 
+def _field_text(field_def: FieldDef) -> str:
+    return " ".join([field_def.label, *field_def.synonyms, field_def.unit_hint or ""])
+
+
+def _is_choice(field_def: FieldDef) -> bool:
+    return field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN)
+
+
 def is_commitment(field_def: FieldDef) -> bool:
-    """A Yes/No question that asks the Manufacturer to accept or commit to a term."""
-    return field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN) and bool(
-        _COMMITMENT.search(" ".join([field_def.label, *field_def.synonyms]))
-    )
+    """An offer price, or a Yes/No question asking the Manufacturer to accept or commit."""
+    if _OFFER.search(_field_text(field_def)):
+        return True
+    return _is_choice(field_def) and bool(_COMMITMENT.search(_field_text(field_def)))
+
+
+def _grounded_value(
+    field_def: FieldDef, finding: Finding, quote: str
+) -> tuple[str, str | None] | None:
+    """The value and unit as the quote supports them, or None when it does not."""
+    value = (finding.value or "").strip()
+    given = (finding.unit or "").strip() or None
+    if not value:
+        return None
+    if _is_choice(field_def):
+        if re.search(r"\bthe\s+manufacturer\b", field_def.label, re.IGNORECASE):
+            return None  # about the Manufacturer itself: tender text cannot answer it
+        if value.casefold() in ("yes", "no"):
+            # Polarity must agree with the quote; the answer is otherwise semantic.
+            negated = bool(_NEGATION.search(quote))
+            return (value, None) if (value.casefold() == "no") == negated else None
+        return (value, None) if value_in_quote(value, quote) else None
+    if is_number(value):
+        unit = given or field_def.unit_hint
+        return (value, unit) if value_in_quote(value, quote, unit) else None
+    return (value, None) if value_in_quote(value, quote) else None
 
 
 def _verify(
     finding: Finding,
     field_def: FieldDef,
+    key: FieldKey,
     chunks: Mapping[str, ContextChunk],
     files: Mapping[str, PackageFile],
 ) -> _Verified | None:
@@ -388,21 +426,19 @@ def _verify(
         return None
     if not quote_in_text(finding.quote, chunk.content):
         return None
-    file = files[chunk.file_id]
     quote = finding.quote.strip()
+    # A value for one line item must come from a sentence or row that names that item.
+    if key[1] is not None and not record_mentions(quote, chunk.content, key[1]):
+        return None
+    file = files[chunk.file_id]
     outcome = finding.outcome
     if outcome == "extracted" and is_commitment(field_def):
         outcome = "manufacturer_decision"
     if outcome == "extracted":
-        value = (finding.value or "").strip()
-        unit = (finding.unit or "").strip() or None
-        if not value or (unit and not unit_in_quote(unit, quote)):
+        grounded = _grounded_value(field_def, finding, quote)
+        if grounded is None:
             return None
-        # Yes/No and choice answers are semantic; every other value must be stated in its quote.
-        semantic = field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN)
-        if not semantic and not value_in_quote(value, quote):
-            return None
-        return _Verified(finding, chunk, file, outcome, value, unit, value)
+        return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])
     if outcome in ("vta", "vtc"):
         if not _MARKER_EVIDENCE[outcome].search(quote):
             return None
@@ -442,7 +478,7 @@ def decide(
     files: Mapping[str, PackageFile],
 ) -> tuple[FieldValue, int]:
     """The final value for one field and line item, and how many findings were rejected."""
-    verified = [v for f in findings if (v := _verify(f, field_def, chunks, files)) is not None]
+    verified = [v for f in findings if (v := _verify(f, field_def, key, chunks, files)) is not None]
     rejected = len(findings) - len(verified)
     note = f"{rejected} proposed finding(s) dropped: quote not verified." if rejected else None
     if not verified:

@@ -27,7 +27,7 @@ from src.extraction.fields import (
     schema_keys,
 )
 from src.extraction.fields import Finding as ModelFinding
-from src.extraction.quotes import normalise_text, quote_in_text, unit_in_quote, value_in_quote
+from src.extraction.quotes import normalise_text, quote_in_text, value_in_quote
 from src.ingestion.extract import Block
 from src.ingestion.index import chunk_blocks, to_document
 from src.shared.schemas import (
@@ -326,14 +326,42 @@ def test_ambiguous_numerals_must_match_exactly_as_written() -> None:
     assert not quote_in_text("capacity 1,250", "capacity 1,250,000 kg")
 
 
-def test_unit_must_be_in_the_quote_or_a_spelling_of_the_same_unit() -> None:
-    assert unit_in_quote("barg", "Pressure 15.0 barg")
-    assert unit_in_quote("barg", "Pressure 15.0 bar(g)")
-    assert unit_in_quote("inch", "inlet 3 inches")
-    assert not unit_in_quote("bara", "Pressure 15.0 barg")
-    assert not unit_in_quote("psig", "Pressure 15.0 barg")
-    assert unit_in_quote("pcs", "Quantity 8 pcs")  # unregistered units must appear literally
-    assert not unit_in_quote("pcs", "Quantity 8 units")
+def test_value_and_unit_are_verified_together() -> None:
+    both = "Pressure 10 barg and 100 psig"
+    assert value_in_quote("10", both, "barg")
+    assert value_in_quote("100", both, "psig")
+    assert not value_in_quote("10", both, "psig")  # 10 and psig both occur, but not together
+    assert value_in_quote("15", "Pressure 15.0 bar(g)", "barg")  # same unit, other spelling
+    assert not value_in_quote("15.0", "Pressure 15.0 barg", "bara")
+    assert value_in_quote("3", "inlet 3 inch", "inches")
+    assert value_in_quote("3", "inlet 3 in", "inch")
+    assert not value_in_quote("3", "Inlet size 3 mm in carbon steel", "inch")  # 'in' is a word
+    assert value_in_quote("8", "Quantity 8 pcs", "pcs")  # unregistered units appear literally
+    assert not value_in_quote("8", "Quantity 8 units", "pcs")
+
+
+def test_numeric_fragments_next_to_identifiers_fractions_and_groups_are_rejected() -> None:
+    assert not value_in_quote("10", "Maximum pressure 10\u00b3 bar")
+    assert not value_in_quote("101", "Tag PSV-101: set pressure 15 barg")
+    assert not value_in_quote("2", "Pipe size 1/2 inch")
+    assert not value_in_quote("1", "Pipe size 1/2 inch")
+    assert not value_in_quote("15", "Set pressure 15.5 barg")
+    assert not value_in_quote("250", "Capacity 1 250 kg")
+    assert not value_in_quote("1", "Capacity 1 250 kg")
+    assert not value_in_quote("1250", "Capacity 1 250 kg")
+    assert value_in_quote("15.5", "Set pressure 15.5 barg")
+    assert value_in_quote("-0.5", "Minimum -0.5 degC")
+
+
+def test_quote_boundaries_cover_punctuation_signs_and_groups() -> None:
+    assert not quote_in_text("Set pressure 15.", "Set pressure 15.5 barg")
+    assert quote_in_text("Set pressure 15.", "Set pressure 15. Next sentence")
+    assert not quote_in_text("5 barg", "Set pressure .5 barg")
+    assert not quote_in_text(".5 degC", "Minimum -.5 degC")
+    assert not quote_in_text("250 kg", "Capacity 1 250 kg")
+    assert not quote_in_text("Capacity 1", "Capacity 1 250 kg")
+    assert not quote_in_text("pipe 1", "pipe 1/2 inch")
+    assert not quote_in_text("101 barg", "Tag PSV-101 barg")
 
 
 # --------------------------------------------------------------------------------------
@@ -552,7 +580,145 @@ def test_a_commitment_question_is_never_answered_from_the_document() -> None:
         chunks,
         FILES,
     )
-    assert answer.status is Status.EXTRACTED and answer.value == "Yes"
+    assert (
+        answer.status is Status.NOT_SPECIFIED
+    )  # a requirement is no proof the Manufacturer holds it
+    requirement = FieldDef(
+        field_id="certs",
+        label="Are material certificates required?",
+        location="T!3",
+        expected_type=ExpectedType.CHOICE,
+    )
+    chunks = {
+        "C1": ContextChunk("C1", "fb", "Material certificates are required.", page=3),
+        "C2": ContextChunk("C2", "fb", "Material certificates are not required.", page=3),
+    }
+    yes, _ = decide(
+        requirement,
+        ("certs", None),
+        [finding("C1", "certificates are required", "Yes")],
+        chunks,
+        FILES,
+    )
+    assert yes.status is Status.EXTRACTED and yes.value == "Yes"
+    for ref, quote, wrong in (
+        ("C2", "certificates are not required", "Yes"),
+        ("C1", "certificates are required", "No"),
+    ):
+        bad, rejected = decide(
+            requirement, ("certs", None), [finding(ref, quote, wrong)], chunks, FILES
+        )
+        assert (
+            bad.status is Status.NOT_SPECIFIED and rejected == 1
+        )  # polarity contradicts the quote
+    dropdown = FieldDef(
+        field_id="fluid", label="Fluid", location="T!4", expected_type=ExpectedType.CHOICE
+    )
+    steam = {"C1": ContextChunk("C1", "fb", "Fluid: Saturated steam", page=3)}
+    water, _ = decide(
+        dropdown, ("fluid", None), [finding("C1", "Fluid: Saturated steam", "Water")], steam, FILES
+    )
+    assert water.status is Status.NOT_SPECIFIED
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Acceptance of payment terms?",
+        "Are the payment terms accepted?",
+        "Is the offer compliant?",
+        "Does the Manufacturer comply with the schedule?",
+        "Does the Manufacturer agree to the LDs?",
+    ],
+)
+def test_inflected_commitment_wording_is_never_answered(label: str) -> None:
+    field_def = FieldDef(
+        field_id="q", label=label, location="T!5", expected_type=ExpectedType.CHOICE
+    )
+    chunks = {"C1": ContextChunk("C1", "fb", "Payment terms are 60 days net.", page=3)}
+    value, _ = decide(
+        field_def,
+        ("q", None),
+        [finding("C1", "Payment terms are 60 days net", "Yes")],
+        chunks,
+        FILES,
+    )
+    assert value.status is Status.MANUFACTURER_DECISION and value.value is None
+
+
+def test_an_offer_price_is_never_taken_from_a_contractor_budget() -> None:
+    price = FieldDef(
+        field_id="price",
+        label="Unit price (EUR)",
+        location="T!6",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="EUR",
+    )
+    chunks = {"C1": ContextChunk("C1", "fb", "Budget for the valves is 500 EUR each.", page=3)}
+    value, _ = decide(
+        price,
+        ("price", None),
+        [finding("C1", "Budget for the valves is 500 EUR", "500", unit="EUR")],
+        chunks,
+        FILES,
+    )
+    assert value.status is Status.MANUFACTURER_DECISION and value.value is None
+
+
+def test_missing_unit_cannot_change_the_meaning_of_a_number() -> None:
+    pressure = FieldDef(
+        field_id="p",
+        label="Set pressure",
+        location="T!7",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+    )
+    chunks = {
+        "C1": ContextChunk("C1", "fb", "Pressure 15 psig", page=1),
+        "C2": ContextChunk("C2", "fb", "Pressure 15 barg", page=1),
+        "C3": ContextChunk("C3", "fb", "Pressure 15", page=1),
+    }
+    bad, rejected = decide(
+        pressure, ("p", None), [finding("C1", "Pressure 15 psig", "15")], chunks, FILES
+    )
+    assert bad.status is Status.NOT_SPECIFIED and rejected == 1
+    unitless, _ = decide(pressure, ("p", None), [finding("C3", "Pressure 15", "15")], chunks, FILES)
+    assert unitless.status is Status.NOT_SPECIFIED  # a unit hint needs a unit in the source
+    ok, _ = decide(pressure, ("p", None), [finding("C2", "Pressure 15 barg", "15")], chunks, FILES)
+    assert ok.status is Status.EXTRACTED and ok.unit == "barg"
+    wrong_pair = {"C1": ContextChunk("C1", "fb", "Pressure 10 barg and 100 psig", page=1)}
+    mixed, _ = decide(
+        pressure,
+        ("p", None),
+        [finding("C1", "Pressure 10 barg and 100 psig", "10", unit="psig")],
+        wrong_pair,
+        FILES,
+    )
+    assert mixed.status is Status.NOT_SPECIFIED
+
+
+def test_a_line_item_value_must_come_from_a_row_that_names_the_item() -> None:
+    pressure = FieldDef(
+        field_id="p",
+        label="Set pressure",
+        location="T!8",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+        per_line_item=True,
+    )
+    table = "| Tag | Set pressure |\n| --- | --- |\n| V1 | 12 barg |\n| V2 | 20 barg |"
+    prose = "Tag V1: set pressure 12 barg\nand outlet 4 inch. Tag V2: set pressure 20 barg."
+    for text in (table, prose):
+        chunks = {"C1": ContextChunk("C1", "fb", text, locator="table 1")}
+        mine, _ = decide(pressure, ("p", "V1"), [finding("C1", "12 barg", "12")], chunks, FILES)
+        assert mine.status is Status.EXTRACTED and mine.value == "12"
+        other, rejected = decide(
+            pressure, ("p", "V1"), [finding("C1", "20 barg", "20")], chunks, FILES
+        )
+        assert other.status is Status.NOT_SPECIFIED and rejected == 1
+    general = {"C1": ContextChunk("C1", "fb", "All valves: 12 barg", locator="paragraph 1")}
+    unnamed, _ = decide(pressure, ("p", "V1"), [finding("C1", "12 barg", "12")], general, FILES)
+    assert unnamed.status is Status.NOT_SPECIFIED
 
 
 def test_differing_requirements_are_a_conflict_even_when_unanswered() -> None:

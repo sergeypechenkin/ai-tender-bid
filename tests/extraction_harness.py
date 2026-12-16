@@ -93,8 +93,9 @@ class FixturePackage:
 def build_package(name: str) -> FixturePackage:
     root = FIXTURES / name
     expected: dict[str, Any] = json.loads((root / "expected.json").read_text("utf-8"))
+    # The OCR text of the scanned page: its printed title (tools/build_fixtures.py) plus the label.
     scanned = {
-        Path(s["file"]).name: s["ocr_expected_text"]
+        Path(s["file"]).name: f"Datasheet addendum for PSV-103\n{s['ocr_expected_text']}"
         for s in expected.get("adversarial", {}).get("scanned_pages", [])
     }
     files: list[PackageFile] = []
