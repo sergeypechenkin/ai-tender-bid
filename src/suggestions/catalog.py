@@ -270,9 +270,7 @@ async def _ingest_source(
     result.issues.extend(CatalogIssue(i.code, name) for i in issues)
     if not complete:
         result.incomplete += 1
-    unreadable_pages = {
-        i.page for i in issues if i.page is not None and not is_complete([i])
-    }
+    unreadable_pages = {i.page for i in issues if i.page is not None and not is_complete([i])}
     documents = build_documents(
         path.name,
         sha256,
