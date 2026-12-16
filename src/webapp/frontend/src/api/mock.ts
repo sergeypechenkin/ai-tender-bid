@@ -334,6 +334,9 @@ export function mockCoreApi(store: KeyValueStore, now: () => number = Date.now):
       const pkg = get(id);
       if (!pkg.uploads.length) throw new ApiError(409, "Upload at least one file first");
       if (pkg.preparation_status === "prepared") throw new ApiError(409, "Package is already prepared");
+      if (pkg.preparation_status === "requested" && pkg.preparation_job_id) {
+        return { package_id: id, job_id: pkg.preparation_job_id };
+      }
       const jobId = crypto.randomUUID().replaceAll("-", "");
       save({ ...pkg, preparation_status: "requested", preparation_job_id: jobId, _requestedAt: now() });
       return { package_id: id, job_id: jobId };

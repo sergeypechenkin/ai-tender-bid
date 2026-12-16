@@ -76,6 +76,13 @@ describe("mock pending API", () => {
     expect(job).toMatchObject({ status: "succeeded", attempt: 2 });
   });
 
+  it("does not persist the live package name in a mock run", async () => {
+    const store = memoryStore();
+    const api = mockPendingApi(store, Date.now, async () => ({ name: "Confidential synthetic label", files: [] }));
+    await api.startProcessing("p");
+    expect(store.getItem("tra.mock.runs")).not.toContain("Confidential synthetic label");
+  });
+
   it("completes deletion asynchronously", async () => {
     const store = memoryStore();
     let now = 0;
@@ -89,6 +96,31 @@ describe("mock pending API", () => {
 });
 
 describe("mock core API", () => {
+  it("preserves concurrent uploads and rejects completion after preparation starts", async () => {
+    const api = mockCoreApi(memoryStore());
+    const pkg = await api.createPackage("Synthetic");
+    const first = new File(["a"], "first.pdf");
+    const second = new File(["b"], "second.pdf");
+    await Promise.all([api.uploadFile(pkg.id, first, () => undefined), api.uploadFile(pkg.id, second, () => undefined)]);
+    expect((await api.getPackage(pkg.id)).uploads.map((u) => u.filename)).toEqual(["first.pdf", "second.pdf"]);
+    const pending = api.uploadFile(pkg.id, first, () => undefined);
+    await api.prepare(pkg.id);
+    await expect(pending).rejects.toMatchObject({ status: 409 });
+    expect((await api.getPackage(pkg.id)).uploads).toHaveLength(2);
+  });
+
+  it("reuses the preparation job and progress on retry", async () => {
+    let now = 0;
+    const api = mockCoreApi(memoryStore(), () => now);
+    const pkg = await api.createPackage("Synthetic");
+    await api.uploadFile(pkg.id, new File(["a"], "source.pdf"), () => undefined);
+    const first = await api.prepare(pkg.id);
+    now += 1000;
+    const retry = await api.prepare(pkg.id);
+    expect(retry).toEqual(first);
+    expect((await api.getJob(pkg.id, first.job_id)).progress_percent).toBeGreaterThan(0);
+  });
+
   it("prepares uploads, flags duplicates and rejects unsupported templates", async () => {
     const store = memoryStore();
     let now = 0;
