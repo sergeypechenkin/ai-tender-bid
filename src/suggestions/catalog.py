@@ -26,6 +26,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Protocol
 
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
+
 from src.ingestion.extract import (
     Block,
     ExtractionIssue,
@@ -35,6 +42,7 @@ from src.ingestion.extract import (
     extract_blocks,
     is_complete,
 )
+from src.shared.clients import ConfigurationError
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
 
@@ -121,9 +129,16 @@ class Embedder(Protocol):
 # --------------------------------------------------------------------------------------
 
 
-def chunk_id(sha256: str, index: int) -> str:
-    """Search-key-safe id; the hash groups a source's chunks, the version retires old ones."""
-    return f"{sha256[:32]}-v{INGEST_VERSION}-{index:05d}"
+def chunk_prefix(sha256: str, embeddings_deployment: str) -> str:
+    """Id prefix of one source's chunks. The hash groups them; the embeddings deployment and the
+    ingest version are part of it, so changing either re-ingests and retires the old chunks.
+    A model upgrade behind the same deployment name is not detected (use a new name)."""
+    tag = hashlib.sha256(embeddings_deployment.encode()).hexdigest()[:6]
+    return f"{sha256[:32]}-{tag}-v{INGEST_VERSION}-"
+
+
+def chunk_id(prefix: str, index: int) -> str:
+    return f"{prefix}{index:05d}"
 
 
 def _hard_split(line: str, limit: int) -> list[str]:
@@ -197,17 +212,20 @@ def derive_facets(text: str, product_line: str | None) -> dict[str, Any]:
 
 
 def build_documents(
-    source_document: str, sha256: str, chunks: Sequence[Chunk], complete: bool
+    source_document: str, sha256: str, prefix: str, chunks: Sequence[Chunk], complete: bool
 ) -> list[dict[str, Any]]:
     """Index documents without vectors. ``chunk_count`` is the source's total chunk count, or 0
     when extraction had retryable gaps so the next run re-ingests instead of skipping it."""
     documents: list[dict[str, Any]] = []
     product_line: str | None = None
+    section: str | None = None
     for index, chunk in enumerate(chunks):
+        if chunk.section != section:  # a new sheet/section must not inherit the last product line
+            section, product_line = chunk.section, None
         product_line = product_line_of(chunk.text) or product_line
         documents.append(
             {
-                "id": chunk_id(sha256, index),
+                "id": chunk_id(prefix, index),
                 "source_document": source_document,
                 "source_hash": sha256,
                 "chunk_count": len(chunks) if complete else 0,
@@ -220,9 +238,8 @@ def build_documents(
     return documents
 
 
-def indexed_ids(sha256: str, existing: Sequence[IndexedChunk]) -> list[str] | None:
-    """Ids of a fully indexed, current-version copy of the source, else ``None``."""
-    prefix = f"{sha256[:32]}-v{INGEST_VERSION}-"
+def indexed_ids(prefix: str, existing: Sequence[IndexedChunk]) -> list[str] | None:
+    """Ids of a fully indexed copy of the source for this embeddings deployment, else ``None``."""
     mine = [e for e in existing if e.id.startswith(prefix)]
     if mine and all(e.chunk_count == len(mine) for e in mine):
         return [e.id for e in mine]
@@ -258,6 +275,7 @@ async def _ingest_source(
     result: CatalogResult,
 ) -> list[str]:
     path = PurePosixPath(name)
+    prefix = chunk_prefix(sha256, settings.embeddings_deployment)
     issues: list[ExtractionIssue] = []
     usage = Usage()
     blocks = await extract_blocks(
@@ -272,8 +290,9 @@ async def _ingest_source(
         result.incomplete += 1
     unreadable_pages = {i.page for i in issues if i.page is not None and not is_complete([i])}
     documents = build_documents(
-        path.name,
+        name,
         sha256,
+        prefix,
         chunk_blocks(b for b in blocks if b.page not in unreadable_pages),
         complete,
     )
@@ -289,6 +308,22 @@ async def _ingest_source(
         await index.upsert(documents[start : start + UPSERT_BATCH])
     result.chunks_indexed += len(documents)
     return [d["id"] for d in documents]
+
+
+class CatalogFileTooLarge(ValueError):
+    """A catalog blob exceeds ``Settings.catalog_max_file_bytes``; it is reported, not read."""
+
+
+def is_transient(exc: BaseException) -> bool:
+    """Errors that say nothing about one file (auth, throttling, outage, config): abort the run."""
+    if isinstance(
+        exc, ConfigurationError | ClientAuthenticationError | ServiceRequestError
+    ) or isinstance(exc, ServiceResponseError | TimeoutError | ConnectionError):
+        return True
+    status = getattr(exc, "status_code", None)
+    return isinstance(exc, HttpResponseError) and (
+        status in (401, 403, 408, 429) or (status is not None and status >= 500)
+    )
 
 
 async def ingest_catalog(
@@ -311,27 +346,39 @@ async def ingest_catalog(
     seen_hashes: set[str] = set()
     keep: set[str] = set()
     for name in sorted(names, key=lambda n: (PurePosixPath(n).name, n)):
-        data = await blobs.read(name)
-        sha256 = hashlib.sha256(data).hexdigest()
-        if sha256 in seen_hashes:
-            continue
-        seen_hashes.add(sha256)
-        result.sources += 1
-        current = indexed_ids(sha256, existing)
-        if current is not None:
-            keep.update(current)
-            result.unchanged += 1
-            continue
-        incomplete_before = result.incomplete
-        keep.update(
-            await _ingest_source(
-                name, data, sha256, layout, vision, embedder, index, settings, result
+        sha256: str | None = None
+        try:
+            data = await blobs.read(name)
+            sha256 = hashlib.sha256(data).hexdigest()
+            if sha256 in seen_hashes:
+                continue
+            seen_hashes.add(sha256)
+            result.sources += 1
+            current = indexed_ids(chunk_prefix(sha256, settings.embeddings_deployment), existing)
+            if current is not None:
+                keep.update(current)
+                result.unchanged += 1
+                continue
+            incomplete_before = result.incomplete
+            keep.update(
+                await _ingest_source(
+                    name, data, sha256, layout, vision, embedder, index, settings, result
+                )
             )
-        )
-        if result.incomplete > incomplete_before:
-            keep.update(e.id for e in existing if e.id.startswith(f"{sha256[:32]}-"))
-        result.ingested += 1
-        log.info("catalog.source_ingested", file_id=sha256[:16])
+            if result.incomplete > incomplete_before:
+                keep.update(e.id for e in existing if e.id.startswith(f"{sha256[:32]}-"))
+            result.ingested += 1
+            log.info("catalog.source_ingested", file_id=sha256[:16])
+        except Exception as exc:
+            if is_transient(exc):
+                raise
+            # One bad file must not abort the refresh; its previous chunks are kept.
+            result.incomplete += 1
+            code = "file_too_large" if isinstance(exc, CatalogFileTooLarge) else "file_failed"
+            result.issues.append(CatalogIssue(code, name))
+            log.warning("catalog.source_failed", error_type=type(exc).__name__)
+            if sha256 is not None:
+                keep.update(e.id for e in existing if e.id.startswith(f"{sha256[:32]}-"))
 
     stale = sorted({e.id for e in existing} - keep)
     for start in range(0, len(stale), UPSERT_BATCH):
@@ -339,11 +386,18 @@ async def ingest_catalog(
     result.chunks_deleted = len(stale)
     result.duration_seconds = time.monotonic() - started
     log.info(
-        "catalog.ingested",
-        count=result.sources,
-        duration_ms=int(result.duration_seconds * 1000),
-        input_tokens=result.usage.input_tokens + result.embedding_tokens,
+        "catalog.vision_usage",
+        deployment=settings.classifier_deployment,
+        input_tokens=result.usage.input_tokens,
         output_tokens=result.usage.output_tokens,
+    )
+    log.info(
+        "catalog.embedding_usage",
+        deployment=settings.embeddings_deployment,
+        input_tokens=result.embedding_tokens,
+    )
+    log.info(
+        "catalog.ingested", count=result.sources, duration_ms=int(result.duration_seconds * 1000)
     )
     return result
 
@@ -356,13 +410,17 @@ async def ingest_catalog(
 class BlobCatalogSource:
     """Adapter over an async ``ContainerClient`` for the catalog container."""
 
-    def __init__(self, container: Any) -> None:
+    def __init__(self, container: Any, max_bytes: int) -> None:
         self._container = container
+        self._max_bytes = max_bytes
 
     async def list_names(self) -> list[str]:
         return [blob.name async for blob in self._container.list_blobs()]
 
     async def read(self, name: str) -> bytes:
+        properties = await self._container.get_blob_client(name).get_blob_properties()
+        if properties.size > self._max_bytes:
+            raise CatalogFileTooLarge("Catalog file exceeds the size limit")
         downloader = await self._container.download_blob(name)
         data: bytes = await downloader.readall()
         return data
@@ -421,7 +479,10 @@ async def run_catalog_ingestion(settings: Settings) -> CatalogResult:
         clients.foundry_project_client(settings, credential) as project,
     ):
         return await ingest_catalog(
-            blobs=BlobCatalogSource(blob_service.get_container_client(settings.catalog_container)),
+            blobs=BlobCatalogSource(
+                blob_service.get_container_client(settings.catalog_container),
+                settings.catalog_max_file_bytes,
+            ),
             index=SearchCatalogIndex(search),
             layout=DocumentIntelligenceLayout(document_intelligence),
             vision=FoundryPageTranscriber(project, settings.classifier_deployment),

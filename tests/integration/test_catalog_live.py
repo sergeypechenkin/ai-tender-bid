@@ -9,6 +9,7 @@ Never run in CI. See docs/ingestion.md ("Catalog ingestion").
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
@@ -25,6 +26,7 @@ pytestmark = [
 async def test_reingestion_is_a_no_op() -> None:
     settings = get_settings()
     first = await run_catalog_ingestion(settings)
+    await asyncio.sleep(10)  # search writes become query-visible asynchronously
     second = await run_catalog_ingestion(settings)
     assert first.sources == second.sources
     assert second.incomplete == 0, second.issues

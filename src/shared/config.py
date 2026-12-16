@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     extract_vision_max_pages: int = Field(default=20, ge=0)
     extract_output_prefix: str = "extracted"
 
+    # Catalog ingestion (SUG-01) reads each blob fully into worker memory (2048 MiB), so larger
+    # catalog files are reported as `file_too_large` instead of being read.
+    catalog_max_file_bytes: int = Field(default=64 * 1024**2, gt=0)
+
     # Preparation holds uploads and expanded ZIP entries in worker memory (2048 MiB), so the
     # aggregate declared upload size and total expanded size are capped well below that.
     prepare_max_input_bytes: int = Field(default=256 * 1024**2, gt=0)

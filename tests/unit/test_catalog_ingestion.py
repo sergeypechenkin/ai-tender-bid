@@ -9,10 +9,12 @@ from typing import Any
 
 import pymupdf
 import pytest
+from azure.core.exceptions import HttpResponseError
 
 from src.ingestion.extract import LayoutPage
 from src.shared.config import Settings
 from src.suggestions.catalog import (
+    CatalogFileTooLarge,
     CatalogResult,
     Embeddings,
     FoundryEmbedder,
@@ -21,6 +23,7 @@ from src.suggestions.catalog import (
     build_documents,
     chunk_blocks,
     chunk_id,
+    chunk_prefix,
     derive_facets,
     ingest_catalog,
     split_text,
@@ -91,7 +94,11 @@ def fixture_files() -> dict[str, bytes]:
 
 
 async def run(
-    blobs: FakeBlobs, index: FakeIndex, embedder: FakeEmbedder, layout: Any = None
+    blobs: Any,
+    index: FakeIndex,
+    embedder: FakeEmbedder,
+    layout: Any = None,
+    settings: Settings = SETTINGS,
 ) -> CatalogResult:
     return await ingest_catalog(
         blobs=blobs,
@@ -99,7 +106,7 @@ async def run(
         layout=layout or PdfTextLayout(),
         vision=None,
         embedder=embedder,
-        settings=SETTINGS,
+        settings=settings,
     )
 
 
@@ -141,14 +148,16 @@ def test_documents_carry_source_page_locator_and_stable_ids() -> None:
         Block("SV-100 Series valves", "layout", page=1),
         Block("| a |\n| --- |\n| b |", "native", locator="'Products'!A1:A2"),
     ]
-    docs = build_documents("cat.pdf", "ab" * 32, chunk_blocks(blocks), complete=True)
-    assert [d["id"] for d in docs] == [chunk_id("ab" * 32, 0), chunk_id("ab" * 32, 1)]
+    prefix = chunk_prefix("ab" * 32, "emb")
+    docs = build_documents("cat.pdf", "ab" * 32, prefix, chunk_blocks(blocks), complete=True)
+    assert [d["id"] for d in docs] == [chunk_id(prefix, 0), chunk_id(prefix, 1)]
     assert docs[0]["source_document"] == "cat.pdf" and docs[0]["page"] == 1
     assert docs[1]["locator"] == "'Products'!A1:A2" and docs[1]["page"] is None
     assert docs[1]["product_line"] == "SV-100"
     assert all(d["chunk_count"] == 2 for d in docs)
     assert {
-        d["chunk_count"] for d in build_documents("c", "ab" * 32, chunk_blocks(blocks), False)
+        d["chunk_count"]
+        for d in build_documents("c", "ab" * 32, prefix, chunk_blocks(blocks), False)
     } == {0}
 
 
@@ -158,7 +167,7 @@ async def test_ingests_fixture_catalog_with_references() -> None:
     assert (result.sources, result.ingested, result.unchanged) == (2, 2, 0)
     assert result.chunks_indexed == len(index.docs) == embedder.texts > 0
     names = {d["source_document"] for d in index.docs.values()}
-    assert names == {"product_catalog.pdf", "product_catalog.xlsx"}
+    assert names == {"u1/product_catalog.pdf", "u2/product_catalog.xlsx"}
     pdf = [d for d in index.docs.values() if d["source_document"].endswith(".pdf")]
     assert {d["page"] for d in pdf} == {1, 2}
     assert all(d["vector"] == [0.5, 0.25] for d in index.docs.values())
@@ -192,7 +201,7 @@ async def test_same_content_uploaded_twice_is_indexed_once() -> None:
     index = FakeIndex()
     result = await run(FakeBlobs(files), index, FakeEmbedder())
     assert result.sources == 2
-    assert "renamed_copy.pdf" not in {d["source_document"] for d in index.docs.values()}
+    assert "u3/renamed_copy.pdf" not in {d["source_document"] for d in index.docs.values()}
 
 
 async def test_removed_and_replaced_files_lose_their_chunks() -> None:
@@ -203,7 +212,7 @@ async def test_removed_and_replaced_files_lose_their_chunks() -> None:
     files["u1/product_catalog.pdf"] = files["u1/product_catalog.pdf"] + b"\n%changed"
     result = await run(FakeBlobs(files), index, embedder)
     assert result.chunks_deleted > 0
-    assert {d["source_document"] for d in index.docs.values()} == {"product_catalog.pdf"}
+    assert {d["source_document"] for d in index.docs.values()} == {"u1/product_catalog.pdf"}
     ids = list(index.docs)
     assert len(ids) == len(set(ids)) == result.chunks_indexed
 
@@ -249,6 +258,92 @@ async def test_catalog_content_is_never_logged(caplog: pytest.LogCaptureFixture)
         await run(FakeBlobs(fixture_files()), FakeIndex(), FakeEmbedder())
     output = " ".join(str(r.__dict__) for r in caplog.records)
     assert "A216" not in output and "product_catalog" not in output
+
+
+async def test_same_filename_in_different_uploads_gets_distinct_references() -> None:
+    pdf = (CATALOG / "product_catalog.pdf").read_bytes()
+    files = {"id1/catalog.pdf": pdf, "id2/catalog.pdf": pdf + b"\n%rev2"}
+    index = FakeIndex()
+    await run(FakeBlobs(files), index, FakeEmbedder())
+    assert {d["source_document"] for d in index.docs.values()} == set(files)
+
+
+async def test_changing_embeddings_deployment_reembeds_and_retires_old_vectors() -> None:
+    blobs, index, embedder = FakeBlobs(fixture_files()), FakeIndex(), FakeEmbedder()
+    await run(blobs, index, embedder)
+    old_ids = set(index.docs)
+    calls = embedder.calls
+
+    result = await run(blobs, index, embedder, settings=Settings(embeddings_deployment="emb-v2"))
+
+    assert (result.ingested, result.unchanged) == (2, 0)
+    assert embedder.calls > calls
+    assert old_ids.isdisjoint(index.docs) and len(index.docs) == len(old_ids)
+
+
+class ExplodingLayout:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    async def analyze(self, data: bytes) -> list[LayoutPage]:
+        raise self.error
+
+
+async def test_one_bad_file_does_not_abort_refresh_and_keeps_its_previous_chunks() -> None:
+    files = fixture_files()
+    blobs, index, embedder = FakeBlobs(files), FakeIndex(), FakeEmbedder()
+    await run(blobs, index, embedder)
+    pdf_ids = {i for i, d in index.docs.items() if d["source_document"].endswith(".pdf")}
+    del files["u2/product_catalog.xlsx"]
+    files["u3/other.xlsx"] = (CATALOG / "product_catalog.xlsx").read_bytes() + b"corrupt"
+    broken = ExplodingLayout(HttpResponseError("password protected"))
+
+    result = await run(blobs, index, embedder, broken, Settings(embeddings_deployment="emb-v2"))
+
+    assert ("file_failed", "u1/product_catalog.pdf") in {
+        (i.code, i.blob_name) for i in result.issues
+    }
+    assert result.incomplete >= 1
+    assert pdf_ids <= set(index.docs)  # the failed file keeps its previous chunks
+    assert not any(d["source_document"] == "u2/product_catalog.xlsx" for d in index.docs.values())
+
+
+async def test_transient_service_errors_abort_the_run() -> None:
+    from azure.core.exceptions import ServiceRequestError
+
+    throttled = HttpResponseError("throttled")
+    throttled.status_code = 429
+    blobs = FakeBlobs(fixture_files())
+    for error in (ServiceRequestError("down"), throttled):
+        with pytest.raises((ServiceRequestError, HttpResponseError)):
+            await run(blobs, FakeIndex(), FakeEmbedder(), ExplodingLayout(error))
+
+
+async def test_oversized_file_is_reported_and_others_are_ingested() -> None:
+    class Blobs(FakeBlobs):
+        async def read(self, name: str) -> bytes:
+            if name.endswith(".xlsx"):
+                raise CatalogFileTooLarge("too large")
+            return await super().read(name)
+
+    index = FakeIndex()
+    result = await run(Blobs(fixture_files()), index, FakeEmbedder())
+    assert [(i.code, i.blob_name) for i in result.issues] == [
+        ("file_too_large", "u2/product_catalog.xlsx")
+    ]
+    assert {d["source_document"] for d in index.docs.values()} == {"u1/product_catalog.pdf"}
+
+
+def test_product_line_is_not_carried_into_a_different_section() -> None:
+    from src.ingestion.extract import Block
+
+    blocks = [
+        Block("SV-100 Series valves", "native", locator="'A'!A1:A2", section="A"),
+        Block("Orifice J data", "native", locator="'A'!A3:A4", section="A"),
+        Block("Orifice K data", "native", locator="'B'!A1:A2", section="B"),
+    ]
+    docs = build_documents("c.xlsx", "ab" * 32, "p-", chunk_blocks(blocks), complete=True)
+    assert [d["product_line"] for d in docs] == ["SV-100", "SV-100", None]
 
 
 async def test_foundry_embedder_orders_vectors_and_reports_tokens() -> None:
