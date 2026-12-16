@@ -213,7 +213,14 @@ def run_data_plane(
             )
             parsed = json.loads(result["choices"][0]["message"]["content"])
             recorder.add(step, parsed == {"answer": 5}, _tokens(result))
-        except (urllib.error.URLError, ValueError, KeyError) as error:
+        except (
+            urllib.error.URLError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            IndexError,
+        ) as error:
             recorder.add(step, False, _failure(error))
 
     structured(reasoning)
@@ -224,7 +231,14 @@ def run_data_plane(
         recorder.add(
             f"image input ({classifier})", text.strip().rstrip(".!") == "red", _tokens(result)
         )
-    except (urllib.error.URLError, ValueError, KeyError) as error:
+    except (
+        urllib.error.URLError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+    ) as error:
         recorder.add(f"image input ({classifier})", False, _failure(error))
     try:
         data = smoke._request(
@@ -234,7 +248,14 @@ def run_data_plane(
         )
         size = len(data["data"][0]["embedding"])
         recorder.add(f"embeddings ({embeddings})", size > 0, f"dimensions={size}")
-    except (urllib.error.URLError, ValueError, KeyError) as error:
+    except (
+        urllib.error.URLError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+    ) as error:
         recorder.add(f"embeddings ({embeddings})", False, _failure(error))
 
 
