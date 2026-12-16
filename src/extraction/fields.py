@@ -34,7 +34,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
-from src.extraction.quotes import quote_in_text, value_in_quote
+from src.extraction.quotes import quote_in_text, unit_in_quote, value_in_quote
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
@@ -59,7 +59,18 @@ MAX_NOTE_LOOKUPS: Final = 4
 NOTE_LOOKUP_TOP: Final = 10
 MAX_QUERY_CHARS: Final = 400
 MARKERS: Final = frozenset({"VTA", "VTC"})
-DECISION_VALUE: Final = "manufacturer_decision"
+_MARKER_WORD = re.compile(r"^(VTA|VTC)\b", re.IGNORECASE)  # same rule as the DOCX parser
+# What a quote must say to support a vta/vtc status.
+_MARKER_EVIDENCE: Final = {
+    "vta": re.compile(r"\bVTA\b|\bto\s+advise\b|\bto\s+be\s+advised\b", re.IGNORECASE),
+    "vtc": re.compile(r"\bVTC\b|\bto\s+be\s+confirmed\b|\bTBC\b", re.IGNORECASE),
+}
+# Yes/No questions that ask the Manufacturer to accept or commit are never answered from text.
+_COMMITMENT = re.compile(
+    r"\b(?:comply|compliance|accept|agree|commit|guarantee|undertake|willing|deviat\w*)\b"
+    r"|\b(?:can|will|would|shall)\s+the\s+manufacturer\b",
+    re.IGNORECASE,
+)
 
 _NOTE_REF = re.compile(r"\bnotes?\s+(\d+[A-Za-z]?)\b", re.IGNORECASE)
 _NOTE_DEF = re.compile(r"^[\s|*#>-]*notes?\s+(\d+[A-Za-z]?)\s*[:.)|\u2013\u2014-]", re.I | re.M)
@@ -353,7 +364,17 @@ class _Verified:
     finding: Finding
     chunk: ContextChunk
     file: PackageFile
-    value: str | None
+    outcome: str  # may differ from the model's: a commitment is never `extracted`
+    value: str | None  # the field value; None for markers and decisions
+    unit: str | None
+    compare: str  # what disagreement between sources is judged on
+
+
+def is_commitment(field_def: FieldDef) -> bool:
+    """A Yes/No question that asks the Manufacturer to accept or commit to a term."""
+    return field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN) and bool(
+        _COMMITMENT.search(" ".join([field_def.label, *field_def.synonyms]))
+    )
 
 
 def _verify(
@@ -367,20 +388,27 @@ def _verify(
         return None
     if not quote_in_text(finding.quote, chunk.content):
         return None
-    value: str | None
-    if finding.outcome == "extracted":
+    file = files[chunk.file_id]
+    quote = finding.quote.strip()
+    outcome = finding.outcome
+    if outcome == "extracted" and is_commitment(field_def):
+        outcome = "manufacturer_decision"
+    if outcome == "extracted":
         value = (finding.value or "").strip()
-        if not value:
+        unit = (finding.unit or "").strip() or None
+        if not value or (unit and not unit_in_quote(unit, quote)):
             return None
-        if field_def.expected_type is ExpectedType.NUMBER and not value_in_quote(
-            value, finding.quote
-        ):
+        # Yes/No and choice answers are semantic; every other value must be stated in its quote.
+        semantic = field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN)
+        if not semantic and not value_in_quote(value, quote):
             return None
-    elif finding.outcome in ("vta", "vtc"):
-        value = finding.outcome.upper()
-    else:
-        value = None
-    return _Verified(finding, chunk, files[chunk.file_id], value)
+        return _Verified(finding, chunk, file, outcome, value, unit, value)
+    if outcome in ("vta", "vtc"):
+        if not _MARKER_EVIDENCE[outcome].search(quote):
+            return None
+        return _Verified(finding, chunk, file, outcome, None, None, outcome.upper())
+    # The requirement itself is what sources are compared on; the Manufacturer's answer is unset.
+    return _Verified(finding, chunk, file, outcome, None, None, quote)
 
 
 def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
@@ -393,8 +421,8 @@ def _observation(field_def: FieldDef, key: FieldKey, v: _Verified) -> Observatio
     return Observation(
         parameter=field_def.field_id,
         label=field_def.label,
-        value=v.value if v.value is not None else DECISION_VALUE,
-        unit=v.finding.unit if v.finding.outcome == "extracted" else None,
+        value=v.compare,
+        unit=v.unit,
         source_document=v.file.name,
         line_item_key=key[1],
         page=v.chunk.page,
@@ -426,7 +454,7 @@ def decide(
 
     # Same value everywhere: cite the latest revision (by label); no value is being chosen.
     first = max(verified, key=lambda v: (len(v.file.revision or ""), v.file.revision or ""))
-    outcome = first.finding.outcome
+    outcome = first.outcome
     notes = [
         n for n in (note, f"Stated in {len(verified)} places." if len(verified) > 1 else None) if n
     ]
@@ -438,7 +466,7 @@ def decide(
             field_id=key[0],
             line_item_key=key[1],
             value=first.value,
-            unit=first.finding.unit if outcome == "extracted" else None,
+            unit=first.unit,
             status=status,
             source_document=first.file.name,
             page=first.chunk.page,
@@ -455,9 +483,9 @@ def docx_markers(parse: DocxFormParse) -> dict[FieldKey, str]:
     """``VTA``/``VTC`` texts found in a DOCX form's fill positions."""
     found: dict[FieldKey, str] = {}
     for marker in parse.markers:
-        word = marker.text.strip().split(maxsplit=1)[0].upper() if marker.text.strip() else ""
-        if word in MARKERS:
-            found[(marker.field_id, None)] = word
+        match = _MARKER_WORD.match(marker.text.strip())
+        if match:
+            found[(marker.field_id, None)] = match.group(1).upper()
     return found
 
 
@@ -484,12 +512,12 @@ def marker_value(key: FieldKey, marker: str) -> FieldValue:
     text = marker.strip().upper()
     if text not in MARKERS:
         raise ValueError("Unsupported template marker")
+    # No value: writers treat a marker whose status matches and whose value is empty as a no-op.
     return FieldValue(
         field_id=key[0],
         line_item_key=key[1],
-        value=text,
         status=Status(text.lower()),
-        notes="Original template marker preserved.",
+        notes=f"Original template marker {text} preserved.",
     )
 
 
@@ -539,6 +567,9 @@ async def extract_group(
             parsed = GroupResult.model_validate_json(reply.text)
         except ValidationError:
             raise ModelOutputError("Model output did not match the schema") from None
+        returned = {r.field_id for r in parsed.results}
+        if not set(findings) <= returned:
+            raise ModelOutputError("Model output omitted requested fields")
         for result in parsed.results:
             if result.field_id in findings:
                 findings[result.field_id].extend(result.findings)

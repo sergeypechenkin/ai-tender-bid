@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.extraction.units import UnitError, parse_number
+from src.extraction.units import UnitError, parse_number, unit_aliases
 from src.shared.schemas import FieldValue, Status
 
 DEFERRED = frozenset({"profile", "suggested", "manufacturer_decision"})
@@ -40,6 +40,16 @@ def same_value(a: str | None, b: str | None) -> bool:
         return _text(a) == _text(b)
 
 
+def same_unit(a: str | None, b: str | None) -> bool:
+    """Equal spellings of one unit; different units (barg vs psig vs bara) never match."""
+    if _text(a) == _text(b):
+        return True
+    try:
+        return unit_aliases(a or "") == unit_aliases(b or "")
+    except UnitError:
+        return False
+
+
 def _correct(label: dict[str, Any], got: FieldValue | None) -> bool:
     if got is None:
         return False
@@ -49,32 +59,36 @@ def _correct(label: dict[str, Any], got: FieldValue | None) -> bool:
     if got.status.value != status:
         return False
     if status == "extracted":
-        return same_value(label["value"], got.value) and got.quote_verified
+        return (
+            same_value(label["value"], got.value)
+            and same_unit(label.get("unit"), got.unit)
+            and got.quote_verified
+        )
     if status == "conflict":
-        wanted = sorted(_text(c["value"]) for c in label["candidates"])
-        return wanted == sorted(_text(c.value) for c in got.candidates)
+        wanted = sorted((_text(c["value"]), _text(c.get("unit"))) for c in label["candidates"])
+        return wanted == sorted((_text(c.value), _text(c.unit)) for c in got.candidates)
     return True
 
 
 def score(
     labels: list[dict[str, Any]],
     produced: list[FieldValue],
-    field_ids: dict[str, str],
+    field_ids: dict[str, list[str]],
 ) -> Accuracy:
-    """``field_ids`` maps a label's ``field_id`` to the produced ``field_id`` (template parse)."""
+    """``field_ids`` maps a label's ``field_id`` to the produced ids of the template parse (a
+    label that covers a range of rows maps to one id per row). Every label must be mapped."""
     by_key = {(v.field_id, v.line_item_key): v for v in produced}
     result = Accuracy()
     for label in labels:
-        produced_id = field_ids.get(label["field_id"])
-        if produced_id is None:
-            continue  # the template parse has no such field; not an extraction decision
+        ids = field_ids[label["field_id"]]  # an unmapped label is an error, never skipped
         result.total += 1
-        got = by_key.get((produced_id, label.get("line_item_key")))
-        if _correct(label, got):
+        gots = [by_key.get((i, label.get("line_item_key"))) for i in ids]
+        if all(_correct(label, got) for got in gots):
             result.correct += 1
         else:
+            statuses = [g.status.value if g else "nothing" for g in gots]
             result.misses.append(
-                f"{label['field_id']}/{label.get('line_item_key')}: expected {label['status']}, "
-                f"got {got.status.value if got else 'nothing'}"
+                f"{label['field_id']}/{label.get('line_item_key')}: "
+                f"expected {label['status']}, got {statuses}"
             )
     return result

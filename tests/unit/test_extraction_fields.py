@@ -27,13 +27,15 @@ from src.extraction.fields import (
     schema_keys,
 )
 from src.extraction.fields import Finding as ModelFinding
-from src.extraction.quotes import normalise_text, quote_in_text, value_in_quote
+from src.extraction.quotes import normalise_text, quote_in_text, unit_in_quote, value_in_quote
 from src.ingestion.extract import Block
 from src.ingestion.index import chunk_blocks, to_document
 from src.shared.schemas import (
+    Candidate,
     ExpectedType,
     FieldDef,
     FieldSchema,
+    FieldValue,
     LineItem,
     PackageFile,
     Section,
@@ -97,20 +99,22 @@ def scripted_answers(package: FixturePackage) -> dict[FieldKey, list[Answer]]:
     }
     answers: dict[FieldKey, list[Answer]] = {}
     for label in package.expected["fields"]:
-        key = (package.field_ids.get(label["field_id"], ""), label.get("line_item_key"))
-        status = label["status"]
-        if status == "extracted":
-            answers[key] = [("extracted", label["value"], label.get("unit"), label["quote"])]
-        elif status == "conflict":
-            answers[key] = [
-                ("extracted", c["value"], c.get("unit"), c["quote"]) for c in label["candidates"]
-            ]
-        elif status in ("vta", "vtc"):
-            marker = labelled[(label["field_id"], label.get("line_item_key"))]
-            answers[key] = [(status, None, None, marker["quote"])]
-        elif label["field_id"] in COMMITMENT_QUOTES:
-            quote = COMMITMENT_QUOTES[label["field_id"]]
-            answers[key] = [("manufacturer_decision", None, None, quote)]
+        for produced_id in package.field_ids[label["field_id"]]:
+            key = (produced_id, label.get("line_item_key"))
+            status = label["status"]
+            if status == "extracted":
+                answers[key] = [("extracted", label["value"], label.get("unit"), label["quote"])]
+            elif status == "conflict":
+                answers[key] = [
+                    ("extracted", c["value"], c.get("unit"), c["quote"])
+                    for c in label["candidates"]
+                ]
+            elif status in ("vta", "vtc"):
+                marker = labelled[(label["field_id"], label.get("line_item_key"))]
+                answers[key] = [(status, None, None, marker["quote"])]
+            elif label["field_id"] in COMMITMENT_QUOTES:
+                quote = COMMITMENT_QUOTES[label["field_id"]]
+                answers[key] = [("manufacturer_decision", None, None, quote)]
     return answers
 
 
@@ -189,6 +193,55 @@ async def test_package_b_commitment_conflict_and_doc_locators() -> None:
     assert scope.status is Status.EXTRACTED and scope.locator and scope.page is None
 
 
+async def test_package_b_deviation_rows_are_scored_not_dropped() -> None:
+    package = build_package("package_b_docx_form")
+    assert len(package.field_ids["deviations"]) == 2  # the row range expands to its row fields
+    outcome = await run_package(package, ScriptedModel(scripted_answers(package)))
+    accuracy = score(package.expected["fields"], outcome.values, package.field_ids)
+    assert accuracy.total == len(package.expected["fields"])
+
+
+def test_accuracy_compares_units_and_never_skips_a_label() -> None:
+    label = {"field_id": "p", "status": "extracted", "value": "12.5", "unit": "barg"}
+    ids = {"p": ["p"]}
+
+    def produced(unit: str) -> list[FieldValue]:
+        return [
+            FieldValue(
+                field_id="p",
+                value="12.5",
+                unit=unit,
+                status=Status.EXTRACTED,
+                source_document="d",
+                page=1,
+                quote="12.5 barg",
+                quote_verified=True,
+            )
+        ]
+
+    assert score([label], produced("bar(g)"), ids).correct == 1  # same unit, other spelling
+    assert score([label], produced("psig"), ids).correct == 0
+    conflict = {
+        "field_id": "p",
+        "status": "conflict",
+        "candidates": [
+            {"value": "1", "unit": "barg"},
+            {"value": "2", "unit": "barg"},
+        ],
+    }
+    wrong = FieldValue(
+        field_id="p",
+        status=Status.CONFLICT,
+        candidates=[
+            Candidate(value="1", unit="barg", source_document="a", page=1),
+            Candidate(value="2", unit="psig", source_document="b", page=1),
+        ],
+    )
+    assert score([conflict], [wrong], ids).correct == 0
+    with pytest.raises(KeyError):
+        score([{"field_id": "unmapped", "status": "not_specified"}], [], ids)
+
+
 async def test_every_query_is_package_scoped_and_logs_hold_no_content(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -229,6 +282,58 @@ def test_numeric_values_must_appear_in_the_quote() -> None:
     assert not value_in_quote("16", "set pressure 15.0 barg")
     assert not value_in_quote("5", "set pressure 15.0 barg")
     assert value_in_quote("n/a", "Warranty: N/A")  # not a number: case-insensitive containment
+
+
+def test_numbers_are_whole_tokens_not_digits_inside_identifiers() -> None:
+    assert not value_in_quote("1", "Tag V1: set pressure 15 barg")  # the 1 in V1
+    assert not value_in_quote("216", "Body A216 WCB")
+    assert value_in_quote("15", "Tag V1: set pressure 15 barg")
+
+
+def test_range_upper_bound_is_positive_and_unary_minus_is_kept() -> None:
+    assert value_in_quote("15", "Set pressure 10-15 barg")
+    assert value_in_quote("10", "Set pressure 10-15 barg")
+    assert not value_in_quote("-15", "Set pressure 10-15 barg")
+    assert value_in_quote("-15", "Minimum temperature -15 degC")
+    assert not value_in_quote("15", "Minimum temperature -15 degC")
+
+
+def test_a_quote_cannot_start_or_end_inside_a_number_or_word() -> None:
+    source = "Set pressure 15.0 barg, outlet 1,250.5 mm, tag V10"
+    assert quote_in_text("Set pressure 15.0 barg", source)
+    assert not quote_in_text("5.0 barg", source)  # starts inside 15.0
+    assert not quote_in_text("Set pressure 15", source)  # ends inside 15.0
+    assert not quote_in_text("250.5 mm", source)  # starts inside 1,250.5
+    assert not quote_in_text("outlet 1,250", source)  # ends inside 1,250.5
+    assert not quote_in_text("pressure 15.0 ba", source)  # ends inside a word
+    assert not quote_in_text("V1", source)
+    assert not quote_in_text("15 barg", "Set pressure -15 barg")  # would drop the sign
+    assert quote_in_text("15 barg", "Set pressure 10-15 barg")  # range upper bound
+
+
+def test_compatibility_characters_are_not_folded_into_other_numbers() -> None:
+    source = "Maximum pressure 10\u00b3 bar"
+    assert not quote_in_text("Maximum pressure 103 bar", source)
+    assert quote_in_text("Maximum pressure 10\u00b3 bar", source)
+    assert not value_in_quote("103", "Maximum pressure 10\u00b3 bar")
+
+
+def test_ambiguous_numerals_must_match_exactly_as_written() -> None:
+    assert value_in_quote("1,250", "capacity 1,250 kg")
+    assert not value_in_quote("1,250", "capacity 1,250.5 kg")
+    assert not value_in_quote("1,250", "capacity 1,250,000 kg")
+    assert not quote_in_text("capacity 1,250", "capacity 1,250.5 kg")
+    assert not quote_in_text("capacity 1,250", "capacity 1,250,000 kg")
+
+
+def test_unit_must_be_in_the_quote_or_a_spelling_of_the_same_unit() -> None:
+    assert unit_in_quote("barg", "Pressure 15.0 barg")
+    assert unit_in_quote("barg", "Pressure 15.0 bar(g)")
+    assert unit_in_quote("inch", "inlet 3 inches")
+    assert not unit_in_quote("bara", "Pressure 15.0 barg")
+    assert not unit_in_quote("psig", "Pressure 15.0 barg")
+    assert unit_in_quote("pcs", "Quantity 8 pcs")  # unregistered units must appear literally
+    assert not unit_in_quote("pcs", "Quantity 8 units")
 
 
 # --------------------------------------------------------------------------------------
@@ -336,7 +441,7 @@ def test_markers_and_commitments_carry_no_invented_value() -> None:
     vta, _ = decide(
         TEXT, ("orifice", None), [finding("C3", "Orifice size VTA", outcome="vta")], CHUNKS, FILES
     )
-    assert (vta.status, vta.value, vta.locator) == (Status.VTA, "VTA", "paragraph 4")
+    assert (vta.status, vta.value, vta.locator) == (Status.VTA, None, "paragraph 4")
     decision, _ = decide(
         TEXT,
         ("orifice", None),
@@ -350,12 +455,134 @@ def test_markers_and_commitments_carry_no_invented_value() -> None:
         ("orifice", None),
         [
             finding("C3", "Orifice size VTA", outcome="vta"),
-            finding("C2", "valid for 120 days", "J", outcome="extracted"),
+            finding("C5", "Orifice size J", "J", outcome="extracted"),
         ],
-        CHUNKS,
+        {**CHUNKS, "C5": ContextChunk("C5", "fa", "Orifice size J", page=2)},
         FILES,
     )
     assert mixed.status is Status.CONFLICT  # a marker in one revision and a value in another
+
+
+PRESSURE = FieldDef(
+    field_id="pressure",
+    label="Set pressure",
+    location="Q!B3",
+    expected_type=ExpectedType.NUMBER,
+    unit_hint="barg",
+)
+FLUID = FieldDef(field_id="fluid", label="Fluid", location="Q!B4")
+WARRANTY = FieldDef(
+    field_id="warranty_ok",
+    label="Can the Manufacturer comply with the warranty requirement?",
+    location="T!1",
+    expected_type=ExpectedType.CHOICE,
+)
+
+
+def test_unit_must_match_the_quote() -> None:
+    key: FieldKey = ("pressure", None)
+    good, _ = decide(
+        PRESSURE, key, [finding("C1", "Pressure 15.0 barg", "15.0", unit="barg")], CHUNKS, FILES
+    )
+    assert good.status is Status.EXTRACTED and good.unit == "barg"
+    for wrong in ("bara", "psig"):
+        bad, rejected = decide(
+            PRESSURE, key, [finding("C1", "Pressure 15.0 barg", "15.0", unit=wrong)], CHUNKS, FILES
+        )
+        assert bad.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def test_text_values_must_be_stated_in_the_quote() -> None:
+    chunks = {"C1": ContextChunk("C1", "fa", "Fluid: Saturated steam", page=1)}
+    key: FieldKey = ("fluid", None)
+    ok, _ = decide(
+        FLUID, key, [finding("C1", "Fluid: Saturated steam", "Saturated steam")], chunks, FILES
+    )
+    assert ok.status is Status.EXTRACTED
+    for invented in ("Water", "Satur"):
+        bad, rejected = decide(
+            FLUID, key, [finding("C1", "Fluid: Saturated steam", invented)], chunks, FILES
+        )
+        assert bad.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def test_vta_and_vtc_need_a_quote_that_says_so() -> None:
+    for outcome in ("vta", "vtc"):
+        bad, rejected = decide(
+            TEXT,
+            ("orifice", None),
+            [finding("C1", "Pressure 15.0 barg", outcome=outcome)],
+            CHUNKS,
+            FILES,
+        )
+        assert bad.status is Status.NOT_SPECIFIED and rejected == 1
+    chunks = {"C1": ContextChunk("C1", "fa", "Dates: to be confirmed with the Contractor", page=1)}
+    vtc, _ = decide(
+        TEXT,
+        ("orifice", None),
+        [finding("C1", "Dates: to be confirmed", outcome="vtc")],
+        chunks,
+        FILES,
+    )
+    assert vtc.status is Status.VTC and vtc.value is None
+
+
+def test_a_commitment_question_is_never_answered_from_the_document() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fb", "Warranty period is 24 months from commissioning.", page=3)
+    }
+    quote = "Warranty period is 24 months"
+    value, rejected = decide(
+        WARRANTY, ("warranty_ok", None), [finding("C1", quote, "Yes")], chunks, FILES
+    )
+    assert rejected == 0
+    assert value.status is Status.MANUFACTURER_DECISION and value.value is None
+    assert value.quote_verified and "Manufacturer decision" in (value.notes or "")
+    factual = FieldDef(
+        field_id="iso",
+        label="Does the Manufacturer hold ISO 9001 certification?",
+        location="T!2",
+        expected_type=ExpectedType.CHOICE,
+    )
+    chunks = {"C1": ContextChunk("C1", "fb", "ISO 9001 certification is required.", page=3)}
+    answer, _ = decide(
+        factual,
+        ("iso", None),
+        [finding("C1", "ISO 9001 certification is required", "Yes")],
+        chunks,
+        FILES,
+    )
+    assert answer.status is Status.EXTRACTED and answer.value == "Yes"
+
+
+def test_differing_requirements_are_a_conflict_even_when_unanswered() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fa", "Warranty period is 12 months from commissioning.", page=3),
+        "C2": ContextChunk("C2", "fb", "Warranty period is 24 months from commissioning.", page=3),
+    }
+    key: FieldKey = ("warranty_ok", None)
+    a = finding("C1", "Warranty period is 12 months", outcome="manufacturer_decision")
+    b = finding("C2", "Warranty period is 24 months", outcome="manufacturer_decision")
+    value, _ = decide(WARRANTY, key, [a, b], chunks, FILES)
+    assert value.status is Status.CONFLICT and value.value is None
+    assert [c.quote for c in value.candidates] == [a.quote, b.quote]
+    same, _ = decide(WARRANTY, key, [a, a], chunks, FILES)
+    assert same.status is Status.MANUFACTURER_DECISION and same.value is None
+
+
+def test_template_markers_with_punctuation_are_recognised_like_the_parser() -> None:
+    from src.extraction.fields import docx_markers
+    from src.templates.docx_parser import DocxFormParse, Marker
+
+    parse = DocxFormParse(
+        schema=FieldSchema(template_file_id="t", template_hash="h"),
+        markers=[
+            Marker("a", "table1/row1/col2", "VTC: to be confirmed"),
+            Marker("b", "table1/row2/col2", "vta(Manufacturer to advise)"),
+            Marker("c", "table1/row3/col2", "VTA"),
+        ],
+    )
+    assert docx_markers(parse) == {("a", None): "VTC", ("b", None): "VTA", ("c", None): "VTA"}
 
 
 # --------------------------------------------------------------------------------------
@@ -492,9 +719,27 @@ async def test_invalid_model_output_is_an_error_not_silent_gaps() -> None:
         )
 
 
+async def test_omitted_fields_are_an_error_not_silent_gaps() -> None:
+    group = build_groups(make_schema())[0]
+    first = group.fields[0].field_id
+    for results in ([], [{"field_id": first, "findings": []}]):  # all or some fields missing
+        with pytest.raises(ModelOutputError):
+            await extract_group(
+                group,
+                package_id=PACKAGE_ID,
+                files=FILES,
+                index=one_chunk_index(),
+                embedder=ZeroEmbedder(),
+                model=FixedModel(json.dumps({"results": results})),
+                settings=SETTINGS,
+            )
+
+
 async def test_results_for_unrequested_fields_are_ignored_and_usage_is_recorded() -> None:
     group = build_groups(make_schema())[0]
-    reply = json.dumps({"results": [{"field_id": "other", "findings": []}]})
+    ids = [f.field_id for f in group.fields]
+    results = [{"field_id": i, "findings": []} for i in [*ids, "other"]]
+    reply = json.dumps({"results": results})
     outcome = await extract_group(
         group,
         package_id=PACKAGE_ID,
@@ -594,7 +839,8 @@ async def test_template_markers_are_kept_and_not_sent_to_the_model() -> None:
     }
     assert {("orifice", "PSV-103"), ("body_material", "PSV-103")}.isdisjoint(sent)
     kept = {(v.field_id, v.line_item_key): v for v in outcome.values}
-    assert kept[("orifice", "PSV-103")].value == "VTA"
+    assert kept[("orifice", "PSV-103")].status is Status.VTA
+    assert kept[("orifice", "PSV-103")].value is None  # unchanged marker: a writer no-op
     assert "preserved" in (kept[("body_material", "PSV-103")].notes or "")
 
 

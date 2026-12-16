@@ -86,8 +86,8 @@ class FixturePackage:
     index: OverlapIndex
     schema: FieldSchema
     markers: dict[FieldKey, str]
-    # Label field_id -> field_id produced by the template parser, matched by location.
-    field_ids: dict[str, str] = field(default_factory=dict)
+    # Label field_id -> field ids produced by the template parser, matched by location.
+    field_ids: dict[str, list[str]] = field(default_factory=dict)
 
 
 def build_package(name: str) -> FixturePackage:
@@ -127,8 +127,23 @@ def build_package(name: str) -> FixturePackage:
         schema, markers = form.schema, docx_markers(form)
     by_location = {f.location: f.field_id for f in schema.fields}
     field_ids = {
-        f["field_id"]: by_location[f["location"]]
+        f["field_id"]: _parsed_ids(f["location"], by_location)
         for f in expected["field_schema"]["fields"]
-        if f["location"] in by_location
     }
     return FixturePackage(name, expected, files, index, schema, markers, field_ids)
+
+
+def _parsed_ids(location: str, by_location: dict[str, str]) -> list[str]:
+    """Parsed field ids for a label location; a row range (``table4/row2:3/...``) is one per row.
+
+    Raises when the template parse has no matching field, so a label is never dropped silently.
+    """
+    if location in by_location:
+        return [by_location[location]]
+    match = re.fullmatch(r"(table\d+)/row(\d+):(\d+)/(col[\d:]+)", location)
+    if match:
+        table, first, last, cols = match.groups()
+        rows = [f"{table}/row{r}/{cols}" for r in range(int(first), int(last) + 1)]
+        if all(r in by_location for r in rows):
+            return [by_location[r] for r in rows]
+    raise ValueError(f"template parse has no field for label location {location}")
