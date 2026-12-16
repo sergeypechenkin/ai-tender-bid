@@ -1,0 +1,93 @@
+{
+  "additionalProperties": false,
+  "description": "A candidate deviation or clarification drafted for Manufacturer review (COM-01).\n\nAlways a draft and always a ``manufacturer_decision``: it cites the clause it responds to\nand is never submitted or accepted on the Manufacturer's behalf.",
+  "properties": {
+    "clause_reference": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Clause Reference"
+    },
+    "draft": {
+      "const": true,
+      "default": true,
+      "title": "Draft",
+      "type": "boolean"
+    },
+    "draft_text": {
+      "title": "Draft Text",
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "deviation",
+        "clarification"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "locator": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Locator"
+    },
+    "page": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Page"
+    },
+    "quote": {
+      "title": "Quote",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "source_document": {
+      "title": "Source Document",
+      "type": "string"
+    },
+    "status": {
+      "const": "manufacturer_decision",
+      "default": "manufacturer_decision",
+      "title": "Status",
+      "type": "string"
+    },
+    "title": {
+      "title": "Title",
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "title",
+    "draft_text",
+    "source_document",
+    "quote"
+  ],
+  "title": "DraftDeviation",
+  "type": "object"
+}

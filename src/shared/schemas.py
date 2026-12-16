@@ -282,6 +282,31 @@ class Conflict(ContractModel):
     recommendation: str | None = None
 
 
+class DraftDeviation(ContractModel):
+    """A candidate deviation or clarification drafted for Manufacturer review (COM-01).
+
+    Always a draft and always a ``manufacturer_decision``: it cites the clause it responds to
+    and is never submitted or accepted on the Manufacturer's behalf.
+    """
+
+    kind: Literal["deviation", "clarification"]
+    title: str
+    draft_text: str
+    clause_reference: str | None = None
+    source_document: str
+    page: int | None = None
+    locator: str | None = None
+    quote: str
+    status: Literal[Status.MANUFACTURER_DECISION] = Status.MANUFACTURER_DECISION
+    draft: Literal[True] = True
+
+    @model_validator(mode="after")
+    def _require_location(self) -> DraftDeviation:
+        if not _has_location(self.page, self.locator):
+            raise ValueError("draft deviation needs a page or a structural locator")
+        return self
+
+
 class TenderSummary(ContractModel):
     key_dates: list[SummaryItem] = Field(default_factory=list)
     validity: SummaryItem | None = None
@@ -397,6 +422,7 @@ ALL_CONTRACTS: Final[tuple[type[ContractModel], ...]] = (
     FieldSchema,
     FieldValue,
     TenderSummary,
+    DraftDeviation,
     Job,
     JobMessage,
     ManufacturerProfile,

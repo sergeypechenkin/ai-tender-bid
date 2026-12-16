@@ -16,6 +16,7 @@ from src.shared.schemas import (
     CatalogReference,
     Conflict,
     ContractModel,
+    DraftDeviation,
     FieldDef,
     FieldSchema,
     FieldValue,
@@ -91,6 +92,14 @@ def samples() -> list[ContractModel]:
             key_dates=[ITEM],
             risks=[Risk(title="t", description="d", severity="high")],
             conflicts=[Conflict(label="x", candidates=[CAND_A, CAND_B], recommendation="B")],
+        ),
+        DraftDeviation(
+            kind="clarification",
+            title="Clarify scope",
+            draft_text="Please confirm the scope.",
+            source_document="doc-a",
+            locator="paragraph:3",
+            quote="scope",
         ),
         Job(
             job_id="j1",
