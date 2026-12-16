@@ -66,12 +66,27 @@ async def test_expired_synthetic_package_is_removed_everywhere() -> None:
             ]
         )
 
+        import asyncio
+
         list_packages = backend.list_package_retention
 
         async def only_synthetic() -> list[Any]:
             return [row for row in await list_packages() if row.get("id") == PACKAGE_ID]
 
+        async def wait_for_index(expected: set[str]) -> None:
+            for _ in range(60):
+                rows = await backend.search.search(
+                    search_text="*",
+                    filter=f"package_id eq '{PACKAGE_ID}'",
+                    select=["id"],
+                )
+                if {row["id"] async for row in rows} == expected:
+                    return
+                await asyncio.sleep(1)
+            pytest.fail("Synthetic search entries did not reach the expected state")
+
         backend.list_package_retention = only_synthetic  # type: ignore[method-assign]
+        await wait_for_index({"ret01-chunk"})
         summary = await run_cleanup(backend, NoInstances())
 
         assert PACKAGE_ID in summary.deleted and not summary.failed
@@ -82,7 +97,7 @@ async def test_expired_synthetic_package_is_removed_everywhere() -> None:
                 name_starts_with=f"{s.extract_output_prefix}/{PACKAGE_ID}/"
             )
         ]
-        for container in (backend.jobs, backend.results):
+        for container in (backend.jobs, backend.results, backend.packages):
             rows = container.query_items("SELECT c.id FROM c", partition_key=PACKAGE_ID)
             assert not [row async for row in rows]
-        assert await backend.purge_search(PACKAGE_ID) == 0
+        await wait_for_index(set())

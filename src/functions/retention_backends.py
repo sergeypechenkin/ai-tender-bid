@@ -64,13 +64,16 @@ class RetentionBackends:
         """Delete index entries until a filtered query finds none (package_id is validated)."""
         removed = 0
         for _ in range(_SEARCH_ROUNDS):
-            results = await self.search.search(
-                search_text="*",
-                filter=f"package_id eq '{package_id}'",
-                select=["id"],
-                top=_SEARCH_PAGE,
-            )
-            ids = [row["id"] async for row in results]
+            try:
+                results = await self.search.search(
+                    search_text="*",
+                    filter=f"package_id eq '{package_id}'",
+                    select=["id"],
+                    top=_SEARCH_PAGE,
+                )
+                ids = [row["id"] async for row in results]
+            except ResourceNotFoundError:
+                ids = []
             if not ids:
                 return removed
             await self.search.delete_documents([{"id": value} for value in ids])
@@ -91,6 +94,9 @@ class RetentionBackends:
         """Uploads and prepared files live under ``<id>/``; outputs under ``<kind>/<id>/``."""
         removed = await self._delete_prefix(self.package_blobs, f"{package_id}/")
         removed += await self._delete_prefix(self.output_blobs, f"{package_id}/")
+        removed += await self._delete_prefix(
+            self.output_blobs, f"{self.settings.extract_output_prefix}/{package_id}/"
+        )
         kinds = [
             item.name
             async for item in self.output_blobs.walk_blobs(delimiter="/")

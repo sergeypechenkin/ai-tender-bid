@@ -149,5 +149,6 @@ async def run_cleanup(
             summary.failed.append(package_id)
         else:
             summary.deleted.append(package_id)
-    log.info("retention.cleanup_finished", deleted=len(summary.deleted), failed=len(summary.failed))
+    for step, count in (("deleted", len(summary.deleted)), ("failed", len(summary.failed))):
+        log.info("retention.cleanup_finished", step=step, count=count)
     return summary
