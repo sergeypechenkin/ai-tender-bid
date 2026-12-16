@@ -41,3 +41,26 @@ A web app where a user uploads a tender package (any mix of PDF, DOCX, XLSX, ima
 - **Definition of Done:** acceptance criteria met and tested; unit tests and lint pass in CI; no secrets or tender data; IaC updated for any new Azure resource (managed identity, RBAC, diagnostics); README updated; only the role names Manufacturer and Contractor used.
 - Integration tests against Azure are run by a human or a deployed environment, not by you. Make them runnable and documented; do not fake them.
 - If something in `docs/IMPLEMENTATION_PLAN.md` section "Backlog" seems needed, stop and raise it in the issue.
+
+## Azure naming conventions
+
+Generic naming pattern is:
+<System>-<Environment>-<Region>-<Component>-[Instance]-<Resource_Type>
+
+Names are divided into sections. The sections could be <Mandatory> or [Optional]
+In most cases, a hyphen (-) is used to separate naming sections, and an underscore (_) can be used to divide parts within the same section. Other symbols are less suitable as separators, because of worse compatibility with URL and DNS standards, along with existing Azure resource naming restrictions.
+Sections are ordered to have bigger ‘taxons’ first.
+
+System > Environment > Region > Component > Instance > Resource_Type
+Names of logically ‘child’ resources are appended to the ‘parent’s’ name. This helps to have ‘child’ resources grouped with their parents when sorted alphabetically.
+
+For example, virtual network gateways are attached to a virtual network, so they are considered ‘child’ resources and displayed together with their parent when resources are sorted alphabetically or searched:
+PlatCon-PRD-EUW-Hub-vnet (for virtual network)
+PlatCon-PRD-EUW-Hub-vnet-vnge (for express route gateway)
+PlatCon-PRD-EUW-Hub-vnet-vngv (for VPN gateway)
+PlatCon-PRD-EUW-Hub-vnet-vngv-T_Systems-con (for VPN gateway connection)
+It should be possible to skip some sections where they are not applicable like there is no region for some kinds of resources
+There could be exclusions from the generic pattern (for instance, VM names are better to specify the same as OS hostname to avoid many hidden stones; there could be names that cannot include some characters, like storage accounts)
+Names may use both UPPERCASE and lowercase characters to support better readability and accessibility, where allowed by the resource type. Although some resources (like storage accounts) and other cloud providers (like AWS) have more restrictive rules on naming, they should not set the bar for the readability of all other Azure resources
+Names of globally unique resources like storage accounts should have short suffix derived from the company name, like ‘srgp’ (as abbreviation of my name) to avoid overlapping with resource names of other customers
+No need to spend time to define conventions for all possible resource types in Azure, using the same principles you can expand your convention when needed
