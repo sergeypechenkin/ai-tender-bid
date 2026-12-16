@@ -66,6 +66,12 @@ async def test_expired_synthetic_package_is_removed_everywhere() -> None:
             ]
         )
 
+        list_packages = backend.list_package_retention
+
+        async def only_synthetic() -> list[Any]:
+            return [row for row in await list_packages() if row.get("id") == PACKAGE_ID]
+
+        backend.list_package_retention = only_synthetic  # type: ignore[method-assign]
         summary = await run_cleanup(backend, NoInstances())
 
         assert PACKAGE_ID in summary.deleted and not summary.failed

@@ -110,6 +110,11 @@ async def _stream_to_blob(request: Request, container: str, blob_name: str, limi
 def _reject_if_deleting(package: PackageDocument) -> None:
     if package.deletion_requested_at is not None:
         raise HTTPException(409, "Package deletion has been requested")
+    expires = package.retention_until
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(UTC):
+        raise HTTPException(409, "Package retention has expired")
 
 
 def _deps(request: Request) -> Deps:

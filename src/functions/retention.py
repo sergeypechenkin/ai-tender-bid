@@ -89,7 +89,7 @@ def _status_name(status: DurableStatus) -> str | None:
     runtime = status.runtime_status
     if runtime is None:
         return None
-    return str(getattr(runtime, "value", runtime))
+    return str(getattr(runtime, "name", getattr(runtime, "value", runtime)))
 
 
 async def purge_orchestration(history: OrchestrationHistory, instance_id: str) -> None:
