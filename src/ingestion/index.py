@@ -13,20 +13,28 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
-from src.ingestion.extract import SCHEMA_VERSION, Block, output_path
+from azure.core.exceptions import HttpResponseError, ResourceExistsError
+from azure.storage.blob.aio import BlobClient, BlobLeaseClient, ContainerClient
+
+from src.ingestion.extract import SCHEMA_VERSION, BlobExtractionStore, Block, output_path
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import PackageFile
 
 UPLOAD_BATCH_SIZE = 100
+PUBLICATION_LEASE_SECONDS = 60
+SEARCH_WRITE_TIMEOUT_SECONDS = 45
 SEMANTIC_CONFIGURATION = "default"
 RESULT_FIELDS = (
     "id",
@@ -41,6 +49,7 @@ RESULT_FIELDS = (
     "content",
 )
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_TABLE_SEPARATOR = re.compile(r"\|(?: --- \|)+")
 
 log = get_logger("tra.ingestion.index")
 
@@ -75,8 +84,24 @@ class IndexOutcome:
     duration_seconds: float = 0.0
 
 
-class OutputReader(Protocol):
+@dataclass(frozen=True)
+class SearchOutcome:
+    hits: list[dict[str, Any]]
+    input_tokens: int
+
+
+class Publication(Protocol):
+    async def renew(self) -> None: ...
+
+    async def read_count(self) -> int: ...
+
+    async def write_count(self, count: int) -> None: ...
+
+
+class IndexOutputs(Protocol):
     async def read(self, path: str) -> bytes | None: ...
+
+    def publication(self, path: str) -> AbstractAsyncContextManager[Publication]: ...
 
 
 class Embedder(Protocol):
@@ -85,8 +110,6 @@ class Embedder(Protocol):
 
 class ChunkIndex(Protocol):
     async def upsert(self, documents: Sequence[dict[str, Any]]) -> None: ...
-
-    async def list_ids(self, filter: str) -> list[str]: ...
 
     async def delete(self, ids: Sequence[str]) -> None: ...
 
@@ -103,12 +126,17 @@ class ChunkIndex(Protocol):
 class FoundryEmbedder:
     """Embeddings through the Foundry project client (``embeddings_deployment``)."""
 
-    def __init__(self, project_client: Any, deployment: str) -> None:
+    def __init__(self, project_client: Any, deployment: str, project_endpoint: str) -> None:
         self._project = project_client
         self._deployment = deployment
+        endpoint = urlsplit(project_endpoint)
+        if endpoint.scheme != "https" or not endpoint.hostname:
+            raise ValueError("An HTTPS Foundry project endpoint is required")
+        # The project route supports chat but not embeddings. Keep the project's credential.
+        self._base_url = f"https://{endpoint.netloc}/openai/v1/"
 
     async def embed(self, texts: Sequence[str]) -> Embeddings:
-        async with self._project.get_openai_client() as openai:
+        async with self._project.get_openai_client(base_url=self._base_url) as openai:
             response = await openai.embeddings.create(model=self._deployment, input=list(texts))
         items = sorted(response.data, key=lambda item: item.index)
         usage = response.usage
@@ -116,6 +144,47 @@ class FoundryEmbedder:
             [[float(x) for x in item.embedding] for item in items],
             int(getattr(usage, "prompt_tokens", 0) or 0),
         )
+
+
+@dataclass(frozen=True)
+class _BlobPublication:
+    blob: BlobClient
+    lease: BlobLeaseClient
+
+    async def renew(self) -> None:
+        await self.lease.renew()
+
+    async def read_count(self) -> int:
+        payload = await (await self.blob.download_blob(lease=self.lease)).readall()
+        count = json.loads(payload)
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid search publication count")
+        return count
+
+    async def write_count(self, count: int) -> None:
+        await self.blob.upload_blob(str(count).encode(), overwrite=True, lease=self.lease)
+
+
+class AzureIndexOutputs(BlobExtractionStore):
+    """Extraction output and per-file publication state in the existing outputs container."""
+
+    def __init__(self, container: ContainerClient) -> None:
+        super().__init__(container)
+        self._container = container
+
+    @asynccontextmanager
+    async def publication(self, path: str) -> AsyncIterator[Publication]:
+        blob = self._container.get_blob_client(f"{path}.search-count")
+        if not await blob.exists():
+            try:
+                await blob.upload_blob(b"0", overwrite=False)
+            except ResourceExistsError:
+                pass
+        lease = await blob.acquire_lease(lease_duration=PUBLICATION_LEASE_SECONDS)
+        try:
+            yield _BlobPublication(blob, lease)
+        finally:
+            await lease.release()
 
 
 class AzureSearchChunkIndex:
@@ -148,7 +217,7 @@ class AzureSearchChunkIndex:
     ) -> list[dict[str, Any]]:
         from azure.search.documents.models import VectorFilterMode, VectorizedQuery
 
-        results = await self._client.search(
+        options = dict(
             search_text=text,
             vector_queries=[
                 VectorizedQuery(vector=vector, k_nearest_neighbors=top, fields="vector")
@@ -157,9 +226,17 @@ class AzureSearchChunkIndex:
             filter=filter,
             select=list(RESULT_FIELDS),
             top=top,
-            query_type="semantic",
-            semantic_configuration_name=SEMANTIC_CONFIGURATION,
         )
+        try:
+            results = await self._client.search(
+                **options, query_type="semantic", semantic_configuration_name=SEMANTIC_CONFIGURATION
+            )
+            return [dict(item) async for item in results]
+        except HttpResponseError as exc:
+            if exc.status_code != 402:  # Free semantic ranker allowance exhausted.
+                raise
+        log.warning("index.semantic_quota_exhausted")
+        results = await self._client.search(**options)
         return [dict(item) async for item in results]
 
 
@@ -169,7 +246,7 @@ class AzureSearchChunkIndex:
 
 
 def _require_id(value: str) -> str:
-    if not _SAFE_ID.match(value):
+    if not _SAFE_ID.fullmatch(value):
         raise ValueError("Unsafe identifier")
     return value
 
@@ -220,12 +297,23 @@ def split_text(text: str, max_chars: int) -> list[str]:
     return [p.strip() for p in pieces if p.strip()]
 
 
+def _split_block(text: str, max_chars: int) -> list[str]:
+    lines = text.split("\n", 2)
+    if len(lines) == 3 and lines[0].startswith("| ") and _TABLE_SEPARATOR.fullmatch(lines[1]):
+        header = "\n".join(lines[:2])
+        row_budget = max_chars - len(header) - 1
+        if row_budget > 0:
+            rows = split_text(lines[2], row_budget)
+            return [f"{header}\n{piece}" for piece in rows] if rows else [header]
+    return split_text(text, max_chars)
+
+
 def chunk_blocks(
     package_id: str, file_id: str, blocks: Sequence[Block], max_chars: int
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     for block in blocks:
-        for content in split_text(block.text, max_chars):
+        for content in _split_block(block.text, max_chars):
             chunks.append(
                 Chunk(
                     chunk_id(package_id, file_id, len(chunks)),
@@ -283,22 +371,13 @@ def blocks_from_output(raw: bytes, package_id: str, file: PackageFile) -> tuple[
     return blocks, doc.get("complete") is True
 
 
-async def embed_texts(
-    embedder: Embedder, texts: Sequence[str], settings: Settings
-) -> tuple[list[list[float]], int]:
-    vectors: list[list[float]] = []
-    tokens = 0
-    size = settings.index_embedding_batch_size
-    for start in range(0, len(texts), size):
-        batch = texts[start : start + size]
-        result = await embedder.embed(batch)
-        if len(result.vectors) != len(batch) or any(
-            len(v) != settings.embedding_dimensions for v in result.vectors
-        ):
-            raise ValueError("Embedding response does not match the request or index dimensions")
-        vectors.extend(result.vectors)
-        tokens += result.input_tokens
-    return vectors, tokens
+async def _embed_batch(embedder: Embedder, texts: Sequence[str], settings: Settings) -> Embeddings:
+    result = await embedder.embed(texts)
+    if len(result.vectors) != len(texts) or any(
+        len(v) != settings.embedding_dimensions for v in result.vectors
+    ):
+        raise ValueError("Embedding response does not match the request or index dimensions")
+    return result
 
 
 # --------------------------------------------------------------------------------------
@@ -310,7 +389,7 @@ async def index_file(
     *,
     package_id: str,
     file: PackageFile,
-    outputs: OutputReader,
+    outputs: IndexOutputs,
     embedder: Embedder,
     index: ChunkIndex,
     settings: Settings,
@@ -320,19 +399,47 @@ async def index_file(
     if file.duplicate_of:
         log.info("index.skipped_duplicate", package_id=package_id, file_id=file.id)
         return IndexOutcome(file.id, "skipped_duplicate")
-    raw = await outputs.read(output_path(settings, package_id, file.id))
-    if raw is None:
-        raise ValueError("Extraction output not found; extract the file before indexing")
-    blocks, complete = blocks_from_output(raw, package_id, file)
-    chunks = chunk_blocks(package_id, file.id, blocks, settings.index_chunk_max_chars)
-    vectors, tokens = await embed_texts(embedder, [c.content for c in chunks], settings)
-
-    documents = [to_document(c, file, v) for c, v in zip(chunks, vectors, strict=True)]
-    for start in range(0, len(documents), UPLOAD_BATCH_SIZE):
-        await index.upsert(documents[start : start + UPLOAD_BATCH_SIZE])
-    keep = {c.id for c in chunks}
-    stale = [i for i in await index.list_ids(file_filter(package_id, file.id)) if i not in keep]
-    await index.delete(stale)
+    path = output_path(settings, _require_id(package_id), _require_id(file.id))
+    async with outputs.publication(path) as publication:
+        # Read the current extraction after acquiring the guard, never before waiting for it.
+        raw = await outputs.read(path)
+        if raw is None:
+            raise ValueError("Extraction output not found; extract the file before indexing")
+        blocks, complete = blocks_from_output(raw, package_id, file)
+        del raw
+        chunks = chunk_blocks(package_id, file.id, blocks, settings.index_chunk_max_chars)
+        del blocks
+        await publication.renew()
+        previous_count = await publication.read_count()
+        count = len(chunks)
+        high_water = max(previous_count, count)
+        size = min(settings.index_embedding_batch_size, UPLOAD_BATCH_SIZE)
+        tokens = 0
+        for start in range(0, count, size):
+            batch = chunks[start : start + size]
+            result = await _embed_batch(embedder, [c.content for c in batch], settings)
+            await publication.renew()
+            if start == 0 and high_water > previous_count:
+                # Record possible IDs before the first write, including writes that only partly
+                # succeed or are not yet visible to Search queries.
+                await publication.write_count(high_water)
+                await publication.renew()
+            async with asyncio.timeout(SEARCH_WRITE_TIMEOUT_SECONDS):
+                await index.upsert(
+                    [to_document(c, file, v) for c, v in zip(batch, result.vectors, strict=True)]
+                )
+            tokens += result.input_tokens
+        for start in range(count, high_water, UPLOAD_BATCH_SIZE):
+            stale = [
+                chunk_id(package_id, file.id, ordinal)
+                for ordinal in range(start, min(start + UPLOAD_BATCH_SIZE, high_water))
+            ]
+            await publication.renew()
+            async with asyncio.timeout(SEARCH_WRITE_TIMEOUT_SECONDS):
+                await index.delete(stale)
+        if count < high_water:
+            await publication.renew()
+            await publication.write_count(count)
 
     duration = time.monotonic() - started
     log.info(
@@ -343,7 +450,7 @@ async def index_file(
         duration_ms=int(duration * 1000),
         input_tokens=tokens,
     )
-    return IndexOutcome(file.id, "indexed", len(chunks), len(stale), tokens, complete, duration)
+    return IndexOutcome(file.id, "indexed", count, high_water - count, tokens, complete, duration)
 
 
 async def search_package(
@@ -354,9 +461,11 @@ async def search_package(
     package_id: str,
     query: str,
     top: int = 5,
-) -> list[dict[str, Any]]:
+) -> SearchOutcome:
     """Hybrid retrieval restricted to one package; never returns another package's content."""
     expression = package_filter(package_id)
-    vectors, _ = await embed_texts(embedder, [query], settings)
-    hits = await index.search(text=query, vector=vectors[0], filter=expression, top=top)
-    return [hit for hit in hits if hit.get("package_id") == package_id]
+    result = await _embed_batch(embedder, [query], settings)
+    hits = await index.search(text=query, vector=result.vectors[0], filter=expression, top=top)
+    return SearchOutcome(
+        [hit for hit in hits if hit.get("package_id") == package_id], result.input_tokens
+    )

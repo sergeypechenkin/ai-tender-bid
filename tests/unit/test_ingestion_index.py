@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from azure.core.exceptions import HttpResponseError
 
 from src.ingestion.extract import (
     Block,
     ExtractionOutcome,
     LayoutPage,
     extract_file,
+    markdown_table,
     output_path,
 )
 from src.ingestion.index import (
@@ -25,6 +29,7 @@ from src.ingestion.index import (
     Embeddings,
     FoundryEmbedder,
     IndexOutcome,
+    Publication,
     chunk_blocks,
     chunk_id,
     file_filter,
@@ -46,12 +51,34 @@ SETTINGS = Settings(embedding_dimensions=DIMS, index_chunk_max_chars=300)
 class FakeStore:
     def __init__(self) -> None:
         self.blobs: dict[str, bytes] = {}
+        self.publications: dict[str, FakePublication] = {}
 
     async def read(self, path: str) -> bytes | None:
         return self.blobs.get(path)
 
     async def write(self, path: str, data: bytes) -> None:
         self.blobs[path] = data
+
+    @asynccontextmanager
+    async def publication(self, path: str) -> AsyncIterator[Publication]:
+        state = self.publications.setdefault(path, FakePublication())
+        async with state.lock:
+            yield state
+
+
+class FakePublication:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.count = 0
+
+    async def renew(self) -> None:
+        assert self.lock.locked()
+
+    async def read_count(self) -> int:
+        return self.count
+
+    async def write_count(self, count: int) -> None:
+        self.count = count
 
 
 class NoLayout:
@@ -186,6 +213,20 @@ def test_chunks_carry_location_metadata_and_stable_ids() -> None:
     assert chunk_id("pkg", "f1", 0) != chunk_id("other", "f1", 0)
 
 
+def test_table_continuations_repeat_headers_within_the_limit() -> None:
+    text = markdown_table([["Item", "Quantity"], *[[f"Valve {i}", i] for i in range(10)]])
+    header, separator, *rows = text.splitlines()
+    chunks = chunk_blocks("pkg", "f1", [Block(text, "native", locator="table 1")], 70)
+    assert len(chunks) > 1
+    assert all(len(c.content) <= 70 and c.locator == "table 1" for c in chunks)
+    assert all(c.content.startswith(f"{header}\n{separator}\n") for c in chunks)
+    assert [row for c in chunks for row in c.content.splitlines()[2:]] == rows
+    # A header that does not fit is split as plain text, without losing its contents.
+    narrow = chunk_blocks("pkg", "f1", [Block(text, "native", locator="table 1")], 10)
+    assert all(len(c.content) <= 10 for c in narrow)
+    assert " ".join(c.content for c in narrow).split() == text.split()
+
+
 # --------------------------------------------------------------------------------------
 # Idempotent indexing on fixtures
 # --------------------------------------------------------------------------------------
@@ -216,7 +257,11 @@ async def test_reindexing_fixtures_creates_no_duplicates() -> None:
 
 
 async def test_reindex_removes_entries_that_are_no_longer_produced() -> None:
-    store, idx = FakeStore(), FakeIndex()
+    class NotYetVisibleIndex(FakeIndex):
+        async def list_ids(self, filter: str) -> list[str]:
+            raise AssertionError("Search cannot enumerate recently accepted writes reliably")
+
+    store, idx = FakeStore(), NotYetVisibleIndex()
     file = await extracted(store, "pkg-a", B_SRC / "tender_conditions_rev1.docx", "f2")
     first = await index(store, idx, "pkg-a", file)
     assert first.chunk_count > 1
@@ -228,6 +273,90 @@ async def test_reindex_removes_entries_that_are_no_longer_produced() -> None:
     second = await index(store, idx, "pkg-a", file)
     assert second.deleted_count == first.chunk_count - second.chunk_count > 0
     assert len(idx.docs) == second.chunk_count
+
+
+async def test_failed_later_batch_is_reconciled_without_pruning_early() -> None:
+    class RejectSecondBatch(HashEmbedder):
+        async def embed(self, texts: Sequence[str]) -> Embeddings:
+            assert len(idx.docs) == self.calls
+            result = await super().embed(texts)
+            return result if self.calls == 1 else Embeddings([[]])
+
+    store, idx = FakeStore(), FakeIndex()
+    file = await extracted(store, "pkg-a", B_SRC / "tender_conditions_rev1.docx", "f2")
+    settings = SETTINGS.model_copy(update={"index_embedding_batch_size": 1})
+    with pytest.raises(ValueError, match="dimensions"):
+        await index_file(
+            package_id="pkg-a",
+            file=file,
+            outputs=store,
+            embedder=RejectSecondBatch(),
+            index=idx,
+            settings=settings,
+        )
+    assert list(idx.docs) == [chunk_id("pkg-a", "f2", 0)]
+    path = output_path(settings, "pkg-a", "f2")
+    doc = json.loads(store.blobs[path])
+    doc["blocks"] = []
+    await store.write(path, json.dumps(doc).encode())
+    assert (await index(store, idx, "pkg-a", file)).deleted_count > 0
+    assert not idx.docs
+
+
+async def test_failed_cleanup_retries_the_same_stale_ids() -> None:
+    class RejectFirstDelete(FakeIndex):
+        deletions: list[tuple[str, ...]]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.deletions = []
+
+        async def delete(self, ids: Sequence[str]) -> None:
+            self.deletions.append(tuple(ids))
+            if len(self.deletions) == 1:
+                raise RuntimeError("Search rejected deletions")
+            await super().delete(ids)
+
+    store, idx = FakeStore(), RejectFirstDelete()
+    file = await extracted(store, "pkg-a", B_SRC / "tender_conditions_rev1.docx", "f2")
+    first = await index(store, idx, "pkg-a", file)
+    path = output_path(SETTINGS, "pkg-a", "f2")
+    doc = json.loads(store.blobs[path])
+    doc["blocks"] = []
+    await store.write(path, json.dumps(doc).encode())
+    with pytest.raises(RuntimeError, match="rejected deletions"):
+        await index(store, idx, "pkg-a", file)
+    retry = await index(store, idx, "pkg-a", file)
+    assert retry.deleted_count == first.chunk_count
+    assert idx.deletions[0] == idx.deletions[1]
+    assert not idx.docs
+
+
+async def test_overlapping_attempts_publish_in_order_and_read_under_the_guard() -> None:
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    class PausedIndex(FakeIndex):
+        async def upsert(self, documents: Sequence[dict[str, Any]]) -> None:
+            if not entered.is_set():
+                entered.set()
+                await finish.wait()
+            await super().upsert(documents)
+
+    store, idx = FakeStore(), PausedIndex()
+    file = await extracted(store, "pkg-a", B_SRC / "tender_conditions_rev1.docx", "f2")
+    async with asyncio.TaskGroup() as group:
+        older = group.create_task(index(store, idx, "pkg-a", file))
+        await entered.wait()
+        newer = group.create_task(index(store, idx, "pkg-a", file))
+        await asyncio.sleep(0)
+        path = output_path(SETTINGS, "pkg-a", "f2")
+        doc = json.loads(store.blobs[path])
+        doc["blocks"] = [{**doc["blocks"][0], "text": "replacement"}]
+        await store.write(path, json.dumps(doc).encode())
+        finish.set()
+    assert older.result().chunk_count > 1
+    assert newer.result().chunk_count == 1
+    assert [d["content"] for d in idx.docs.values()] == ["replacement"]
 
 
 async def test_duplicates_missing_and_mismatched_outputs() -> None:
@@ -309,7 +438,7 @@ async def test_retrieval_for_one_package_never_returns_another_package() -> None
     assert {d["package_id"] for d in idx.docs.values()} == {"pkg-a", "pkg-b"}
 
     for package_id in ("pkg-a", "pkg-b"):
-        hits = await search_package(
+        result = await search_package(
             index=idx,
             embedder=HashEmbedder(),
             settings=SETTINGS,
@@ -317,7 +446,7 @@ async def test_retrieval_for_one_package_never_returns_another_package() -> None
             query="notes scope supply",
             top=1000,
         )
-        assert hits and {h["package_id"] for h in hits} == {package_id}
+        assert result.hits and {h["package_id"] for h in result.hits} == {package_id}
         assert idx.filters[-1] == package_filter(package_id)
     only_a = await search_package(
         index=idx,
@@ -327,7 +456,7 @@ async def test_retrieval_for_one_package_never_returns_another_package() -> None
         query="x",
         top=1000,
     )
-    assert {h["file_id"] for h in only_a} == {"f1"}
+    assert {h["file_id"] for h in only_a.hits} == {"f1"}
 
 
 async def test_search_drops_hits_from_other_packages() -> None:
@@ -340,17 +469,18 @@ async def test_search_drops_hits_from_other_packages() -> None:
                 {"package_id": "pkg-b", "content": "no"},
             ]
 
-    hits = await search_package(
+    result = await search_package(
         index=LeakyIndex(),
         embedder=HashEmbedder(),
         settings=SETTINGS,
         package_id="pkg-a",
         query="q",
     )
-    assert hits == [{"package_id": "pkg-a", "content": "ok"}]
+    assert result.hits == [{"package_id": "pkg-a", "content": "ok"}]
+    assert result.input_tokens == 1
 
 
-@pytest.mark.parametrize("bad", ["", "a'b", "x' or package_id ne 'x", "a b", "a" * 129])
+@pytest.mark.parametrize("bad", ["", "a'b", "x' or package_id ne 'x", "a b", "a" * 129, "a\n"])
 def test_filters_reject_unsafe_identifiers(bad: str) -> None:
     with pytest.raises(ValueError, match="Unsafe identifier"):
         package_filter(bad)
@@ -424,6 +554,34 @@ async def test_search_adapter_fails_when_documents_are_rejected() -> None:
         await AzureSearchChunkIndex(FakeSearchClient(succeeded=False)).upsert([{"id": "a"}])
 
 
+@pytest.mark.parametrize("status", [402, 403])
+async def test_semantic_fallback_only_for_quota_and_preserves_filters(status: int) -> None:
+    class FailedPage(_Paged):
+        async def __anext__(self) -> dict[str, Any]:
+            raise HttpResponseError(response=SimpleNamespace(status_code=status, reason="test"))
+
+    class Client(FakeSearchClient):
+        async def search(self, **kw: Any) -> _Paged:
+            result = await super().search(**kw)
+            return FailedPage([]) if kw.get("query_type") == "semantic" else result
+
+    client = Client()
+    adapter = AzureSearchChunkIndex(client)
+    if status != 402:
+        with pytest.raises(HttpResponseError):
+            await adapter.search(text="q", vector=[0.1], filter="package_id eq 'p'", top=3)
+        assert len(client.calls) == 1
+        return
+    hits = await adapter.search(text="q", vector=[0.1], filter="package_id eq 'p'", top=3)
+    assert hits == [{"id": "a"}, {"id": "b"}]
+    semantic, hybrid = (args for _, args in client.calls)
+    assert hybrid == {
+        key: value
+        for key, value in semantic.items()
+        if key not in {"query_type", "semantic_configuration_name"}
+    }
+
+
 class _OpenAI:
     def __init__(self) -> None:
         self.kwargs: dict[str, Any] = {}
@@ -446,8 +604,15 @@ class _OpenAI:
 
 async def test_foundry_embedder_orders_results_and_reports_tokens() -> None:
     openai = _OpenAI()
-    project = SimpleNamespace(get_openai_client=lambda: openai)
-    result = await FoundryEmbedder(project, "embeddings").embed(["a", "b"])
+
+    def get_openai_client(*, base_url: str) -> _OpenAI:
+        assert base_url == "https://example.services.ai.azure.com/openai/v1/"
+        return openai
+
+    project = SimpleNamespace(get_openai_client=get_openai_client)
+    result = await FoundryEmbedder(
+        project, "embeddings", "https://example.services.ai.azure.com/api/projects/test"
+    ).embed(["a", "b"])
     assert result == Embeddings([[1.0, 1.0], [2.0, 2.0]], 7)
     assert openai.kwargs == {"model": "embeddings", "input": ["a", "b"]}
 
