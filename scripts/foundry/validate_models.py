@@ -212,7 +212,7 @@ def run_data_plane(
                 max_completion_tokens=1000,
             )
             parsed = json.loads(result["choices"][0]["message"]["content"])
-            recorder.add(step, parsed.get("answer") == 5, _tokens(result))
+            recorder.add(step, parsed == {"answer": 5}, _tokens(result))
         except (urllib.error.URLError, ValueError, KeyError) as error:
             recorder.add(step, False, _failure(error))
 
@@ -221,7 +221,9 @@ def run_data_plane(
     try:
         result = smoke._chat(base, token, classifier, vision, max_completion_tokens=1000)
         text = result["choices"][0]["message"]["content"].lower()
-        recorder.add(f"image input ({classifier})", "red" in text, _tokens(result))
+        recorder.add(
+            f"image input ({classifier})", text.strip().rstrip(".!") == "red", _tokens(result)
+        )
     except (urllib.error.URLError, ValueError, KeyError) as error:
         recorder.add(f"image input ({classifier})", False, _failure(error))
     try:
@@ -241,7 +243,7 @@ def main() -> int:
     parser.add_argument("--subscription-id", required=True)
     parser.add_argument("--resource-group", required=True)
     parser.add_argument("--account-name", required=True)
-    parser.add_argument("--location", default="swedencentral")
+    parser.add_argument("--location", choices=["swedencentral"], default="swedencentral")
     parser.add_argument("--network-mode", choices=["public", "private"], default="private")
     parser.add_argument("--default-policy", default="Microsoft.DefaultV2")
     parser.add_argument("--config", type=Path, default=CONFIG)
@@ -291,9 +293,8 @@ def main() -> int:
         models, usages = [], []
     listings: dict[str, dict[str, Any]] = {}
     for role, item in candidates.items():
-        requested = availability.Requested(
-            item["modelName"], item["modelVersion"], int(item["capacity"])
-        )
+        # Existing allocations are validated by the deployment check below.
+        requested = availability.Requested(item["modelName"], item["modelVersion"], 0)
         listings[role] = describe_listing(requested, models, usages)
         recorder.add(
             f"listing and quota ({role}: {requested.name} {requested.version})",
@@ -328,10 +329,10 @@ def main() -> int:
             arm_token,
         ).get("value", [])
         categories = [
-            log["category"]
+            str(log.get("category") or log.get("categoryGroup") or "unknown enabled log")
             for setting in diag
             for log in setting.get("properties", {}).get("logs", [])
-            if log.get("enabled") and log.get("category")
+            if log.get("enabled")
         ]
         control = (
             smoke.evaluate_control_plane(
@@ -345,6 +346,15 @@ def main() -> int:
             + smoke.evaluate_account_state(account, args.location)
             + evaluate_deployments(candidates, deployments)
         )
+        if not any(
+            setting.get("properties", {}).get("workspaceId")
+            and any(
+                metric.get("category") == "AllMetrics" and metric.get("enabled")
+                for metric in setting.get("properties", {}).get("metrics", [])
+            )
+            for setting in diag
+        ):
+            control.append("no diagnostic setting exports AllMetrics to Log Analytics")
         recorder.add(
             "deployed combinations and control plane",
             not control,
@@ -352,6 +362,12 @@ def main() -> int:
         )
         unverified = smoke.unverified_notes(
             deployments, candidates["embeddings"]["name"], args.default_policy
+        )
+        unverified.extend(
+            f"text deployment {item['name']}: effective guardrail filters are NOT verified; "
+            "confirm the intended policy and enabled filters in the Foundry portal"
+            for role, item in candidates.items()
+            if role != "embeddings"
         )
         by_name = {d.get("name"): d for d in deployments}
         for role, item in candidates.items():
@@ -370,7 +386,7 @@ def main() -> int:
                     "capabilities": listings[role]["capabilities"],
                 }
             )
-    except (urllib.error.URLError, OSError) as error:
+    except Exception as error:  # noqa: BLE001 - credential and parse errors vary by environment
         recorder.add("deployed combinations and control plane", False, _failure(error))
 
     try:
