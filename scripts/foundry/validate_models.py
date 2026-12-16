@@ -412,17 +412,37 @@ def main() -> int:
             for log in setting.get("properties", {}).get("logs", [])
             if log.get("enabled")
         ]
+        # Resource-log categories are reported separately and do not gate the smoke tests: they use
+        # synthetic inputs only, and governance policy may add log settings this repo cannot remove.
+        log_sources = sorted(
+            {
+                f"{setting.get('name')}: {log.get('category') or log.get('categoryGroup')}"
+                for setting in diag
+                for log in setting.get("properties", {}).get("logs", [])
+                if log.get("enabled")
+            }
+        )
         control = (
             smoke.evaluate_control_plane(
                 account,
                 deployments,
-                categories,
+                [],
                 args.network_mode,
                 candidates["embeddings"]["name"],
                 args.default_policy,
             )
             + smoke.evaluate_account_state(account, args.location)
             + evaluate_deployments(candidates, deployments)
+        )
+        recorder.add(
+            "resource-log categories (does not block smoke tests)",
+            not categories,
+            "none enabled"
+            if not categories
+            else "enabled without a documented metadata-only guarantee: "
+            + "; ".join(log_sources)
+            + ". Settings named setByPolicy-* come from governance policy. Verify no prompt or "
+            "completion text reaches Log Analytics before real tender data is processed",
         )
         if not any(
             setting.get("properties", {}).get("workspaceId")
