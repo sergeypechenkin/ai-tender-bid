@@ -13,6 +13,10 @@ class EtagConflict(Exception):
     """The package changed since it was read."""
 
 
+class PackageGone(Exception):
+    """The package was deleted (for example by the retention cleanup) since it was read."""
+
+
 class AlreadyExists(Exception):
     """An item with this id already exists."""
 

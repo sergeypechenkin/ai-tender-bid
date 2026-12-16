@@ -126,6 +126,31 @@ async def test_sdk_missing_instance_object_starts_with_only_ids() -> None:
     client.start_new.assert_awaited_once_with("infra_hello_orchestrator", IDS["job_id"], IDS)
 
 
+async def test_preparation_start_is_skipped_for_a_deleted_package() -> None:
+    from src.functions.worker import start_preparation
+
+    client = Mock(
+        get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
+        start_new=AsyncMock(),
+    )
+    seen: list[str] = []
+
+    async def gone(package_id: str) -> bool:
+        seen.append(package_id)
+        return False
+
+    await start_preparation(json.dumps(IDS).encode(), client, gone)
+    assert seen == [IDS["package_id"]]
+    client.get_status.assert_not_awaited()
+    client.start_new.assert_not_awaited()
+
+    async def present(package_id: str) -> bool:
+        return True
+
+    await start_preparation(json.dumps(IDS).encode(), client, present)
+    client.start_new.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "body",
     [
@@ -221,7 +246,12 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         "extract_activity",
         "classify_activity",
         "preparation_failure_activity",
+        "package_cleanup",
     }
+    cleanup_bindings = indexed["package_cleanup"]["bindings"]
+    timer = next(binding for binding in cleanup_bindings if binding["type"] == "timerTrigger")
+    assert timer["schedule"] == "0 */15 * * * *"
+    assert any(binding["type"] == "durableClient" for binding in cleanup_bindings)
     starter_bindings = indexed["package_job_starter"]["bindings"]
     queue = next(binding for binding in starter_bindings if binding["type"] == "queueTrigger")
     assert queue["queueName"] == "package-jobs"

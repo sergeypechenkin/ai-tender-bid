@@ -229,6 +229,19 @@
       "title": "Created At",
       "type": "string"
     },
+    "deletion_requested_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Deletion Requested At"
+    },
     "files": {
       "items": {
         "$ref": "#/$defs/PackageFile"

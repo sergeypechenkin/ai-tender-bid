@@ -13,9 +13,12 @@ param logAnalyticsWorkspaceId string
 param storageQueueEndpoint string
 param storageBlobEndpoint string
 param cosmosEndpoint string
+param searchEndpoint string
 param documentIntelligenceEndpoint string
 param foundryProjectEndpoint string
 param classifierDeployment string
+@description('Same value as the data module retentionDays; the web app must use it too (TRA_RETENTION_DAYS).')
+param retentionDays int = 30
 param workerEgressSubnetId string = ''
 param privateEndpointSubnetId string = ''
 param privateDnsZoneIds object = {}
@@ -88,9 +91,11 @@ var appSettings = [
   { name: 'TRA_MANAGED_IDENTITY_CLIENT_ID', value: workerClientId }
   { name: 'TRA_STORAGE_BLOB_ENDPOINT', value: storageBlobEndpoint }
   { name: 'TRA_COSMOS_ENDPOINT', value: cosmosEndpoint }
+  { name: 'TRA_SEARCH_ENDPOINT', value: searchEndpoint }
   { name: 'TRA_DOCUMENT_INTELLIGENCE_ENDPOINT', value: documentIntelligenceEndpoint }
   { name: 'TRA_FOUNDRY_PROJECT_ENDPOINT', value: foundryProjectEndpoint }
   { name: 'TRA_CLASSIFIER_DEPLOYMENT', value: classifierDeployment }
+  { name: 'TRA_RETENTION_DAYS', value: string(retentionDays) }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
   { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'ClientId=${workerClientId};Authorization=AAD' }
   {

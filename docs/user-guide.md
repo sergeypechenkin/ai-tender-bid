@@ -12,7 +12,7 @@ Drag and drop any mix of PDF, DOCX, XLSX, images or ZIP. ZIPs are expanded in th
 Each file is either a **source** (read for information) or a **template to fill**. Toggle "template to fill" for forms. Supported templates: XLSX and DOCX. Other formats (including PDF forms) are rejected with a clear message. Then start processing.
 
 ## 4. Follow progress
-Each step shows progress, errors and Retry/Cancel. A cost estimate and the retention date (30 days by default) are shown. Results stay available after you close the browser.
+Each step shows progress, errors and Retry/Cancel. A cost estimate and the retention date (30 days by default) are shown. Results stay available after you close the browser. Packages are deleted automatically after the retention date. You can also request deletion earlier; it is carried out in the background (typically within about 15 minutes) and is not instant, and service backups can briefly retain copies (see the [runbook](runbook.md#9-retention-ret-01)).
 
 ## 5. Read the outputs
 Filled templates keep the Contractor's original layout. Provenance is in cell/paragraph comments and in a `Sources & Issues` sheet or appendix. Also provided: a tender summary and risk report, and draft answers in the Contractor's forms.

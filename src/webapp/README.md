@@ -19,6 +19,7 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 | `POST /api/packages/{id}/prepare` | 202; creates `Job(queued)`, enqueues `{package_id, job_id}`; repeat after a 503 re-enqueues the same job |
 | `GET /api/packages/{id}/jobs/{job_id}` | Read preparation progress and errors |
 | `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared`, only for worker-listed files, templates must be XLSX/DOCX (else 422) |
+| `DELETE /api/packages/{id}` | 202; records `deletion_requested_at` only. The worker cleanup deletes the data asynchronously (see [architecture section 9](../../docs/architecture.md#9-data-residency-and-retention)); repeats keep the first request time; the package then refuses uploads, preparation and role changes (409) |
 | `PUT /api/catalog/uploads?filename=` | Admin only; streamed to `catalog/{uuid}/{filename}` |
 
 ## Package document state shared with workers
@@ -37,7 +38,7 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 - Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
 - Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing is
   not implemented.
-- Not in this issue: start-processing, status/retry/cancel, downloads, delete, chat.
+- Not in this issue: start-processing, status/retry/cancel, downloads, chat.
 
 ## Human-run preparation acceptance
 
