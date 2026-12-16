@@ -97,6 +97,20 @@ describe("StatusLegend", () => {
 });
 
 describe("Dropzone", () => {
+  it("blocks another selection until the current batch finishes", async () => {
+    let finish!: () => void;
+    const upload = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    render(<Dropzone upload={upload} />);
+    const input = screen.getByLabelText("Choose files to upload");
+    fireEvent.change(input, { target: { files: [new File(["a"], "a.pdf")] } });
+    expect((screen.getByText("Choose files") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(input, { target: { files: [new File(["b"], "b.pdf")] } });
+    expect(upload).toHaveBeenCalledTimes(1);
+    finish();
+    await screen.findByText("Uploaded");
+    expect((screen.getByText("Choose files") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("uploads picked files one by one and reports errors", async () => {
     const upload = vi
       .fn()

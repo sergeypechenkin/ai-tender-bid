@@ -13,6 +13,68 @@ afterEach(() => {
 beforeEach(() => vi.stubGlobal("confirm", () => true));
 
 describe("package journey (mock API)", () => {
+  it("offers a retry for an already requested preparation", async () => {
+    const map = new Map<string, string>();
+    const store = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+    const core = mockCoreApi(store, () => 0);
+    const pkg = await core.createPackage("Synthetic");
+    await core.uploadFile(pkg.id, new File(["x"], "source.pdf"), () => undefined);
+    const requested = await core.prepare(pkg.id);
+    const prepare = vi.fn(core.prepare);
+    const api: Api = { ...core, ...mockPendingApi(store), prepare };
+    render(
+      <ApiContext.Provider value={api}>
+        <PackageView id={pkg.id} onBack={() => undefined} onDeleteRequested={() => undefined} />
+      </ApiContext.Provider>,
+    );
+    fireEvent.click(await screen.findByText("Retry preparation request"));
+    await waitFor(() => expect(prepare).toHaveBeenCalledWith(pkg.id));
+    expect((await core.getPackage(pkg.id)).preparation_job_id).toBe(requested.job_id);
+  });
+
+  it("blocks starting during a role save and role edits during start", async () => {
+    const map = new Map<string, string>();
+    const store = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+    let now = 0;
+    const core = mockCoreApi(store, () => now);
+    const pending = mockPendingApi(store, () => now);
+    const pkg = await core.createPackage("Synthetic");
+    await core.uploadFile(pkg.id, new File(["x"], "form.xlsx"), () => undefined);
+    await core.prepare(pkg.id);
+    now += PREPARE_SECONDS * 1000 + 1;
+    let finishRole!: () => void;
+    let finishStart!: () => void;
+    const api: Api = {
+      ...core,
+      ...pending,
+      setRole: async (...args) => {
+        await new Promise<void>((resolve) => { finishRole = resolve; });
+        return core.setRole(...args);
+      },
+      startProcessing: async (...args) => {
+        await new Promise<void>((resolve) => { finishStart = resolve; });
+        return pending.startProcessing(...args);
+      },
+    };
+    render(
+      <ApiContext.Provider value={api}>
+        <PackageView id={pkg.id} onBack={() => undefined} onDeleteRequested={() => undefined} />
+      </ApiContext.Provider>,
+    );
+    const toggle = await screen.findByLabelText("Template to fill: form.xlsx") as HTMLInputElement;
+    const start = await screen.findByText("Start processing") as HTMLButtonElement;
+    fireEvent.click(toggle);
+    expect(start.disabled).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    await act(async () => { finishRole(); });
+    await waitFor(() => expect(start.disabled).toBe(false));
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(start);
+    expect(toggle.disabled).toBe(true);
+    await act(async () => { finishStart(); });
+    await screen.findByText("Processing");
+  });
+
   it("upload, prepare, mark template, process, then outputs and chat appear", async () => {
     const map = new Map<string, string>();
     const store = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
