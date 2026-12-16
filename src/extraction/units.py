@@ -130,6 +130,12 @@ def dimension_of(unit: str) -> str:
     return _lookup(unit).dimension
 
 
+def unit_aliases(unit: str) -> frozenset[str]:
+    """Every registered spelling of the same unit (``barg``, ``bar(g)``, ``bar g``)."""
+    spec = _lookup(unit)
+    return frozenset(name for name, other in _UNITS.items() if other == spec)
+
+
 def normalise(value: str | Fraction | int, unit: str) -> Quantity:
     """Convert ``value`` in ``unit`` to the canonical unit of its dimension."""
     spec = _lookup(unit)
