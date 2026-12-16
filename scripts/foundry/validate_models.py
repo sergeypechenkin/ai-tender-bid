@@ -38,6 +38,8 @@ import smoke_test as smoke
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "infra" / "model-deployments.json"
 SKU = "DataZoneStandard"
+# Timeouts and malformed or empty responses must fail only their own step.
+DATA_ERRORS = (OSError, ValueError, LookupError, TypeError, AttributeError)
 STRUCTURED_OUTPUT = {
     "type": "json_schema",
     "json_schema": {
@@ -65,6 +67,16 @@ def evaluate_candidates(candidates: dict[str, dict[str, Any]]) -> list[str]:
         f"{role}: skuName is {item.get('skuName')}, expected {SKU}"
         for role, item in candidates.items()
         if item.get("skuName") != SKU
+    ]
+
+
+GATING_STEPS = ("candidates are", "endpoint resolves", "deployed combinations")
+
+
+def blocking_failures(checks: list[dict[str, str]]) -> list[str]:
+    """Failed Data Zone, DNS or control-plane steps that must stop all inference requests."""
+    return [
+        c["step"] for c in checks if c["status"] == "FAIL" and c["step"].startswith(GATING_STEPS)
     ]
 
 
@@ -213,14 +225,7 @@ def run_data_plane(
             )
             parsed = json.loads(result["choices"][0]["message"]["content"])
             recorder.add(step, parsed == {"answer": 5}, _tokens(result))
-        except (
-            urllib.error.URLError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AttributeError,
-            IndexError,
-        ) as error:
+        except DATA_ERRORS as error:
             recorder.add(step, False, _failure(error))
 
     structured(reasoning)
@@ -231,14 +236,7 @@ def run_data_plane(
         recorder.add(
             f"image input ({classifier})", text.strip().rstrip(".!") == "red", _tokens(result)
         )
-    except (
-        urllib.error.URLError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        IndexError,
-    ) as error:
+    except DATA_ERRORS as error:
         recorder.add(f"image input ({classifier})", False, _failure(error))
     try:
         data = smoke._request(
@@ -248,14 +246,7 @@ def run_data_plane(
         )
         size = len(data["data"][0]["embedding"])
         recorder.add(f"embeddings ({embeddings})", size > 0, f"dimensions={size}")
-    except (
-        urllib.error.URLError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-        IndexError,
-    ) as error:
+    except DATA_ERRORS as error:
         recorder.add(f"embeddings ({embeddings})", False, _failure(error))
 
 
@@ -410,16 +401,21 @@ def main() -> int:
     except Exception as error:  # noqa: BLE001 - credential and parse errors vary by environment
         recorder.add("deployed combinations and control plane", False, _failure(error))
 
-    try:
-        data_token = credential.get_token(smoke.DATA_SCOPE).token
-        claims = smoke.token_claims(data_token)
-        identity = {
-            "idtyp": claims.get("idtyp"),
-            "managedIdentity": bool(claims.get("xms_mirid")),
-        }
-        run_data_plane(recorder, f"https://{host}/", data_token, candidates)
-    except Exception as error:  # noqa: BLE001 - credential errors vary by environment
-        recorder.add("data-plane credential", False, type(error).__name__)
+    # Never send inference requests unless the Data Zone, DNS and control-plane checks passed.
+    gate = blocking_failures(recorder.checks)
+    if gate:
+        recorder.add("data-plane smoke tests", False, "skipped, failed: " + "; ".join(gate))
+    else:
+        try:
+            data_token = credential.get_token(smoke.DATA_SCOPE).token
+            claims = smoke.token_claims(data_token)
+            identity = {
+                "idtyp": claims.get("idtyp"),
+                "managedIdentity": bool(claims.get("xms_mirid")),
+            }
+            run_data_plane(recorder, f"https://{host}/", data_token, candidates)
+        except Exception as error:  # noqa: BLE001 - credential errors vary by environment
+            recorder.add("data-plane credential", False, type(error).__name__)
 
     record = {
         "generatedAtUtc": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M"),

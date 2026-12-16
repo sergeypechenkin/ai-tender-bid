@@ -351,3 +351,12 @@ def test_validation_markdown_has_no_free_text_beyond_metadata() -> None:
     assert "| reasoning | reasoning | m | 1 | 50 | Succeeded | 30.0 |" in text
     assert "| embeddings (e) | PASS | dimensions=3 |" in text
     assert "UNVERIFIED: embeddings policy" in text
+
+
+def test_failed_data_zone_or_control_plane_blocks_inference() -> None:
+    passed = {"step": "deployed combinations and control plane", "status": "PASS", "detail": ""}
+    assert validation.blocking_failures([passed]) == []
+    failed = {**passed, "status": "FAIL", "detail": "deployment x is GlobalStandard"}
+    dns = {"step": "endpoint resolves to a private address", "status": "FAIL", "detail": ""}
+    listing = {"step": "listing and quota (reasoning: m 1)", "status": "FAIL", "detail": ""}
+    assert validation.blocking_failures([failed, dns, listing]) == [failed["step"], dns["step"]]

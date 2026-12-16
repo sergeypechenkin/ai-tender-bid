@@ -262,8 +262,21 @@ criterion is open.
 
 Prerequisites: INF-02 deployed (`state=Succeeded`); a machine on the peered network whose DNS resolves
 the account's private endpoint (the script's first step fails otherwise, because public access is
-disabled); `az login` as a human with Reader and Cognitive Services OpenAI User on the account;
-`azure-identity` installed (`pip install -e .` or `pip install azure-identity`). Synthetic inputs only.
+disabled); `az login` as a human holding these roles (the script uses the Azure CLI session for the
+listings and `DefaultAzureCredential` for the rest):
+
+| Scope | Role (or actions) | Used for |
+|---|---|---|
+| Subscription | `Reader` (or a custom role with `Microsoft.CognitiveServices/locations/models/read` and `Microsoft.CognitiveServices/locations/usages/read`) | `az cognitiveservices model list` and `usage list` (regional listing and quota; these are subscription-level, so account-scoped Reader is not enough) |
+| Foundry account | `Reader` (inherited from the subscription role; also needs `Microsoft.Insights/diagnosticSettings/read`, included in Reader) | account, deployments and diagnostic settings (control plane) |
+| Foundry account | `Cognitive Services OpenAI User` | structured output, image and embeddings calls (data plane) |
+
+An authorization failure on the listings is reported as a failed `model listing and quota` step.
+`azure-identity` must be installed (`pip install -e .` or `pip install azure-identity`). Synthetic inputs only.
+
+If the control-plane check finds a non-`DataZoneStandard` deployment (for example `GlobalStandard`), a
+failed candidate check or (in private mode) a non-private endpoint, the script reports
+`data-plane smoke tests: FAIL (skipped ...)` and sends no inference requests.
 
 ```powershell
 python scripts/foundry/validate_models.py --subscription-id <id> --resource-group <rg> `
