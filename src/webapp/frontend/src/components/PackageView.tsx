@@ -88,6 +88,7 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
   const stage = stageOf(pkg, null);
   const preparing = stage === "preparing";
   const [busy, setBusy] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function prepare() {
@@ -108,7 +109,12 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
       <section aria-labelledby="upload-title">
         <h3 id="upload-title">1. Upload the tender package</h3>
         {!preparing && (
-          <Dropzone upload={(file, p) => api.uploadFile(pkg.id, file, p)} onUploaded={() => void refresh()} />
+          <Dropzone
+            disabled={busy}
+            upload={(file, p) => api.uploadFile(pkg.id, file, p)}
+            onUploaded={() => void refresh()}
+            onActiveChange={setUploading}
+          />
         )}
         {pkg.uploads.length > 0 && (
           <ul className="uploads">
@@ -134,7 +140,7 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
             <button
               type="button"
               className="primary"
-              disabled={busy || pkg.uploads.length === 0}
+              disabled={busy || uploading || pkg.uploads.length === 0}
               onClick={() => void prepare()}
             >
               {stage === "prepare_failed" ? "Retry preparation" : "Prepare package"}

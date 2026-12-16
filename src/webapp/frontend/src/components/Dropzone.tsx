@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Progress } from "../api/api";
 import { formatBytes } from "../lib/format";
 
@@ -15,10 +15,12 @@ interface Props {
   /** Called once per file; rejects with a user-readable message. */
   upload(file: File, onProgress: Progress): Promise<unknown>;
   onUploaded?(): void;
+  /** Reports whether any upload is still running. Pass a stable callback. */
+  onActiveChange?(active: boolean): void;
 }
 
 /** Drag-and-drop zone. Files upload one at a time so memory and connections stay flat. */
-export function Dropzone({ disabled, upload, onUploaded }: Props) {
+export function Dropzone({ disabled, upload, onUploaded, onActiveChange }: Props) {
   const [items, setItems] = useState<UploadItem[]>([]);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -45,7 +47,12 @@ export function Dropzone({ disabled, upload, onUploaded }: Props) {
   }
 
   const uploading = useRef(false);
-  disabled = disabled || items.some((item) => item.state === "uploading");
+  const active = items.some((item) => item.state === "uploading");
+  useEffect(() => {
+    onActiveChange?.(active);
+  }, [active, onActiveChange]);
+  useEffect(() => () => onActiveChange?.(false), [onActiveChange]);
+  disabled = disabled || active;
   const pick = (list: FileList | null) => {
     if (!list?.length || disabled || uploading.current) return;
     uploading.current = true;
