@@ -133,7 +133,9 @@ def _hard_split(line: str, limit: int) -> list[str]:
 def _pack(lines: Sequence[str], prefix: Sequence[str], limit: int) -> list[str]:
     """Greedily pack lines into pieces of at most ``limit`` characters, repeating ``prefix``."""
     head = "\n".join(prefix)
-    room = max(limit - len(head) - 1, 1) if head else limit
+    if head and len(head) + 2 > limit:
+        return _pack([*prefix, *lines], [], limit)
+    room = limit - len(head) - 1 if head else limit
     pieces: list[str] = []
     current: list[str] = []
     size = 0
@@ -257,14 +259,26 @@ async def _ingest_source(
 ) -> list[str]:
     path = PurePosixPath(name)
     issues: list[ExtractionIssue] = []
+    usage = Usage()
     blocks = await extract_blocks(
-        sha256[:16], data, path.suffix.lower(), layout, vision, settings, result.usage, issues
+        sha256[:16], data, path.suffix.lower(), layout, vision, settings, usage, issues
     )
+    result.usage.input_tokens += usage.input_tokens
+    result.usage.output_tokens += usage.output_tokens
+    result.usage.vision_pages += usage.vision_pages
     complete = is_complete(issues)
+    result.issues.extend(CatalogIssue(i.code, name) for i in issues)
     if not complete:
         result.incomplete += 1
-        result.issues.extend(CatalogIssue(i.code, name) for i in issues if not is_complete([i]))
-    documents = build_documents(path.name, sha256, chunk_blocks(blocks), complete)
+    unreadable_pages = {
+        i.page for i in issues if i.page is not None and not is_complete([i])
+    }
+    documents = build_documents(
+        path.name,
+        sha256,
+        chunk_blocks(b for b in blocks if b.page not in unreadable_pages),
+        complete,
+    )
     for start in range(0, len(documents), EMBED_BATCH):
         batch = documents[start : start + EMBED_BATCH]
         embedded = await embedder.embed([d["content"] for d in batch])
@@ -296,14 +310,15 @@ async def ingest_catalog(
     existing = await index.existing()
 
     # Identical content uploaded twice is indexed once, under the first name in sort order.
-    sources: dict[str, tuple[str, bytes]] = {}
+    seen_hashes: set[str] = set()
+    keep: set[str] = set()
     for name in sorted(names, key=lambda n: (PurePosixPath(n).name, n)):
         data = await blobs.read(name)
-        sources.setdefault(hashlib.sha256(data).hexdigest(), (name, data))
-    result.sources = len(sources)
-
-    keep: set[str] = set()
-    for sha256, (name, data) in sorted(sources.items()):
+        sha256 = hashlib.sha256(data).hexdigest()
+        if sha256 in seen_hashes:
+            continue
+        seen_hashes.add(sha256)
+        result.sources += 1
         current = indexed_ids(sha256, existing)
         if current is not None:
             keep.update(current)
@@ -368,7 +383,9 @@ class SearchCatalogIndex:
             raise RuntimeError("Catalog index rejected one or more chunks")
 
     async def delete(self, ids: list[str]) -> None:
-        await self._client.delete_documents(documents=[{"id": i} for i in ids])
+        results = await self._client.delete_documents(documents=[{"id": i} for i in ids])
+        if any(not r.succeeded for r in results):
+            raise RuntimeError("Catalog index rejected one or more chunk deletions")
 
 
 class FoundryEmbedder:
@@ -420,7 +437,13 @@ def main() -> None:
     configure_logging()
     result = asyncio.run(run_catalog_ingestion(get_settings()))
     summary = asdict(result)
-    summary["issues"] = [asdict(i) for i in result.issues]
+    summary["issues"] = [
+        {
+            "code": i.code,
+            "file_id": hashlib.sha256(i.blob_name.encode("utf-8")).hexdigest()[:16],
+        }
+        for i in result.issues
+    ]
     print(json.dumps(summary, indent=2, sort_keys=True))
 
 
