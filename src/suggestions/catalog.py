@@ -322,11 +322,14 @@ async def ingest_catalog(
             keep.update(current)
             result.unchanged += 1
             continue
+        incomplete_before = result.incomplete
         keep.update(
             await _ingest_source(
                 name, data, sha256, layout, vision, embedder, index, settings, result
             )
         )
+        if result.incomplete > incomplete_before:
+            keep.update(e.id for e in existing if e.id.startswith(f"{sha256[:32]}-"))
         result.ingested += 1
         log.info("catalog.source_ingested", file_id=sha256[:16])
 
