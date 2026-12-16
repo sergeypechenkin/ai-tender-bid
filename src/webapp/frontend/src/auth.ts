@@ -45,7 +45,8 @@ export async function signIn(config: AppConfig): Promise<Session | null> {
     async getToken() {
       try {
         return (await msal.acquireTokenSilent({ scopes: [config.apiScope], account })).accessToken;
-      } catch {
+      } catch (e) {
+        if (!(e instanceof Error) || e.name !== "InteractionRequiredAuthError") throw e;
         await msal.acquireTokenRedirect({ scopes: [config.apiScope], account });
         return new Promise<string>(() => undefined);
       }

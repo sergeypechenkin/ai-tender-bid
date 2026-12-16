@@ -16,10 +16,17 @@ export function createApi(config: AppConfig, session: Session): Api {
   return {
     ...core,
     ...pending,
-    // Mocked deletions never reach the real backend, so hide them locally once "completed".
+    async deletePackage(id) {
+      if (config.mode === "live") {
+        throw new Error("Package deletion is unavailable while the delete API is mocked. No deletion was requested.");
+      }
+      await pending.deletePackage(id);
+    },
     listPackages: async () => {
+      const packages = await core.listPackages();
+      if (config.mode === "live") return packages;
       const deleted = pending.deletedIds();
-      return (await core.listPackages()).filter((p) => !deleted.includes(p.id));
+      return packages.filter((p) => !deleted.includes(p.id));
     },
   };
 }

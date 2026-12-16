@@ -26,13 +26,21 @@ function useRoute(): Route {
   return parseRoute(hash);
 }
 
+let signInOnce: Promise<Session | null> | null = null;
+
 export function App() {
   const config = useMemo(() => loadConfig(), []);
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    signIn(config).then(setSession, (e) => setError(messageOf(e)));
+    let current = true;
+    signInOnce ??= signIn(config);
+    signInOnce.then(
+      (next) => { if (current) setSession(next); },
+      (e) => { if (current) setError(messageOf(e)); },
+    );
+    return () => { current = false; };
   }, [config]);
 
   if (error) return <p className="error" role="alert">{error}</p>;

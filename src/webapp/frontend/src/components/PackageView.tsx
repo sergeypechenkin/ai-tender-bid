@@ -47,8 +47,8 @@ export function PackageView({ id, onBack, onDeleteRequested }: Props) {
           <header className="package-head">
             <h2>{pkg.name}</h2>
             <p className="muted">
-              Retention: kept until {formatDate(pkg.retention_until)} (
-              {Math.max(0, daysUntil(pkg.retention_until))} days left), then deleted automatically.{" "}
+              Retention target: {formatDate(pkg.retention_until)} (
+              {Math.max(0, daysUntil(pkg.retention_until))} days left). Cleanup may take longer, and service copies may be retained.{" "}
               <button type="button" className="link danger" onClick={() => void remove()}>
                 Delete package
               </button>
@@ -96,10 +96,10 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
     setError(null);
     try {
       await api.prepare(pkg.id);
-      await refresh();
     } catch (e) {
       setError(messageOf(e));
     } finally {
+      await refresh();
       setBusy(false);
     }
   }
@@ -181,7 +181,7 @@ function Preparing({ pkg }: { pkg: PackageDoc }) {
 
 function Prepared({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> }) {
   const api = useApi();
-  const job = usePolling<Job | null>(() => api.getProcessingJob(pkg.id), isJobActive, [pkg.id]);
+  const job = usePolling<Job | null>(() => api.getProcessingJob(pkg.id), (current) => current === null || isJobActive(current), [pkg.id]);
   const [busyFile, setBusyFile] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);

@@ -33,7 +33,9 @@ export function livePendingApi(getToken: TokenSource): PendingApi {
     },
     retryJob: (id, job) => json<Job>(getToken, "POST", `${pkg(id)}/jobs/${enc(job)}/retry`),
     cancelJob: (id, job) => json<Job>(getToken, "POST", `${pkg(id)}/jobs/${enc(job)}/cancel`),
-    deletePackage: (id) => json<void>(getToken, "DELETE", pkg(id)),
+    async deletePackage(id) {
+      await authorised(getToken, pkg(id), { method: "DELETE" });
+    },
     async getDeletionState(id) {
       try {
         await json(getToken, "GET", pkg(id));
@@ -49,13 +51,26 @@ export function livePendingApi(getToken: TokenSource): PendingApi {
       saveBlob(await response.blob(), output.name);
     },
     async openSource(id, citation) {
-      const response = await authorised(
-        getToken,
-        `${pkg(id)}/files/${enc(citation.file_id)}/content`,
-      );
-      const blob = await response.blob();
-      const anchor = citation.page !== null ? `#page=${citation.page}` : "";
-      window.open(URL.createObjectURL(blob) + anchor, "_blank", "noopener");
+      const tab = window.open("about:blank", "_blank");
+      if (!tab) throw new ApiError(0, "Allow pop-ups to open source files");
+      tab.opener = null;
+      try {
+        const response = await authorised(
+          getToken,
+          `${pkg(id)}/files/${enc(citation.file_id)}/content`,
+        );
+        const blob = await response.blob();
+        const url = URL.createObjectURL(blob);
+        const anchor = citation.page !== null ? `#page=${citation.page}` : "";
+        try {
+          tab.location.href = url + anchor;
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        }
+      } catch (e) {
+        tab.close();
+        throw e;
+      }
     },
     async chat(id, question, onEvent, signal) {
       const response = await authorised(getToken, `${pkg(id)}/chat`, {

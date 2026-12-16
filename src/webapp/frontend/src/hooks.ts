@@ -55,7 +55,7 @@ export function usePolling<T>(
     return () => { generation.current++; };
   }, deps);
 
-  const keepPolling = active(data);
+  const keepPolling = error !== null || active(data);
   useEffect(() => {
     if (!keepPolling) return;
     const timer = setInterval(() => void refresh(), POLL_MS);

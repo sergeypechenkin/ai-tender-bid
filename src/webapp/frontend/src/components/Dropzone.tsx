@@ -97,7 +97,7 @@ export function Dropzone({ disabled, upload, onUploaded, onActiveChange }: Props
               <span>
                 {it.name} <span className="muted">({formatBytes(it.size)})</span>
               </span>
-              {it.state === "uploading" && <progress value={it.percent} max={100} />}
+              {it.state === "uploading" && <progress value={it.percent} max={100} aria-label={`Upload progress: ${it.name}`} />}
               {it.state === "done" && <span className="ok">Uploaded</span>}
               {it.state === "error" && <span className="error">{it.error}</span>}
             </li>
