@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from typing import Any
 
+import httpx
+from azure.ai.projects.aio import AIProjectClient
 from azure.core import MatchConditions
 from azure.core.exceptions import (
     ResourceExistsError,
@@ -25,6 +27,15 @@ from azure.storage.queue.aio import QueueClient
 
 from src.shared.config import Settings
 from src.shared.schemas import Job, JobMessage
+from src.webapp.chat import ChatService
+from src.webapp.chat_backends import (
+    CATALOG_SELECT,
+    PACKAGE_SELECT,
+    SEARCH_TIMEOUT_SECONDS,
+    FoundryChatModel,
+    FoundryEmbedder,
+    RestChunkSearch,
+)
 from src.webapp.models import PackageDocument
 from src.webapp.ports import AlreadyExists, EtagConflict, PackageGone
 
@@ -136,6 +147,7 @@ class Backends:
         self.jobs: CosmosJobs
         self.blobs: AzureBlobStorage
         self.queue: AzureJobQueue
+        self.chat: ChatService | None = None
 
     async def __aenter__(self) -> Backends:
         s = self._settings
@@ -165,6 +177,26 @@ class Backends:
         self.jobs = CosmosJobs(database.get_container_client(s.cosmos_jobs_container))
         self.blobs = AzureBlobStorage(blob_service)
         self.queue = AzureJobQueue(queue)
+        if s.search_endpoint and s.foundry_project_endpoint:
+            http = await self._stack.enter_async_context(
+                httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS)
+            )
+            project = await self._stack.enter_async_context(
+                AIProjectClient(endpoint=s.foundry_project_endpoint, credential=credential)
+            )
+            self.chat = ChatService(
+                embedder=FoundryEmbedder(
+                    project, s.embeddings_deployment, s.foundry_project_endpoint
+                ),
+                package_index=RestChunkSearch(
+                    http, credential, s.search_endpoint, s.search_index, PACKAGE_SELECT
+                ),
+                catalog_index=RestChunkSearch(
+                    http, credential, s.search_endpoint, s.catalog_search_index, CATALOG_SELECT
+                ),
+                model=FoundryChatModel(project, s.reasoning_deployment),
+                deployment=s.reasoning_deployment,
+            )
         return self
 
     async def __aexit__(self, *exc: object) -> None:

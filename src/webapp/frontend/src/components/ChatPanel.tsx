@@ -11,7 +11,8 @@ interface Message {
 
 function citationLabel(c: Citation): string {
   const where = c.page !== null ? `p. ${c.page}` : (c.locator ?? "");
-  return where ? `${c.file_name}, ${where}` : c.file_name;
+  const text = where ? `${c.file_name}, ${where}` : c.file_name;
+  return c.ref !== undefined ? `[${c.ref}] ${text}` : text;
 }
 
 export function ChatPanel({ packageId }: { packageId: string }) {
@@ -30,7 +31,7 @@ export function ChatPanel({ packageId }: { packageId: string }) {
       const rest = prev.slice(0, -1);
       if (event.type === "delta") return [...rest, { ...last, text: last.text + event.text }];
       if (event.type === "citations") return [...rest, { ...last, citations: event.citations }];
-      return [...rest, { ...last, text: event.message, declined: true }];
+      return [...rest, { ...last, text: event.message, citations: [], declined: true }];
     });
   }
 
@@ -79,11 +80,28 @@ export function ChatPanel({ packageId }: { packageId: string }) {
             {m.citations.length > 0 && (
               <p className="citations">
                 Sources:{" "}
-                {m.citations.map((c, j) => (
-                  <button key={j} type="button" className="link" onClick={() => void open(c)}>
-                    {citationLabel(c)}
-                  </button>
-                ))}
+                {m.citations.map((c, j) =>
+                  c.source === "catalog" ? (
+                    <span key={j} className="muted">
+                      {citationLabel(c)}{" "}
+                    </span>
+                  ) : (
+                    <button
+                      key={j}
+                      type="button"
+                      className="link"
+                      disabled={api.canOpenSource === false}
+                      title={
+                        api.canOpenSource === false
+                          ? "Opening source files is not available yet"
+                          : undefined
+                      }
+                      onClick={() => void open(c)}
+                    >
+                      {citationLabel(c)}
+                    </button>
+                  ),
+                )}
               </p>
             )}
           </div>

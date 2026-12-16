@@ -8,9 +8,9 @@ the transition to ``prepared``/``failed``; the web app owns ``uploads`` and role
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from src.shared.schemas import FileRole, PreparedPackage
 from src.shared.schemas import UploadRecord as UploadRecord
@@ -28,6 +28,12 @@ class CreatePackageRequest(_Body):
 
 class SetRoleRequest(_Body):
     role: FileRole
+
+
+class ChatRequest(_Body):
+    question: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
 
 
 class PrepareResponse(_Body):

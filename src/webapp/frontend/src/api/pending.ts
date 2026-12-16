@@ -6,8 +6,9 @@ import { saveBlob } from "../lib/download";
 const enc = encodeURIComponent;
 
 /**
- * Client for endpoints that WEB-03 (#42) and ORC-02 (#31) will provide. The routes below are
- * ASSUMED, not implemented anywhere yet; align them with those issues when they land.
+ * Client for endpoints that WEB-03 (#42) will provide, plus the chat route, which ORC-02 (#31)
+ * implements (`POST /api/packages/{id}/chat`, NDJSON of ChatEvent). The WEB-03 routes below are
+ * ASSUMED, not implemented anywhere yet; align them with that issue when it lands.
  *
  *   POST   /api/packages/{id}/start                  -> 202 {job_id}
  *   GET    /api/packages/{id}/processing             -> latest Job, 404 if none started
@@ -22,6 +23,7 @@ const enc = encodeURIComponent;
 export function livePendingApi(getToken: TokenSource): PendingApi {
   const pkg = (id: string) => `/api/packages/${enc(id)}`;
   return {
+    canOpenSource: false,
     startProcessing: (id) => json(getToken, "POST", `${pkg(id)}/start`),
     async getProcessingJob(id) {
       try {

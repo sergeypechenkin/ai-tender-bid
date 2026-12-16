@@ -21,6 +21,7 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 | `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared`, only for worker-listed files, templates must be XLSX/DOCX (else 422) |
 | `DELETE /api/packages/{id}` | 202; records `deletion_requested_at` only. The worker cleanup deletes the data asynchronously (see [architecture section 9](../../docs/architecture.md#9-data-residency-and-retention)); repeats keep the first request time; the package then refuses uploads, preparation and role changes (409) |
 | `PUT /api/catalog/uploads?filename=` | Admin only; streamed to `catalog/{uuid}/{filename}` |
+| `POST /api/packages/{id}/chat` | Body `{"question"}` (1-2000 chars). Streams NDJSON events (see [Chat](#chat-orc-02)); 404/409 for missing, deleting or expired packages, 503 if chat is not configured or retrieval fails |
 
 ## Package document state shared with workers
 Package items add `uploads[]`, `preparation_status` (`none|requested|prepared|failed`) and
@@ -39,7 +40,41 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 - Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
   exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
   has no trigger or deployed worker yet.
-- Not in this issue: start-processing, status/retry/cancel, downloads, chat.
+- Not in this issue: start-processing, status/retry/cancel, downloads (chat: see below).
+
+## Chat (ORC-02)
+
+The only model call in the web app (`src/webapp/chat.py`, adapters in `chat_backends.py`, prompt
+`src/prompts/chat_answer.md`). Per question: embed it once, query `package-chunks` with the filter
+`package_id eq '<id>'` (the same expression the indexer uses) and `catalog-chunks` (no filter), drop
+any hit that is not for this package or for a file outside it, then read the answer from the
+`TRA_REASONING_DEPLOYMENT` model. Search is queried over its REST data plane with the Entra token
+(the web identity is read-only there); embeddings and the answer use the Foundry project client.
+
+- **Events** (`application/x-ndjson`, one JSON object per line): `citations {citations[]}` (each
+  `ref`, `source` = `package`|`catalog`, `file_id`, `file_name`, `page`, `locator`; a catalog
+  `file_id` is the full catalog blob path) is sent first, then `delta {text}` (the validated
+  answer), so a displayed answer always has its sources. A refused or failed question gets only
+  `declined {message}` or `error {message}` (the model failed, was cut off by a length or
+  content-filter stop, or returned nothing). The model output is validated on the server before
+  any text is sent, so the client never shows an unvalidated answer; the response itself is
+  streamed only in this event sense.
+- **Citations are built in code** from the `[n]` markers the model writes. An answer with no
+  marker, or with any marker for a passage that was not retrieved, is replaced by a refusal, so no
+  answer is shown without valid citations. No retrieved passage means no model call and a decline;
+  a complete `OUT_OF_SCOPE` reply is declined, while an empty or cut-off reply is an error.
+- **Not configured:** without `TRA_SEARCH_ENDPOINT` and `TRA_FOUNDRY_PROJECT_ENDPOINT` the app still
+  starts and chat answers 503. Also used: `TRA_EMBEDDINGS_DEPLOYMENT`, `TRA_REASONING_DEPLOYMENT`,
+  `TRA_SEARCH_INDEX`, `TRA_CATALOG_SEARCH_INDEX`. The web identity needs Search Index Data Reader
+  and Cognitive Services OpenAI User; both are already granted in IaC. Web app settings are not
+  deployed by this slice.
+- Single-turn: no conversation history is sent. Chat is a streaming endpoint, so the 2-second
+  response target for non-transfer endpoints does not apply to it; setup (embedding and both
+  searches) is bounded at 15 seconds before a 503. Questions, passages and answers are never logged
+  (only ids, counts, tokens, duration and a status).
+- Live check (human-run, needs deployed dev): `CHAT_LIVE=1 pytest tests/integration/test_chat_live.py -m integration`
+  indexes two synthetic packages, then checks citations, isolation and declining; see the module
+  docstring for the required roles and settings.
 
 ## Human-run preparation acceptance
 
@@ -75,7 +110,7 @@ Configuration is identifiers only, via Vite env (`.env.example`): `VITE_ENTRA_TE
 |---|---|---|
 | Real (WEB-01) | create/list/get package, streamed upload, prepare, preparation job status, set role, catalog upload | Called as documented above |
 | Mocked (WEB-03, #42) | start processing, latest processing job, retry, cancel, delete (asynchronous), outputs list and download | Synthetic, kept in `localStorage` so a reload behaves like returning later |
-| Mocked (ORC-02, #31) | chat stream and opening a citation's source file | Synthetic canned answers |
+| Real (ORC-02, #31) | chat stream (`POST /api/packages/{id}/chat`) | Mocked while `VITE_MOCK_PENDING=true`. With `false` the real endpoint is called, but the panel only appears for a succeeded processing job, which needs the WEB-03 `/processing` route; package citations are disabled until WEB-03 adds the file content route (`GET .../files/{file}/content`) |
 
 While `VITE_MOCK_PENDING=true` (default) the app shows a banner saying so. The routes the real
 client will call once those issues land are **assumed** and listed in `src/api/pending.ts`;

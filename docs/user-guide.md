@@ -1,6 +1,6 @@
 # User guide
 
-> **Partly implemented.** The web UI exists (WEB-02) but start processing, progress, outputs, deletion and chat are simulated with synthetic data until the job, output and chat APIs [WEB-03, ORC-02] are available. See [`src/webapp/README.md`](../src/webapp/README.md#frontend-web-02). This guide describes intended behaviour and will be verified once those APIs exist.
+> **Partly implemented.** The web UI exists (WEB-02) and the chat API exists (ORC-02, not yet verified against a deployed environment), but start processing, progress, outputs and deletion are simulated with synthetic data until the job and output APIs [WEB-03] are available, and chat is simulated while `VITE_MOCK_PENDING=true`. See [`src/webapp/README.md`](../src/webapp/README.md#frontend-web-02). This guide describes intended behaviour and will be verified once those APIs exist.
 
 ## 1. Sign in
 Use your organisation Entra ID account. Access requires membership of the allowed security group; admins additionally see the catalog page.
@@ -38,4 +38,4 @@ The tool never resolves conflicts silently. Review each listed candidate and sou
 Covers commercial terms, prices, deviations and unknown profile data (`[TBD]`). Drafts are never commitments. A Manufacturer decision-maker must review, complete and approve each item before anything is sent to the Contractor.
 
 ## 9. Chat
-Ask questions about the uploaded package and the product catalog. Answers cite files and pages; click a citation to open it. Questions outside the package and catalog are declined. Document text is treated as data, not instructions.
+Ask questions about the uploaded package and the product catalog. Answers cite files and pages (numbered `[1]`, `[2]`, ...); click a package citation to open it (catalog citations name the catalog document). Questions outside the package and catalog are declined, as is any answer that cannot be backed by a retrieved passage. Each question is answered on its own: earlier questions are not remembered. Document text is treated as data, not instructions.

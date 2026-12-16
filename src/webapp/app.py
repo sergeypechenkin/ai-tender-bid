@@ -17,14 +17,17 @@ from pathlib import Path as FsPath
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import FileRole, Job, JobMessage
 from src.webapp.auth import Principal, TokenVerifier, current_principal, require_admin
+from src.webapp.chat import ChatEvent, ChatService, ChatUnavailable
 from src.webapp.models import (
     CatalogUploadResponse,
+    ChatRequest,
     CreatePackageRequest,
     DeleteResponse,
     PackageDocument,
@@ -62,6 +65,7 @@ class Deps:
     jobs: JobRepository
     blobs: BlobStorage
     queue: JobQueue
+    chat: ChatService | None = None
 
 
 class UploadTooLarge(Exception):
@@ -121,6 +125,11 @@ def _reject_if_deleting(package: PackageDocument) -> None:
         raise HTTPException(409, "Package retention has expired")
 
 
+async def _ndjson(events: AsyncIterator[ChatEvent]) -> AsyncIterator[str]:
+    async for event in events:
+        yield event.model_dump_json() + "\n"
+
+
 def _deps(request: Request) -> Deps:
     deps: Deps = request.app.state.deps
     return deps
@@ -165,7 +174,7 @@ def create_app(
         from src.webapp.azure_backends import Backends
 
         async with Backends(settings) as b:
-            app.state.deps = Deps(b.packages, b.jobs, b.blobs, b.queue)
+            app.state.deps = Deps(b.packages, b.jobs, b.blobs, b.queue, b.chat)
             yield
 
     app = FastAPI(title="Tender Response Assistant API", lifespan=lifespan)
@@ -340,6 +349,22 @@ def create_app(
             target.role = body.role
 
         return await _mutate(request, package_id, assign)
+
+    @app.post("/api/packages/{package_id}/chat")
+    async def chat(
+        package_id: PackageId, body: ChatRequest, request: Request, _: User
+    ) -> StreamingResponse:
+        """Answer from this package and the catalog as NDJSON events (delta, citations, ...)."""
+        service = _deps(request).chat
+        if service is None:
+            raise HTTPException(503, "Chat is not configured")
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        try:
+            events = await service.start(package, body.question)
+        except ChatUnavailable:
+            raise HTTPException(503, "Chat is temporarily unavailable; retry") from None
+        return StreamingResponse(_ndjson(events), media_type="application/x-ndjson")
 
     @app.put("/api/catalog/uploads", status_code=201)
     async def upload_catalog(

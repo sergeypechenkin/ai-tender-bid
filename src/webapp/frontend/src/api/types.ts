@@ -95,11 +95,17 @@ export interface Citation {
   file_name: string;
   page: number | null;
   locator: string | null;
+  /** Passage number the answer text refers to as [n]. */
+  ref?: number;
+  /** Catalog citations name a catalog document; there is no package file to open. */
+  source?: "package" | "catalog";
 }
 
 export type ChatEvent =
   | { type: "delta"; text: string }
   | { type: "citations"; citations: Citation[] }
-  | { type: "declined"; message: string };
+  /** Final: replaces any text streamed before it. */
+  | { type: "declined"; message: string }
+  | { type: "error"; message: string };
 
 export type DeletionState = "deleting" | "deleted";
