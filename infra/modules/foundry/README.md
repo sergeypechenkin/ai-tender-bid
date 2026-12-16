@@ -215,7 +215,7 @@ give partial evidence only.
 5. Guardrails: step 2 verifies a policy is attached to each text deployment and that embeddings carry no policy other than `Microsoft.DefaultV2`; the default itself is reported `UNVERIFIED` (see below).
    Then in the Foundry portal (Guardrails and controls) confirm the policy is `Microsoft.DefaultV2`
    or the intended one and its filters are enabled. Do not send harmful prompts to prove blocking.
-6. Content-free telemetry: step 2 fails when any resource-log category is enabled. Then, in Log
+6. Content-free telemetry: the `resource-log categories` check fails (but does not block the smoke tests, which use synthetic inputs) when any resource-log category is enabled. On this subscription a governance policy creates a `setByPolicy-MCAPSGovernance` diagnostic setting with `allLogs` that the repository cannot remove; it is reported by name. Then, in Log
    Analytics, run a query that only counts rows for the account (for example
    `AzureDiagnostics | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES" | summarize count() by Category`)
    and expect zero rows or `AllMetrics`-style metrics only; also confirm no Application Insights
