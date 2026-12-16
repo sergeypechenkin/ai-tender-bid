@@ -21,14 +21,27 @@ export function usePolling<T>(
   const loadRef = useRef(load);
   loadRef.current = load;
 
+  const generation = useRef(0);
+  const requestId = useRef(0);
+  const settledId = useRef(0);
   const refresh = useCallback(async () => {
+    const subject = generation.current;
+    const id = ++requestId.current;
+    const isCurrent = () => subject === generation.current && id >= settledId.current;
     try {
-      setData(await loadRef.current());
-      setError(null);
+      const next = await loadRef.current();
+      if (isCurrent()) {
+        settledId.current = id;
+        setData(next);
+        setError(null);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Request failed");
+      if (isCurrent()) {
+        settledId.current = id;
+        setError(e instanceof Error ? e.message : "Request failed");
+      }
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 
@@ -36,8 +49,10 @@ export function usePolling<T>(
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
     setData(null);
+    setError(null);
     setLoading(true);
     void refresh();
+    return () => { generation.current++; };
   }, deps);
 
   const keepPolling = active(data);

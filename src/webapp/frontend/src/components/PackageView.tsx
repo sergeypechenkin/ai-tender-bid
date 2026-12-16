@@ -120,7 +120,15 @@ function Upload({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> })
           </ul>
         )}
         {preparing ? (
-          <Preparing pkg={pkg} />
+          <>
+            <Preparing pkg={pkg} />
+            <p className="actions">
+              <button type="button" disabled={busy} onClick={() => void prepare()}>
+                Retry preparation request
+              </button>
+              <span className="muted">If preparation could not be queued, retry the recorded request.</span>
+            </p>
+          </>
         ) : (
           <p className="actions">
             <button
@@ -208,7 +216,7 @@ function Prepared({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> 
           Mark the forms the Manufacturer should fill. Only XLSX and DOCX forms are supported; all
           other files are read as sources.
         </p>
-        <FileTable files={pkg.files} editable={!processing} busyFileId={busyFile} onToggle={(f, t) => void toggle(f, t)} />
+        <FileTable files={pkg.files} editable={!processing && !job.loading && !job.error && !busy && busyFile === null} busyFileId={busyFile} onToggle={(f, t) => void toggle(f, t)} />
         {error && <p className="error" role="alert">{error}</p>}
         <Issues pkg={pkg} />
       </section>
@@ -221,7 +229,7 @@ function Prepared({ pkg, refresh }: { pkg: PackageDoc; refresh(): Promise<void> 
             <button
               type="button"
               className="primary"
-              disabled={busy}
+              disabled={busy || busyFile !== null}
               onClick={() => void act(() => api.startProcessing(pkg.id))}
             >
               Start processing

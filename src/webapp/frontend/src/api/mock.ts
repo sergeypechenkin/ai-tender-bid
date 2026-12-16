@@ -122,7 +122,7 @@ export function mockPendingApi(
     attempt,
     cancelledAt: null,
     failAt: attempt === 1 && name.includes("[fail]") ? "extract_values" : null,
-    packageName: name,
+    packageName: "Synthetic mock package",
   });
   const jobOf = (id: string): Job | null => {
     const run = runs()[id];
@@ -323,7 +323,11 @@ export function mockCoreApi(store: KeyValueStore, now: () => number = Date.now):
         blob_name: `${id}/uploads/mock`,
         uploaded_at: new Date(now()).toISOString(),
       };
-      save({ ...pkg, uploads: [...pkg.uploads, record] });
+      const latest = get(id);
+      if (latest.preparation_status === "requested" || latest.preparation_status === "prepared") {
+        throw new ApiError(409, "Uploads are closed once preparation has been requested");
+      }
+      save({ ...latest, uploads: [...latest.uploads, record] });
       return { upload_id: record.upload_id, filename: file.name, size_bytes: file.size, content_type: record.content_type };
     },
     async prepare(id) {

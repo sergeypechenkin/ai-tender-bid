@@ -44,8 +44,12 @@ export function Dropzone({ disabled, upload, onUploaded }: Props) {
     }
   }
 
+  const uploading = useRef(false);
+  disabled = disabled || items.some((item) => item.state === "uploading");
   const pick = (list: FileList | null) => {
-    if (list && list.length && !disabled) void handle(Array.from(list));
+    if (!list?.length || disabled || uploading.current) return;
+    uploading.current = true;
+    void handle(Array.from(list)).finally(() => { uploading.current = false; });
   };
 
   return (
