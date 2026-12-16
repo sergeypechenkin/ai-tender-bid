@@ -25,6 +25,7 @@ from src.ingestion.extract import (
     output_path,
 )
 from src.ingestion.index import (
+    AzureIndexOutputs,
     AzureSearchChunkIndex,
     Embeddings,
     FoundryEmbedder,
@@ -225,6 +226,60 @@ def test_table_continuations_repeat_headers_within_the_limit() -> None:
     narrow = chunk_blocks("pkg", "f1", [Block(text, "native", locator="table 1")], 10)
     assert all(len(c.content) <= 10 for c in narrow)
     assert " ".join(c.content for c in narrow).split() == text.split()
+
+
+def test_table_header_is_not_repeated_when_it_leaves_little_room() -> None:
+    text = markdown_table([["Item", "Quantity"], *[[f"Valve {i}", i] for i in range(10)]])
+    # Header (33 chars with newlines) leaves a 6-character row budget at 40.
+    chunks = chunk_blocks("pkg", "f1", [Block(text, "native", locator="table 1")], 40)
+    assert all(len(c.content) <= 40 for c in chunks)
+    assert len(chunks) <= len(text) // 20 + 1
+    assert " ".join(c.content for c in chunks).split() == text.split()
+
+
+def test_sections_come_from_headings_in_paginated_markdown() -> None:
+    blocks = [
+        Block("intro\n# Scope\nscope text\n## Pricing\nprice text", "layout", page=1),
+        Block("more price text", "layout", page=2),
+        Block("# Terms #\nterm text", "layout", page=3),
+        Block("native text", "native", locator="paragraph 1", section="Given"),
+        Block("# not a heading here", "native", locator="paragraph 2"),
+    ]
+    chunks = chunk_blocks("pkg", "f1", blocks, 300)
+    assert [(c.page, c.section, c.content.split("\n")[0]) for c in chunks] == [
+        (1, None, "intro"),
+        (1, "Scope", "# Scope"),
+        (1, "Pricing", "## Pricing"),
+        (2, "Pricing", "more price text"),
+        (3, "Terms", "# Terms #"),
+        (None, "Given", "native text"),
+        (None, None, "# not a heading here"),
+    ]
+
+
+async def test_failed_lease_release_does_not_fail_publication(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Lease:
+        async def release(self) -> None:
+            raise HttpResponseError("lease lost")
+
+    class Blob:
+        async def exists(self) -> bool:
+            return True
+
+        async def acquire_lease(self, **_: Any) -> Lease:
+            return Lease()
+
+    container = SimpleNamespace(get_blob_client=lambda _: Blob())
+    outputs = AzureIndexOutputs(container)  # type: ignore[arg-type]
+    with caplog.at_level(logging.WARNING):
+        async with outputs.publication("extracted/p/f.json"):
+            pass
+        with pytest.raises(RuntimeError, match="body error"):
+            async with outputs.publication("extracted/p/f.json"):
+                raise RuntimeError("body error")
+    assert "index.lease_release_failed" in " ".join(r.getMessage() for r in caplog.records)
 
 
 # --------------------------------------------------------------------------------------

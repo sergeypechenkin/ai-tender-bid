@@ -20,7 +20,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -50,6 +50,8 @@ RESULT_FIELDS = (
 )
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _TABLE_SEPARATOR = re.compile(r"\|(?: --- \|)+")
+_HEADING = re.compile(r"#{1,6}[ \t]+(\S.*?)(?:[ \t]+#+)?[ \t]*")
+MAX_SECTION_CHARS = 200
 
 log = get_logger("tra.ingestion.index")
 
@@ -184,7 +186,10 @@ class AzureIndexOutputs(BlobExtractionStore):
         try:
             yield _BlobPublication(blob, lease)
         finally:
-            await lease.release()
+            try:
+                await lease.release()
+            except Exception as exc:  # noqa: BLE001 - the finite lease expires on its own
+                log.warning("index.lease_release_failed", error_type=type(exc).__name__)
 
 
 class AzureSearchChunkIndex:
@@ -302,18 +307,42 @@ def _split_block(text: str, max_chars: int) -> list[str]:
     if len(lines) == 3 and lines[0].startswith("| ") and _TABLE_SEPARATOR.fullmatch(lines[1]):
         header = "\n".join(lines[:2])
         row_budget = max_chars - len(header) - 1
-        if row_budget > 0:
+        # A header that leaves little room is not repeated: tiny row chunks would multiply
+        # embedding work and lose their column context anyway.
+        if row_budget >= max_chars // 2:
             rows = split_text(lines[2], row_budget)
             return [f"{header}\n{piece}" for piece in rows] if rows else [header]
     return split_text(text, max_chars)
+
+
+def _sections(blocks: Sequence[Block]) -> list[tuple[str, Block]]:
+    """Split paginated Markdown at headings; the last heading carries over to later blocks."""
+    parts: list[tuple[str, Block]] = []
+    current: str | None = None
+    for block in blocks:
+        if block.section is not None or block.page is None:
+            parts.append((block.text, block))
+            continue
+        segment: list[str] = []
+        for line in block.text.split("\n"):
+            heading = _HEADING.fullmatch(line)
+            if heading:
+                if segment:
+                    parts.append(("\n".join(segment), replace(block, section=current)))
+                segment = []
+                current = heading.group(1).strip()[:MAX_SECTION_CHARS]
+            segment.append(line)
+        if segment:
+            parts.append(("\n".join(segment), replace(block, section=current)))
+    return parts
 
 
 def chunk_blocks(
     package_id: str, file_id: str, blocks: Sequence[Block], max_chars: int
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
-    for block in blocks:
-        for content in _split_block(block.text, max_chars):
+    for text, block in _sections(blocks):
+        for content in _split_block(text, max_chars):
             chunks.append(
                 Chunk(
                     chunk_id(package_id, file_id, len(chunks)),
