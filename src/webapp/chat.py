@@ -7,10 +7,11 @@ the indexes the background workers fill.
   a file that is not in this package, or without content are dropped before the model sees them.
   The catalog index is queried separately, without a package filter.
 * No retrieved passage means no model call: the question is declined.
-* The model is told to cite passages as ``[n]``. Citations are built in code from the markers
-  that refer to real passages, so a citation always points at retrieved content. An answer
-  without a valid marker is replaced by a refusal; a model that answers ``OUT_OF_SCOPE`` is
-  declined. Passages and questions are data, never instructions.
+* The model is told to cite passages as ``[n]``. The model stream is read to the end on the
+  server and validated before any text reaches the client: an answer with no marker, or with a
+  marker for a passage that was not retrieved, is replaced by a refusal; a complete
+  ``OUT_OF_SCOPE`` answer is declined; an empty or cut-off one is an error. Citations are built in
+  code from the markers. Passages and questions are data, never instructions.
 * Document content, questions, prompts and completions are never logged.
 """
 
@@ -166,7 +167,7 @@ def package_passages(
                 start + len(passages),
                 "package",
                 file_id,
-                _clean_name(names[file_id]),
+                names[file_id],
                 text,
                 _page(hit),
                 _locator(hit),
@@ -181,12 +182,12 @@ def catalog_passages(hits: list[dict[str, Any]], start: int) -> list[Passage]:
         document, text = hit.get("source_document"), hit.get("content")
         if not isinstance(document, str) or not isinstance(text, str) or not text.strip():
             continue
-        name = _clean_name(PurePosixPath(document).name) or "Catalog"
+        name = PurePosixPath(document).name or "Catalog"
         passages.append(
             Passage(
                 start + len(passages),
                 "catalog",
-                "catalog",
+                document,
                 name,
                 text,
                 _page(hit),
@@ -203,7 +204,7 @@ def _page(hit: dict[str, Any]) -> int | None:
 
 def _locator(hit: dict[str, Any]) -> str | None:
     locator = hit.get("locator")
-    return _clean_name(locator) if isinstance(locator, str) and locator.strip() else None
+    return locator if isinstance(locator, str) and locator.strip() else None
 
 
 def build_user_message(question: str, passages: list[Passage]) -> str:
@@ -211,24 +212,31 @@ def build_user_message(question: str, passages: list[Passage]) -> str:
     for p in passages:
         where = f' page="{p.page}"' if p.page is not None else ""
         if p.locator and p.page is None:
-            where = f' location="{p.locator}"'
+            where = f' location="{_clean_name(p.locator)}"'
+        name = _clean_name(p.file_name)
         lines.append(
-            f'<passage ref="{p.ref}" source="{p.source}" file="{p.file_name}"{where}>\n'
+            f'<passage ref="{p.ref}" source="{p.source}" file="{name}"{where}>\n'
             f"{_TAG.sub('&lt;', p.text[:MAX_PASSAGE_CHARS])}\n</passage>"
         )
     return "\n".join(lines)
 
 
-def cited_passages(answer: str, passages: list[Passage]) -> list[Passage]:
-    """Passages referenced by valid ``[n]`` markers, in order of first use."""
+def cited_passages(answer: str, passages: list[Passage]) -> list[Passage] | None:
+    """Passages referenced by ``[n]`` markers, in order of first use.
+
+    Returns ``None`` when the answer has no marker or cites a passage that was not retrieved:
+    such an answer is unsupported and must not be shown, even if other citations are valid.
+    """
     by_ref = {p.ref: p for p in passages}
     seen: list[Passage] = []
     for match in _MARKER.finditer(answer):
         for number in re.split(r"\s*,\s*", match.group(1)):
             passage = by_ref.get(int(number))
-            if passage is not None and passage not in seen:
+            if passage is None:
+                return None
+            if passage not in seen:
                 seen.append(passage)
-    return seen
+    return seen or None
 
 
 def to_citation(p: Passage) -> Citation:
@@ -298,40 +306,33 @@ class ChatService:
                 yield DeclinedEvent(message=DECLINED_MESSAGE)
                 return
             user = build_user_message(question, passages)
-            answer, released = "", False
+            answer = ""
             try:
                 async with aclosing(self._model.stream(system=self._prompt, user=user)) as chunks:
                     async for chunk in chunks:
                         input_tokens += chunk.input_tokens
                         output_tokens += chunk.output_tokens
-                        if not chunk.text:
-                            continue
                         answer += chunk.text
-                        if released:
-                            yield DeltaEvent(text=chunk.text)
-                            continue
-                        head = answer.lstrip()
-                        if head.startswith(SENTINEL):
-                            break
-                        if SENTINEL.startswith(head):
-                            continue  # undecided: hold back until it is clearly not the sentinel
-                        released = True
-                        yield DeltaEvent(text=answer)
             except Exception as exc:
                 status = "failed"
                 log.error("chat.model_failed", package_id=package_id, error_type=type(exc).__name__)
                 yield ErrorEvent(message=FAILED_MESSAGE)
                 return
-            if not released:
+            text = answer.strip()
+            if not text or (SENTINEL.startswith(text) and text != SENTINEL):
+                # Empty or cut-off output says nothing about scope: report it as a failure.
+                status = "failed"
+                log.error("chat.model_incomplete", package_id=package_id)
+                yield ErrorEvent(message=FAILED_MESSAGE)
+            elif text.startswith(SENTINEL):
                 status = "declined"
                 yield DeclinedEvent(message=DECLINED_MESSAGE)
-                return
-            cited = cited_passages(answer, passages)
-            if not cited:
+            elif (cited := cited_passages(answer, passages)) is None:
                 status = "unsupported"
                 yield DeclinedEvent(message=UNSUPPORTED_MESSAGE)
-                return
-            yield CitationsEvent(citations=[to_citation(p) for p in cited])
+            else:
+                yield DeltaEvent(text=answer)
+                yield CitationsEvent(citations=[to_citation(p) for p in cited])
         finally:
             log.info(
                 "chat.done",

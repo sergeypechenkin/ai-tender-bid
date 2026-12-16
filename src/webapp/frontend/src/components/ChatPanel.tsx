@@ -86,7 +86,18 @@ export function ChatPanel({ packageId }: { packageId: string }) {
                       {citationLabel(c)}{" "}
                     </span>
                   ) : (
-                    <button key={j} type="button" className="link" onClick={() => void open(c)}>
+                    <button
+                      key={j}
+                      type="button"
+                      className="link"
+                      disabled={api.canOpenSource === false}
+                      title={
+                        api.canOpenSource === false
+                          ? "Opening source files is not available yet"
+                          : undefined
+                      }
+                      onClick={() => void open(c)}
+                    >
                       {citationLabel(c)}
                     </button>
                   ),

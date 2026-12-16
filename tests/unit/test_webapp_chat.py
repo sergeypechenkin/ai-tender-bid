@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -19,6 +20,7 @@ from src.webapp.app import Deps, create_app
 from src.webapp.auth import TokenVerifier
 from src.webapp.chat import (
     DECLINED_MESSAGE,
+    FAILED_MESSAGE,
     UNSUPPORTED_MESSAGE,
     ChatService,
     Embedding,
@@ -28,7 +30,7 @@ from src.webapp.chat import (
     package_filter,
     package_passages,
 )
-from src.webapp.chat_backends import RestChunkSearch
+from src.webapp.chat_backends import FoundryChatModel, IncompleteAnswer, RestChunkSearch
 from src.webapp.models import PackageDocument
 from tests.unit.test_webapp_api import (
     AUDIENCE,
@@ -151,13 +153,13 @@ BOTH = [
 ]
 
 
-async def test_answer_streams_text_then_file_and_page_citations() -> None:
+async def test_answer_is_validated_then_delivered_with_file_and_page_citations() -> None:
     model = FakeModel("Delivery is within ", "20 weeks [1].")
     service, _, _ = _service(BOTH, model)
     events = await _events(service, PACKAGE_A, "What is the delivery time?")
-    assert [e["type"] for e in events] == ["delta", "delta", "citations"]
-    assert "".join(e["text"] for e in events[:2]) == "Delivery is within 20 weeks [1]."
-    assert events[2]["citations"] == [
+    assert [e["type"] for e in events] == ["delta", "citations"]
+    assert events[0]["text"] == "Delivery is within 20 weeks [1]."
+    assert events[1]["citations"] == [
         {
             "ref": 1,
             "source": "package",
@@ -216,14 +218,50 @@ async def test_out_of_scope_answer_is_declined_and_nothing_leaks_before_it(
     assert events == [{"type": "declined", "message": DECLINED_MESSAGE}]
 
 
-@pytest.mark.parametrize("parts", [("The delivery is 20 weeks.",), ("Delivery is 20 weeks [9].",)])
-async def test_answer_without_a_valid_citation_is_replaced_by_a_refusal(
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ("The delivery is 20 weeks.",),
+        ("Delivery is 20 weeks [9].",),
+        ("Delivery is 20 weeks [1]. Payment is 60 days ", "[99]."),
+        ("Delivery is 20 weeks [1, 99].",),
+    ],
+)
+async def test_answer_without_only_valid_citations_never_reaches_the_client(
     parts: tuple[str, ...],
 ) -> None:
     service, _, _ = _service(BOTH, FakeModel(*parts))
     events = await _events(service, PACKAGE_A, "Delivery?")
-    assert events[-1] == {"type": "declined", "message": UNSUPPORTED_MESSAGE}
-    assert not any(e["type"] == "citations" for e in events)
+    assert events == [{"type": "declined", "message": UNSUPPORTED_MESSAGE}]
+
+
+@pytest.mark.parametrize("parts", [(), ("  ",), ("OUT_",), ("OUT_OF",)])
+async def test_empty_or_cut_off_sentinel_is_an_error_not_a_decline(parts: tuple[str, ...]) -> None:
+    service, _, _ = _service(BOTH, FakeModel(*parts))
+    events = await _events(service, PACKAGE_A, "Delivery?")
+    assert events == [{"type": "error", "message": FAILED_MESSAGE}]
+
+
+async def test_catalog_documents_with_the_same_filename_stay_distinct() -> None:
+    catalog = [
+        {"source_document": "u1/Valves.pdf", "page": 1, "content": CATALOG_TEXT},
+        {"source_document": "u2/Valves.pdf", "page": 1, "content": CATALOG_TEXT + " Rev B."},
+    ]
+    service, _, _ = _service([], FakeModel("A [1]. B [2]."), catalog_docs=catalog)
+    events = await _events(service, PACKAGE_A, "Materials?")
+    citations = events[-1]["citations"]
+    assert [c["file_id"] for c in citations] == ["u1/Valves.pdf", "u2/Valves.pdf"]
+    assert {c["file_name"] for c in citations} == {"Valves.pdf"}
+
+
+async def test_citations_keep_the_real_locator_and_only_the_prompt_is_sanitised() -> None:
+    locator = "'Valve \"A\"'!A1:B4"
+    docs = [{**_doc("pkg-a", "file-a2", "Delivery: 20 weeks", page=None), "locator": locator}]
+    model = FakeModel("20 weeks [1]")
+    service, _, _ = _service(docs, model)
+    events = await _events(service, PACKAGE_A, "Delivery?")
+    assert events[-1]["citations"][0]["locator"] == locator
+    assert "location=\"'Valve  A '!A1:B4\"" in model.calls[0][1]
 
 
 async def test_catalog_and_package_passages_are_both_cited() -> None:
@@ -247,10 +285,93 @@ async def test_locator_is_cited_when_there_is_no_page() -> None:
     assert events[-1]["citations"][0]["page"] is None
 
 
-async def test_model_failure_mid_stream_is_reported_not_raised() -> None:
-    service, _, _ = _service(BOTH, FakeModel("Delivery ", "is", fail_after=1))
+async def test_model_failure_mid_stream_is_reported_and_no_partial_text_is_sent() -> None:
+    service, _, _ = _service(BOTH, FakeModel("Delivery ", "is [1]", fail_after=1))
     events = await _events(service, PACKAGE_A, "Delivery?")
-    assert [e["type"] for e in events] == ["delta", "error"]
+    assert events == [{"type": "error", "message": FAILED_MESSAGE}]
+
+
+class _Delta:
+    def __init__(self, content: str | None) -> None:
+        self.content = content
+
+
+class _Choice:
+    def __init__(self, content: str | None, finish: str | None) -> None:
+        self.delta, self.finish_reason = _Delta(content), finish
+
+
+class _Event:
+    def __init__(self, content: str | None = None, finish: str | None = None) -> None:
+        self.choices = [_Choice(content, finish)]
+        self.usage = None
+
+
+class _OpenAI:
+    def __init__(self, events: list[_Event]) -> None:
+        self._events = events
+        self.chat = self
+        self.completions = self
+
+    async def __aenter__(self) -> _OpenAI:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+    async def create(self, **kwargs: Any) -> AsyncIterator[_Event]:
+        assert kwargs["stream"] is True
+
+        async def gen() -> AsyncIterator[_Event]:
+            for event in self._events:
+                yield event
+
+        return gen()
+
+
+async def _model_text(events: list[_Event]) -> str:
+    project = SimpleNamespace(get_openai_client=lambda: _OpenAI(events))
+    model = FoundryChatModel(project, "reasoning")
+    return "".join([c.text async for c in model.stream(system="s", user="u")])
+
+
+async def test_foundry_model_accepts_only_a_normal_stop() -> None:
+    assert await _model_text([_Event("Hi [1]"), _Event(None, "stop")]) == "Hi [1]"
+    for reason in ("length", "content_filter", None):
+        with pytest.raises(IncompleteAnswer):
+            await _model_text([_Event("Hi [1]"), _Event(None, reason)])
+
+
+async def test_truncated_model_answer_is_reported_as_an_error() -> None:
+    class Truncated(FakeModel):
+        async def stream(self, *, system: str, user: str) -> AsyncGenerator[ModelChunk]:
+            yield ModelChunk(text="Delivery is 20 weeks [1]. Payment")
+            raise IncompleteAnswer("length")
+
+    service, _, _ = _service(BOTH, Truncated())
+    events = await _events(service, PACKAGE_A, "Delivery?")
+    assert events == [{"type": "error", "message": FAILED_MESSAGE}]
+
+
+def test_web_startup_installs_the_safe_logging_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.shared.config import get_settings
+    from src.webapp.main import create
+
+    for name, value in (
+        ("TRA_ENTRA_TENANT_ID", TENANT),
+        ("TRA_ENTRA_AUDIENCE", AUDIENCE),
+        ("TRA_ALLOWED_GROUP_ID", GROUP),
+    ):
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        create()
+        assert any(getattr(h, "_tra_safe", False) for h in root.handlers)
+    finally:
+        get_settings.cache_clear()
+        root.handlers[:] = before
 
 
 async def test_instructions_in_documents_are_data() -> None:

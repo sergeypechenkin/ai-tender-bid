@@ -23,6 +23,7 @@ const enc = encodeURIComponent;
 export function livePendingApi(getToken: TokenSource): PendingApi {
   const pkg = (id: string) => `/api/packages/${enc(id)}`;
   return {
+    canOpenSource: false,
     startProcessing: (id) => json(getToken, "POST", `${pkg(id)}/start`),
     async getProcessingJob(id) {
       try {

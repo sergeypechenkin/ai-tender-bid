@@ -93,6 +93,10 @@ class FoundryEmbedder:
         )
 
 
+class IncompleteAnswer(RuntimeError):
+    """The model stopped for a reason other than finishing (length, content filter, ...)."""
+
+
 class FoundryChatModel:
     def __init__(self, project_client: Any, deployment: str) -> None:
         self._project = project_client
@@ -109,11 +113,16 @@ class FoundryChatModel:
                 stream=True,
                 stream_options={"include_usage": True},
             )
+            finish: str | None = None
             async for event in events:
-                if event.choices and event.choices[0].delta.content:
-                    yield ModelChunk(text=event.choices[0].delta.content)
+                if event.choices:
+                    if event.choices[0].delta.content:
+                        yield ModelChunk(text=event.choices[0].delta.content)
+                    finish = event.choices[0].finish_reason or finish
                 if getattr(event, "usage", None):
                     yield ModelChunk(
                         input_tokens=int(event.usage.prompt_tokens or 0),
                         output_tokens=int(event.usage.completion_tokens or 0),
                     )
+            if finish != "stop":  # "length", "content_filter" or no finish at all
+                raise IncompleteAnswer(finish or "none")

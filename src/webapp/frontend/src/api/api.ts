@@ -36,6 +36,8 @@ export interface PendingApi {
   listOutputs(packageId: string): Promise<OutputFile[]>;
   downloadOutput(packageId: string, output: OutputFile): Promise<void>;
   openSource(packageId: string, citation: Citation): Promise<void>;
+  /** False while the server has no route to open a package file (WEB-03); default true. */
+  canOpenSource?: boolean;
   chat(
     packageId: string,
     question: string,
