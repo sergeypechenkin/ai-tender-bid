@@ -48,8 +48,6 @@ jobs:
       PLAN_RUN: ${{ inputs.plan_run }}
       GH_TOKEN: ${{ github.token }}
       DEPLOYMENT_SCOPE: ${{ inputs.scope }}
-      PEER_VIRTUAL_NETWORK_ID: ${{ vars.PEER_VIRTUAL_NETWORK_ID }}
-      DNS_LINKED_VIRTUAL_NETWORKS: ${{ vars.DNS_LINKED_VIRTUAL_NETWORKS }}
       TRA_ENTRA_AUDIENCE: ${{ vars.TRA_ENTRA_AUDIENCE }}
       TRA_ALLOWED_GROUP_ID: ${{ vars.TRA_ALLOWED_GROUP_ID }}
     steps:
@@ -66,8 +64,6 @@ jobs:
             worker) echo "::error::The worker-only slice targets public networking; use scope=platform."; exit 1 ;;
             *) exit 1 ;;
           esac
-          test -n "$PEER_VIRTUAL_NETWORK_ID"
-          jq -e 'type == "array" and length > 0' <<< "$DNS_LINKED_VIRTUAL_NETWORKS" > /dev/null
           echo "TEMPLATE_FILE=$template" >> "$GITHUB_ENV"
       - name: Verify reviewed plan
         if: inputs.operation == 'deploy'
@@ -102,7 +98,6 @@ jobs:
           az deployment group what-if --resource-group rg-tender-dev \
             --template-file "$TEMPLATE_FILE" \
             --parameters environmentName=dev location=swedencentral networkMode=private keyVaultSoftDeleteDays=30 \
-            "peerVirtualNetworkId=$PEER_VIRTUAL_NETWORK_ID" "dnsLinkedVirtualNetworks=$DNS_LINKED_VIRTUAL_NETWORKS" \
             "entraAudience=$TRA_ENTRA_AUDIENCE" "allowedGroupObjectId=$TRA_ALLOWED_GROUP_ID" \
             --result-format FullResourcePayloads --no-pretty-print \
             > deployment-plan/what-if.txt
@@ -125,7 +120,6 @@ jobs:
             --name "dev-$GITHUB_RUN_ID" --mode Incremental \
             --template-file "$TEMPLATE_FILE" \
             --parameters environmentName=dev location=swedencentral networkMode=private keyVaultSoftDeleteDays=30 \
-            "peerVirtualNetworkId=$PEER_VIRTUAL_NETWORK_ID" "dnsLinkedVirtualNetworks=$DNS_LINKED_VIRTUAL_NETWORKS" \
             "entraAudience=$TRA_ENTRA_AUDIENCE" "allowedGroupObjectId=$TRA_ALLOWED_GROUP_ID" \
             --only-show-errors --output none
           mkdir deployment-review

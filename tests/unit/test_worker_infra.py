@@ -293,7 +293,10 @@ def test_workflow_scope_is_bound_across_plan_deployment_and_package() -> None:
     # The infrastructure workflow deploys the private topology and rejects the public worker slice.
     assert infra_source.count("networkMode=private") == 2
     assert "networkMode=public" not in infra_source
-    assert infra_source.count('"peerVirtualNetworkId=$PEER_VIRTUAL_NETWORK_ID"') == 2
+    # The pipeline identity has no rights on networks outside rg-tender-dev, so the peering and
+    # extra DNS-zone links are a human step and never workflow parameters.
+    assert "peerVirtualNetworkId" not in infra_source
+    assert "dnsLinkedVirtualNetworks" not in infra_source
     assert 'az bicep build --file "$TEMPLATE_FILE"' in infra_source
     assert "scope: $scope, template: $template" in infra_source
     assert "plan_run: $plan_run, infrastructure_run: $infrastructure_run" in infra_source

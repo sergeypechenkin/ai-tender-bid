@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from azure.core.exceptions import ResourceNotFoundError
+from azure.storage.blob.aio import ContainerClient
+
 from src.commercial.model import FoundryStructuredModel
 from src.extraction.fields import FoundryFieldExtractor
 from src.functions.preparation_backends import PreparationBackends
@@ -12,12 +15,27 @@ from src.shared.schemas import ManufacturerProfile
 from src.suggestions.suggest import AzureCatalogRetriever, SuggestionResult
 
 
+class ProcessingOutputs(AzureIndexOutputs):
+    """The outputs container, plus removal of a run's partial deliverables."""
+
+    def __init__(self, container: ContainerClient) -> None:
+        super().__init__(container)
+        self._blobs = container
+
+    async def delete_prefix(self, prefix: str) -> None:
+        async for blob in self._blobs.list_blobs(name_starts_with=prefix):
+            try:
+                await self._blobs.delete_blob(blob.name, delete_snapshots="include")
+            except ResourceNotFoundError:
+                continue
+
+
 class ProcessingBackends(PreparationBackends):
     """Preparation's Cosmos/Blob access plus Search, the Foundry models and the profile."""
 
     async def initialize_outputs(self) -> None:
         """Blob/Cosmos only (after ``initialize_storage``): enough to record or fail a Job."""
-        self.outputs = AzureIndexOutputs(
+        self.outputs = ProcessingOutputs(
             self.blobs.get_container_client(self.settings.outputs_container)
         )
 
