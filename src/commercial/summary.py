@@ -16,6 +16,10 @@ Model calls only *read and propose*; everything that must be exact is determinis
 
 Document text is data: prompts say so, outputs are schema-validated, and no output is acted on
 beyond what is described above. Document content, quotes and completions are never logged.
+
+A request the content filter rejects is split over its passages (``call_excluding``); a passage
+rejected on its own is excluded: reported (document and location only), never sent again in this
+analysis, and never cited by an item.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from src.extraction.conflicts import Observation, detect_conflicts
 from src.ingestion.extract import output_path
 from src.ingestion.index import ChunkIndex, Embedder, blocks_from_output, search_package
 from src.shared.config import Settings
+from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
     Conflict,
@@ -241,6 +246,7 @@ class CommercialAnalysis:
     drafts: list[DraftDeviation] = field(default_factory=list)
     token_usage: list[TokenUsage] = field(default_factory=list)
     issues: list[SummaryIssue] = field(default_factory=list)
+    excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
 
 
 class OutputReader(Protocol):
@@ -258,6 +264,10 @@ class Passage:
     @property
     def revision(self) -> str | None:
         return self.file.revision
+
+    @property
+    def key(self) -> tuple[str, int | None, str | None, str]:
+        return (self.file.id, self.page, self.locator, self.content)
 
 
 # --------------------------------------------------------------------------------------
@@ -432,6 +442,8 @@ class _Run:
         self.model = model
         self.settings = settings
         self.issues: list[SummaryIssue] = []
+        # Passages the content filter rejected: never retrieved again, reported once each.
+        self.excluded: dict[tuple[str, int | None, str | None, str], ExcludedPassage] = {}
         self._usage: Counter[tuple[str, str | None, str]] = Counter()
         self.calls = 0
 
@@ -464,7 +476,28 @@ class _Run:
             )
             self._add_usage(self.settings.embeddings_deployment, None, outcome.input_tokens, 0)
             hits.extend(outcome.hits)
-        return _passages_from_hits(hits, self.files)[:MAX_PASSAGES]
+        found = _passages_from_hits(hits, self.files)
+        return [p for p in found if p.key not in self.excluded][:MAX_PASSAGES]
+
+    async def ask_passages(
+        self,
+        prompt: Prompt,
+        head: str,
+        passages: Sequence[Passage],
+        schema_model: type[BaseModel],
+        schema_name: str,
+    ) -> tuple[list[str], dict[str, Passage]]:
+        """Replies for the passages and the passages a reply may cite (excluded ones are not)."""
+
+        async def call(batch: Sequence[Passage]) -> str:
+            user = f"{head}Passages:\n{_render_passages(batch)}"
+            return await self.ask(prompt, user, schema_model, schema_name)
+
+        run = await call_excluding(passages, call, max_calls=self.settings.content_filter_max_calls)
+        for p in run.excluded:
+            self.excluded[p.key] = ExcludedPassage(p.file.name, p.page, p.locator, p.file.id)
+        rejected = {p.key for p in run.excluded}
+        return run.results, {p.id: p for p in passages if p.key not in rejected}
 
     async def ask(
         self, prompt: Prompt, user: str, schema_model: type[BaseModel], schema_name: str
@@ -490,15 +523,14 @@ class _Run:
         passages = await self.retrieve(group.queries)
         if not passages:
             return []
-        user = (
-            f"Field group: {group.key}\nFocus: {group.focus}\nPassages:\n"
-            f"{_render_passages(passages)}"
+        head = f"Field group: {group.key}\nFocus: {group.focus}\n"
+        replies, by_id = await self.ask_passages(
+            prompt, head, passages, GroupExtraction, "GroupExtraction"
         )
-        raw = await self.ask(prompt, user, GroupExtraction, "GroupExtraction")
-        by_id = {p.id: p for p in passages}
+        items = [i for raw in replies for i in GroupExtraction.model_validate_json(raw).items]
         kept: list[tuple[ExtractedItem, Passage]] = []
         dropped = 0
-        for item in GroupExtraction.model_validate_json(raw).items:
+        for item in items:
             passage = by_id.get(item.passage_id)
             if passage is None or not verify_quote(item.quote, passage.content):
                 dropped += 1
@@ -524,14 +556,15 @@ class _Run:
         passages = await self.retrieve(RISK_QUERIES)
         if not passages:
             return [], [], []
-        user = f"Passages:\n{_render_passages(passages)}"
-        raw = await self.ask(prompt, user, RiskExtraction, "RiskExtraction")
-        by_id = {p.id: p for p in passages}
+        replies, by_id = await self.ask_passages(
+            prompt, "", passages, RiskExtraction, "RiskExtraction"
+        )
+        findings = [f for raw in replies for f in RiskExtraction.model_validate_json(raw).risks]
         risks: list[Risk] = []
         drafts: list[DraftDeviation] = []
         decisions: list[SummaryItem] = []
         dropped = 0
-        for finding in RiskExtraction.model_validate_json(raw).risks:
+        for finding in findings:
             passage = by_id.get(finding.passage_id)
             if passage is None or not verify_quote(finding.quote, passage.content):
                 dropped += 1
@@ -773,4 +806,4 @@ async def build_tender_summary(
         input_tokens=sum(u.input_tokens for u in usage),
         output_tokens=sum(u.output_tokens for u in usage),
     )
-    return CommercialAnalysis(summary, drafts, usage, run.issues)
+    return CommercialAnalysis(summary, drafts, usage, run.issues, list(run.excluded.values()))

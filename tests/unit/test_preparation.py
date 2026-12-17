@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -222,6 +223,44 @@ async def test_incomplete_content_is_not_used_for_classification(
         package = (await client.get(f"/api/packages/{pid}")).json()
         assert package["files"][0]["revision"] is None
         assert package["preparation_issues"][0]["code"] == "incomplete_extraction"
+
+
+async def test_a_page_excluded_by_the_content_filter_is_reported_on_the_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env = Env()
+    blobs = Blobs()
+    env.app.state.deps.blobs = blobs
+    store = Store()
+
+    async def excluded(**kwargs: object) -> ExtractionOutcome:
+        file = kwargs["file"]
+        package_id, settings = kwargs["package_id"], kwargs["settings"]
+        assert isinstance(file, PackageFile)
+        assert isinstance(package_id, str) and isinstance(settings, Settings)
+        path = output_path(settings, package_id, file.id)
+        document = {
+            "complete": True,
+            "blocks": [{"text": "Datasheet"}],
+            "issues": [{"code": "page_excluded", "message": "x", "page": 2, "locator": None}],
+        }
+        await store.write(path, json.dumps(document).encode())
+        return ExtractionOutcome(file.id, "extracted", path, complete=True)
+
+    monkeypatch.setattr("src.functions.preparation.extract_file", excluded)
+    async with env.client() as client:
+        pid = await _package(client)
+        await client.put(f"/api/packages/{pid}/uploads?filename=data.txt", content=b"synthetic")
+        await client.post(f"/api/packages/{pid}/prepare")
+        await run_preparation(env.queue.messages[-1], Backend(env, blobs), store)
+        package = (await client.get(f"/api/packages/{pid}")).json()
+        assert package["preparation_status"] == "prepared"
+        (issue,) = package["preparation_issues"]
+        assert (issue["code"], issue["path"], issue["file_id"]) == (
+            "page_excluded",
+            "page 2",
+            package["files"][0]["id"],
+        )
 
 
 def test_orchestration_retries_and_records_exhausted_failure() -> None:

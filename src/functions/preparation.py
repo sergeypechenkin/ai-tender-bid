@@ -203,6 +203,17 @@ async def classify(
             if content is None:
                 raise ValueError("Extracted output is missing")
             document = json.loads(content)
+            issues.extend(
+                PreparationIssue(
+                    code="page_excluded",
+                    message=f"Page {issue.get('page')} was rejected by the content filter and "
+                    "is excluded; nothing was taken from it.",
+                    path=f"page {issue.get('page')}",
+                    file_id=file.id,
+                )
+                for issue in document.get("issues", [])
+                if isinstance(issue, dict) and issue.get("code") == "page_excluded"
+            )
             if document.get("complete") is not True:
                 issues.append(
                     PreparationIssue(
