@@ -103,6 +103,7 @@ TERMINAL: Final = (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)
 KIND_FILLED_TEMPLATE: Final = "filled_template"
 KIND_DRAFT_ANSWERS: Final = "draft_answers"
 KIND_SUMMARY_REPORT: Final = "summary_report"
+OUTPUT_KINDS: Final = (KIND_FILLED_TEMPLATE, KIND_DRAFT_ANSWERS, KIND_SUMMARY_REPORT)
 REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 
@@ -166,6 +167,8 @@ class AnswerArtifact(StepUsage):
 
 class ProcessingStore(IndexOutputs, Protocol):
     async def write(self, path: str, data: bytes) -> None: ...
+
+    async def delete_prefix(self, prefix: str) -> None: ...
 
 
 class ProcessingBackend(Protocol):
@@ -457,11 +460,15 @@ async def _records(store: ProcessingStore, package_id: str) -> dict[str, StepRec
 
 
 def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
-    """Recompute completed steps, timings, tokens and cost from the stored records."""
+    """Recompute completed steps, timings, tokens and cost from the stored records.
+
+    ``writing`` is completed only by its own record activity: its outputs are deleted when a run
+    is cancelled or fails, so a stored record alone does not mean the files exist.
+    """
     for step in STEPS:
         record = records.get(step)
         if record is not None:
-            if step not in job.completed_steps:
+            if step not in job.completed_steps and step != "writing":
                 job.completed_steps.append(step)
             job.timings[step] = record.seconds
     job.token_usage = merge_usage(u for r in records.values() for u in r.usage)
@@ -485,6 +492,34 @@ async def _reject(backend: ProcessingBackend, job: Job, step: str, text: str) ->
     await backend.save_job(job)
     log.info("processing.rejected", job_id=job.job_id, package_id=job.package_id, step=step)
     return Plan(stop=True)
+
+
+def _cancel_requested(package: PreparedPackage, job_id: str) -> bool:
+    """A cancel request is recorded on the package; a retry moves the pointer and clears it."""
+    return (
+        package.processing_job_id == job_id and package.processing_cancel_requested_at is not None
+    )
+
+
+async def _remove_outputs(backend: ProcessingBackend, package_id: str) -> None:
+    """Delete the downloadable files of a run that did not finish; stored step results stay.
+
+    Deterministic names mean a later run would overwrite them anyway, and the API serves outputs
+    only for a succeeded Job; removing them keeps a cancelled or failed run from leaving
+    half-written deliverables in storage. Step results are kept so a retry resumes from them.
+    """
+    for kind in OUTPUT_KINDS:
+        await backend.outputs.delete_prefix(output_path(package_id, kind, ""))
+
+
+async def _cancel(backend: ProcessingBackend, job: Job) -> None:
+    """End the Job as cancelled at a step boundary; repeatable (cleanup first, then the state)."""
+    await _remove_outputs(backend, job.package_id)
+    if "writing" in job.completed_steps:  # its files are gone; the timing and usage stay
+        job.completed_steps.remove("writing")
+    job.status, job.cancel_requested, job.current_step = JobStatus.CANCELLED, True, None
+    await backend.save_job(job)
+    log.info("processing.cancelled", package_id=job.package_id, job_id=job.job_id)
 
 
 def _named(files: Sequence[PackageFile]) -> str:
@@ -512,6 +547,9 @@ async def start_processing(
             return Plan(stop=True)
         if package.processing_job_id != message.job_id:
             package = await _require_current(backend, message)
+        if _cancel_requested(package, message.job_id):
+            await _cancel(backend, job)
+            return Plan(stop=True)
         if package.preparation_status != "prepared":
             return await _reject(
                 backend, job, "template_parsing", "Prepare the package before processing it."
@@ -545,8 +583,15 @@ async def start_processing(
 
         records = await _records(backend.outputs, package.id)
         _sync(job, records, settings)
+        # A retry carries the earlier attempt's list; its writing is done only once written again.
+        if "writing" in job.completed_steps:
+            job.completed_steps.remove("writing")
         job.timings["template_parsing"] = time.monotonic() - started
         _advance(job, "template_parsing")
+        # A cancel that arrived while the templates were read is honoured at this boundary.
+        if _cancel_requested(await backend.get_package(message.package_id), message.job_id):
+            await _cancel(backend, job)
+            return Plan(stop=True)
         await backend.save_job(job)
         log.info(
             "processing.started",
@@ -815,23 +860,30 @@ async def record_step(
     results: Sequence[StepUsage],
     backend: ProcessingBackend,
     settings: Settings,
-) -> None:
-    """Fan-in: store the step's usage, then update the Job from all stored records."""
+) -> bool:
+    """Fan-in: store the step's usage, then update the Job from all stored records.
+
+    Every step ends here, so this is the boundary where a recorded cancel request is honoured.
+    Returns whether the orchestration should continue (False once the Job is finished).
+    """
     with _guard("record", message):
         if step not in STEPS:
             raise ValueError("Unknown processing step")
         package = await _require_current(backend, message)
+        job = await backend.get_job(message)
+        if job.status in TERMINAL:
+            return False
         record = StepRecord(
             step=step,
             usage=merge_usage(u for r in results for u in r.usage),
             seconds=sum(r.seconds for r in results),
         )
         await _write(backend.outputs, step_path(package.id, step), record)
-        job = await backend.get_job(message)
-        if job.status in TERMINAL:
-            return
         _sync(job, await _records(backend.outputs, package.id), settings)
         _advance(job, step)
+        if _cancel_requested(package, message.job_id):
+            await _cancel(backend, job)
+            return False
         await backend.save_job(job)
         log.info(
             "processing.step_done",
@@ -843,12 +895,17 @@ async def record_step(
             input_tokens=sum(u.input_tokens for u in record.usage),
             output_tokens=sum(u.output_tokens for u in record.usage),
         )
+        return True
 
 
 async def complete_processing(
     message: JobMessage, backend: ProcessingBackend, settings: Settings
 ) -> None:
-    """Mark the Job succeeded once every step is recorded; safe to repeat."""
+    """Mark the Job succeeded once every step is recorded; safe to repeat.
+
+    A cancel request that arrived after the last step boundary still wins: the Job has not
+    succeeded yet, so it ends cancelled and its outputs are removed.
+    """
     with _guard("complete", message):
         package = await _require_current(backend, message)
         job = await backend.get_job(message)
@@ -857,6 +914,11 @@ async def complete_processing(
         _sync(job, await _records(backend.outputs, package.id), settings)
         if any(step not in job.completed_steps for step in STEPS):
             raise ValueError("Processing steps are incomplete")
+        # Read the request as late as possible: it narrows (not closes) the window in which a
+        # Cancel accepted by the API could be missed by the success save.
+        if _cancel_requested(await backend.get_package(message.package_id), message.job_id):
+            await _cancel(backend, job)
+            return
         job.status, job.progress_percent, job.current_step = JobStatus.SUCCEEDED, 100, None
         await backend.save_job(job)
         log.info(
@@ -893,6 +955,17 @@ async def fail_processing(
         # Usage so far is unknown, not zero: recording the failure must not depend on Blob reads.
         log.warning(
             "processing.records_unreadable", job_id=message.job_id, error_type=type(exc).__name__
+        )
+    # Clean up while the Job is still active: a Retry is only accepted for a finished Job, so it
+    # cannot have started writing outputs that this cleanup would then delete.
+    try:
+        # Only the package's current run owns the outputs; a superseded Job must not delete them.
+        if (await backend.get_package(message.package_id)).processing_job_id == message.job_id:
+            await _remove_outputs(backend, message.package_id)
+    except Exception as exc:
+        # The API serves no outputs for a failed Job and a retry overwrites them.
+        log.warning(
+            "processing.cleanup_failed", job_id=message.job_id, error_type=type(exc).__name__
         )
     await backend.save_job(job)
     log.error("processing.failed", package_id=message.package_id, job_id=message.job_id, step=known)

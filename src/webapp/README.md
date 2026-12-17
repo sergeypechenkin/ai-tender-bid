@@ -37,7 +37,8 @@ and issues together. Unsupported or unreadable entries are reported; a package w
 files fails. Incomplete extraction is reported and its partial text is not used for classification.
 WEB-03 adds `processing_job_id` (latest processing Job; set before the Job is created) and
 `processing_cancel_requested_at` (a user's cancel request, cleared when a retry moves
-`processing_job_id`). The web app owns both; the pipeline must read the cancel request.
+`processing_job_id`). The web app owns both; the pipeline (ORC-04) reads the cancel request at step
+boundaries.
 
 ## Job handoff and failure windows
 Start records `processing_job_id` (etag-guarded), then creates the Job (an existing one is reused),
@@ -76,14 +77,14 @@ be left behind; it is inert (its message is skipped for a missing package) and C
 - **Pipeline implemented, not deployed.** The Durable pipeline (ORC-01, #37) writes outputs and
   advances the Job once the worker's starter is enabled (see the
   [worker runbook](../../infra/modules/worker/README.md#processing-pipeline-orc-01)); until then a
-  started Job stays `queued` and `outputs` is empty. Retry/cancel internals (ORC-04, #39) are not
-  implemented.
-- **Retry** creates a new Job carrying the old Job's recorded progress; the pipeline skips steps it
-  finds recorded for the package, and rewrites outputs under the same names. Cleaning partial
-  outputs belongs to ORC-04.
-- **Cancel** is a recorded request (`processing_cancel_requested_at` on the package). The ORC-01
-  pipeline does not read it, so the Job does not become `cancelled` and a cancelled run still
-  finishes. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
+  started Job stays `queued` and `outputs` is empty.
+- **Retry** creates a new Job carrying the old Job's recorded progress; the pipeline (ORC-04) skips
+  steps it finds recorded for the package, and rewrites outputs under the same names. A cancelled or
+  failed run's partial outputs are removed by the pipeline (see the
+  [runbook](../../infra/modules/worker/README.md#retry-cancellation-and-interruption-orc-04)).
+- **Cancel** is a recorded request (`processing_cancel_requested_at` on the package). The pipeline
+  honours it at the next step boundary and then marks the Job `cancelled`; the step in progress
+  finishes first, so the Job shows `cancel_requested: true` until then.
 - The 2-second target is covered by an offline test against in-memory ports; the human-run check
   below measures it against a deployed API.
 - The live check pools timings of three GET routes into one p95 (a smoke check, not a per-route

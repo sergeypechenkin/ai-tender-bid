@@ -1,6 +1,6 @@
 # User guide
 
-> **Partly implemented.** The web UI (WEB-02), the job and output API (WEB-03), the chat API (ORC-02) and the processing pipeline (ORC-01) exist but are not yet verified against a deployed environment. While `VITE_MOCK_PENDING=true` the run, its outputs and chat are simulated with synthetic data; package deletion and source files use the real API. A cancel request is recorded but not yet honoured: the pipeline finishes the run (ORC-04). See [`src/webapp/README.md`](../src/webapp/README.md#known-limitations-web-03). This guide describes intended behaviour and will be verified once the pipeline has run in `dev`.
+> **Partly implemented.** The web UI (WEB-02), the job and output API (WEB-03), the chat API (ORC-02) and the processing pipeline (ORC-01) exist but are not yet verified against a deployed environment. While `VITE_MOCK_PENDING=true` the run, its outputs and chat are simulated with synthetic data; package deletion and source files use the real API. A cancel request is honoured at the next step boundary (the step in progress finishes first), after which the Job shows `cancelled` and any partial outputs are removed; Retry then resumes from the steps already completed (ORC-04). See [`src/webapp/README.md`](../src/webapp/README.md#known-limitations-web-03). This guide describes intended behaviour and will be verified once the pipeline has run in `dev`.
 
 ## 1. Sign in
 Use your organisation Entra ID account. Access requires membership of the allowed security group; admins additionally see the catalog page.

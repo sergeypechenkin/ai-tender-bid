@@ -12,7 +12,7 @@ import azure.durable_functions as df  # type: ignore[import-untyped]
 
 from src.functions.steps import SKIPPABLE
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import JobMessage, PreparedPackage
+from src.shared.schemas import JobMessage, JobStatus, PreparedPackage
 
 log = get_logger("worker")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -54,13 +54,16 @@ ORCHESTRATORS: Final[dict[Route, str]] = {
 }
 
 
-def delivery_route(package: PreparedPackage, job_id: str) -> Route | None:
+def delivery_route(
+    package: PreparedPackage, job_id: str, job_status: JobStatus | None = None
+) -> Route | None:
     """Decide what the shared ``package-jobs`` queue does with a message for this package.
 
     Returns the orchestration to start, or None to acknowledge and drop the message (a deleting
-    package). A message that matches neither job pointer may be a delivery that this worker read
-    before the API's pointer update became visible (Cosmos Session consistency), so it raises and
-    the trigger retries instead of losing the delivery.
+    package, or a finished Job that a retry has since replaced). Any other message that matches
+    neither job pointer may be a delivery that this worker read before the API's pointer update
+    became visible (Cosmos Session consistency), so it raises and the trigger retries instead of
+    losing the delivery.
     """
     if package.deletion_requested_at is not None:
         return None
@@ -68,6 +71,8 @@ def delivery_route(package: PreparedPackage, job_id: str) -> Route | None:
         return "preparation"
     if package.processing_job_id == job_id:
         return "processing"
+    if job_status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+        return None
     raise JobNotVisible("Package state for this job is not visible yet; retry")
 
 
@@ -120,7 +125,13 @@ async def start_job(
         return
     if (await client.get_status(message.job_id)).runtime_status is not None:
         return
-    await client.start_new(ORCHESTRATORS[route], message.job_id, _ids(message))
+    try:
+        await client.start_new(ORCHESTRATORS[route], message.job_id, _ids(message))
+    except Exception:
+        # Two deliveries can pass the check above together; the instance id lets only one start.
+        if (await client.get_status(message.job_id)).runtime_status is None:
+            raise
+        log.info("worker.start_duplicate", package_id=message.package_id, job_id=message.job_id)
 
 
 def preparation_orchestration(context: OrchestrationContext) -> Generator[object, object, None]:
@@ -223,6 +234,13 @@ def _plan(value: object) -> _Plan:
     )
 
 
+def _proceeds(value: object) -> bool:
+    """The record activity's answer: False once the Job is cancelled or otherwise finished."""
+    if type(value) is not bool:
+        raise ValueError("Invalid step record result")
+    return value
+
+
 def _fan_out(
     context: OrchestrationContext, retry: object, calls: Sequence[tuple[str, Mapping[str, object]]]
 ) -> Generator[object, object, list[object]]:
@@ -241,7 +259,9 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
     """Index, summarise, extract, suggest, answer and write; the Job moves only in activities.
 
     Steps already recorded by an earlier attempt are skipped (see ``steps.SKIPPABLE``); the
-    orchestrator itself holds only IDs, counts and token summaries.
+    orchestrator itself holds only IDs, counts and token summaries. Each step ends in a record
+    activity that also honours a recorded cancel request, and the orchestration then simply ends:
+    nothing is terminated mid-step.
     """
     message = _message(context.get_input())
     ids = _ids(message)
@@ -269,11 +289,13 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
             results = yield from _fan_out(
                 context, retry, [("index_activity", {**ids, "file_id": f}) for f in plan.sources]
             )
-            yield record(step, results)
+            if not _proceeds((yield record(step, results))):
+                return
         if "summary" not in plan.done:
             step = "summary"
             summary = yield context.call_activity_with_retry("summary_activity", retry, ids)
-            yield record(step, [summary])
+            if not _proceeds((yield record(step, [summary]))):
+                return
         if "field_extraction" not in plan.done:
             step = "field_extraction"
             results = yield from _fan_out(
@@ -285,7 +307,8 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
                     for number in range(groups)
                 ],
             )
-            yield record(step, results)
+            if not _proceeds((yield record(step, results))):
+                return
         for step, activity in per_template:
             if step not in plan.done:
                 results = yield from _fan_out(
@@ -293,7 +316,8 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
                     retry,
                     [(activity, {**ids, "file_id": file_id}) for file_id, _ in templates],
                 )
-                yield record(step, results)
+                if not _proceeds((yield record(step, results))):
+                    return
         step = "writing"
         results = yield from _fan_out(
             context,
@@ -301,7 +325,8 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
             [("write_template_activity", {**ids, "file_id": file_id}) for file_id, _ in templates]
             + [("write_report_activity", dict(ids))],
         )
-        yield record(step, results)
+        if not _proceeds((yield record(step, results))):
+            return
         step = "completion"
         yield context.call_activity_with_retry("processing_complete_activity", retry, ids)
     except Exception:
