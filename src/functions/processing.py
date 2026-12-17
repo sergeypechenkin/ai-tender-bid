@@ -460,11 +460,15 @@ async def _records(store: ProcessingStore, package_id: str) -> dict[str, StepRec
 
 
 def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
-    """Recompute completed steps, timings, tokens and cost from the stored records."""
+    """Recompute completed steps, timings, tokens and cost from the stored records.
+
+    ``writing`` is completed only by its own record activity: its outputs are deleted when a run
+    is cancelled or fails, so a stored record alone does not mean the files exist.
+    """
     for step in STEPS:
         record = records.get(step)
         if record is not None:
-            if step not in job.completed_steps:
+            if step not in job.completed_steps and step != "writing":
                 job.completed_steps.append(step)
             job.timings[step] = record.seconds
     job.token_usage = merge_usage(u for r in records.values() for u in r.usage)
@@ -511,6 +515,8 @@ async def _remove_outputs(backend: ProcessingBackend, package_id: str) -> None:
 async def _cancel(backend: ProcessingBackend, job: Job) -> None:
     """End the Job as cancelled at a step boundary; repeatable (cleanup first, then the state)."""
     await _remove_outputs(backend, job.package_id)
+    if "writing" in job.completed_steps:  # its files are gone; the timing and usage stay
+        job.completed_steps.remove("writing")
     job.status, job.cancel_requested, job.current_step = JobStatus.CANCELLED, True, None
     await backend.save_job(job)
     log.info("processing.cancelled", package_id=job.package_id, job_id=job.job_id)
@@ -577,6 +583,9 @@ async def start_processing(
 
         records = await _records(backend.outputs, package.id)
         _sync(job, records, settings)
+        # A retry carries the earlier attempt's list; its writing is done only once written again.
+        if "writing" in job.completed_steps:
+            job.completed_steps.remove("writing")
         job.timings["template_parsing"] = time.monotonic() - started
         _advance(job, "template_parsing")
         # A cancel that arrived while the templates were read is honoured at this boundary.

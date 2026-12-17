@@ -678,7 +678,24 @@ async def test_cancelling_while_the_outputs_are_written_removes_the_partial_outp
         world.job.status is JobStatus.CANCELLED and "processing_complete_activity" not in run.calls
     )
     assert world.output_paths() == {other}  # only this package's deliverables are removed
-    assert world.job.completed_steps[-1] == "writing"
+    assert "writing" not in world.job.completed_steps  # its files were removed; usage is kept
+    assert (
+        step_path(PACKAGE_ID, "writing") in world.outputs.blobs and "writing" in world.job.timings
+    )
+
+    # The retry shows writing as pending until it has written the files again.
+    retry_of(world, JOB_ID, "proc-2")
+    seen: list[list[str]] = []
+
+    def watch(name: str, w: World) -> None:
+        if name == "write_report_activity":
+            seen.append(list(w.jobs["proc-2"].completed_steps))
+
+    await world_run(world, "proc-2", after=watch)
+    assert seen and "writing" not in seen[0]
+    done = world.jobs["proc-2"]
+    assert done.status is JobStatus.SUCCEEDED and done.completed_steps[-1] == "writing"
+    assert len(world.output_paths() - {other}) == 2
 
 
 async def test_a_cancel_after_the_last_step_still_wins_over_completion(
