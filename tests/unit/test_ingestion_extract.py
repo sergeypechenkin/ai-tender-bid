@@ -10,7 +10,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pymupdf
 import pytest
@@ -461,3 +461,28 @@ def test_prompt_is_included_in_built_wheel(tmp_path: Path) -> None:
     wheel = next(out.glob("*.whl"))
     with zipfile.ZipFile(wheel) as zf:
         assert "src/prompts/page_transcription.md" in zf.namelist()
+
+
+async def test_local_parsers_run_off_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from src.ingestion import extract as extract_module
+
+    seen: list[int] = []
+
+    def fake_xlsx(data: bytes, issues: list[Any]) -> list[Any]:
+        seen.append(threading.get_ident())
+        return []
+
+    monkeypatch.setattr(extract_module, "extract_xlsx", fake_xlsx)
+    await extract_module.extract_blocks(
+        "f",
+        b"x",
+        ".xlsx",
+        cast(Any, None),
+        None,
+        SETTINGS,
+        extract_module.Usage(),
+        [],
+    )
+    assert seen and seen[0] != threading.get_ident()

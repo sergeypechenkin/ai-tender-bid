@@ -13,6 +13,7 @@ use fakes. Document content is never logged; messages carry no file content.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -434,6 +435,14 @@ async def extract_paginated(
     return blocks
 
 
+def _parse_local(data: bytes, ext: str, issues: list[ExtractionIssue]) -> list[Block]:
+    if ext == ".docx":
+        return extract_docx(data)
+    if ext == ".xlsx":
+        return extract_xlsx(data, issues)
+    return extract_text(data)
+
+
 async def extract_blocks(
     file_id: str,
     data: bytes,
@@ -449,13 +458,7 @@ async def extract_blocks(
         blocks = await extract_paginated(data, ext, layout, vision, settings, usage, issues)
     elif ext in (".docx", ".xlsx") or ext in TEXT_EXTS:
         try:
-            blocks = (
-                extract_docx(data)
-                if ext == ".docx"
-                else extract_xlsx(data, issues)
-                if ext == ".xlsx"
-                else extract_text(data)
-            )
+            blocks = await asyncio.to_thread(_parse_local, data, ext, issues)
         except Exception as exc:  # noqa: BLE001 - parser errors vary; never log their text
             log.warning("extract.unreadable", file_id=file_id, error_type=type(exc).__name__)
             blocks = []

@@ -15,6 +15,8 @@ param peerVirtualNetworkId string = ''
 @description('Optional extra VNets to link to the private DNS zones, as objects with name and id.')
 param dnsLinkedVirtualNetworks array = []
 param retentionDays int = 30
+@description('NCRONTAB schedule of the worker catalog refresh (TRA_CATALOG_REFRESH_SCHEDULE).')
+param catalogRefreshSchedule string = '0 */30 * * * *'
 @description('Key Vault soft-delete retention (7-90 days), fixed at vault creation; an existing vault must be redeployed with its original value.')
 @minValue(7)
 @maxValue(90)
@@ -50,6 +52,7 @@ module platform 'platform.bicep' = {
     peerVirtualNetworkId: peerVirtualNetworkId
     dnsLinkedVirtualNetworks: dnsLinkedVirtualNetworks
     retentionDays: retentionDays
+    catalogRefreshSchedule: catalogRefreshSchedule
     keyVaultSoftDeleteDays: keyVaultSoftDeleteDays
     allowedGroupObjectId: allowedGroupObjectId
     entraTenantId: entraTenantId

@@ -32,6 +32,14 @@ RENEW_SECONDS = 20
 log = get_logger("tra.functions.catalog_refresh")
 
 
+class RefreshFailed(RuntimeError):
+    """Fixed, content-free failure raised to the Functions host.
+
+    SDK and service errors can quote file names or response content, and the host serialises an
+    uncaught exception outside the safe logger, so the original is logged by type and status only.
+    """
+
+
 class LeaseLost(RuntimeError):
     """The refresh lock could no longer be held; the ingestion was cancelled."""
 
@@ -86,8 +94,15 @@ async def _keep_alive(lease: Lease, renew_seconds: float, lease_seconds: float) 
     last_renewed = time.monotonic()
     while True:
         await asyncio.sleep(renew_seconds)
+        # A stalled renewal must not outlive the lease: stop one interval before it expires.
+        budget = lease_seconds - renew_seconds - (time.monotonic() - last_renewed)
+        if budget <= 0:
+            return
         try:
-            await lease.renew()
+            await asyncio.wait_for(lease.renew(), timeout=budget)
+        except TimeoutError:
+            log.warning("catalog.lease_renew_failed", error_type="TimeoutError")
+            return
         except Exception as exc:  # noqa: BLE001 - classified below, never logged with its text
             log.warning(
                 "catalog.lease_renew_failed",
@@ -135,6 +150,16 @@ def _log_result(result: CatalogResult) -> None:
         log.warning("catalog.refresh_issues", error_code=code, count=count)
 
 
+def _log_failure(exc: BaseException, started: float) -> None:
+    log.error(
+        "catalog.refresh_failed",
+        error_type=type(exc).__name__,
+        http_status=_http_status(exc),
+        error_code=_error_code(exc),
+        duration_ms=int((time.monotonic() - started) * 1000),
+    )
+
+
 async def run_refresh(
     lock: RefreshLock,
     ingest: Callable[[], Awaitable[CatalogResult]],
@@ -144,25 +169,24 @@ async def run_refresh(
 ) -> CatalogResult | None:
     """Run one ingestion while holding the lock; ``None`` when another refresh holds it.
 
-    A failed ingestion is logged and re-raised so the invocation is visible as failed; the next
-    tick retries. A failed lease release never changes the outcome (the lease expires itself).
+    Any failure (lock, ingestion, lost lease) is logged by type, status and code, then raised as
+    a fixed ``RefreshFailed`` so the invocation is visible as failed; the next tick retries. A
+    failed lease release never changes the outcome (the lease expires itself).
     """
     started = time.monotonic()
-    lease = await lock.acquire()
+    try:
+        lease = await lock.acquire()
+    except Exception as exc:
+        _log_failure(exc, started)
+        raise RefreshFailed("Catalog refresh failed") from None
     if lease is None:
         log.info("catalog.refresh_skipped", status="lock_held")
         return None
     try:
         result = await _run_while_held(lease, ingest, renew_seconds, lease_seconds)
     except Exception as exc:
-        log.error(
-            "catalog.refresh_failed",
-            error_type=type(exc).__name__,
-            http_status=_http_status(exc),
-            error_code=_error_code(exc),
-            duration_ms=int((time.monotonic() - started) * 1000),
-        )
-        raise
+        _log_failure(exc, started)
+        raise RefreshFailed("Catalog refresh failed") from None
     finally:
         try:
             await lease.release()
@@ -175,7 +199,14 @@ async def run_refresh(
 
 async def refresh_catalog(settings: Settings) -> CatalogResult | None:
     """Timer entry point: managed-identity lock, then the SUG-01 ingestion."""
-    credential = clients.get_credential(settings)
-    async with credential, clients.blob_service_client(settings, credential) as blob_service:
-        lock = BlobRefreshLock(blob_service.get_container_client(settings.outputs_container))
-        return await run_refresh(lock, lambda: run_catalog_ingestion(settings))
+    started = time.monotonic()
+    try:
+        credential = clients.get_credential(settings)
+        async with credential, clients.blob_service_client(settings, credential) as blob_service:
+            lock = BlobRefreshLock(blob_service.get_container_client(settings.outputs_container))
+            return await run_refresh(lock, lambda: run_catalog_ingestion(settings))
+    except RefreshFailed:
+        raise
+    except Exception as exc:
+        _log_failure(exc, started)
+        raise RefreshFailed("Catalog refresh failed") from None

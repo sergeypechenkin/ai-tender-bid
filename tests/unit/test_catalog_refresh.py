@@ -10,7 +10,7 @@ import pytest
 from azure.core.exceptions import HttpResponseError, ResourceExistsError
 
 from src.functions import catalog_refresh
-from src.functions.catalog_refresh import BlobRefreshLock, LeaseLost, run_refresh
+from src.functions.catalog_refresh import BlobRefreshLock, RefreshFailed, run_refresh
 from src.ingestion.extract import LayoutPage
 from src.shared import clients
 from src.shared.config import Settings
@@ -217,8 +217,43 @@ async def test_a_lost_lease_cancels_the_ingestion() -> None:
 
     catalog.lock.acquire = acquire  # type: ignore[method-assign]
 
-    with pytest.raises(LeaseLost):
+    with pytest.raises(RefreshFailed) as raised:
         await run_refresh(catalog.lock, ingest, renew_seconds=0.01, lease_seconds=0.05)
+
+    assert raised.value.__cause__ is None
+    assert cancelled.is_set() and catalog.lock.releases == 1
+
+
+async def test_a_stalled_renewal_cancels_the_ingestion_before_the_lease_expires() -> None:
+    catalog = Catalog()
+    cancelled = asyncio.Event()
+
+    async def ingest() -> CatalogResult:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return CatalogResult()
+
+    original = catalog.lock.acquire
+
+    async def acquire() -> FakeLease | None:
+        lease = await original()
+        assert lease is not None
+
+        async def stalled() -> None:
+            await asyncio.sleep(10)
+
+        lease.renew = stalled  # type: ignore[method-assign]
+        return lease
+
+    catalog.lock.acquire = acquire  # type: ignore[method-assign]
+
+    with pytest.raises(RefreshFailed):
+        await asyncio.wait_for(
+            run_refresh(catalog.lock, ingest, renew_seconds=0.01, lease_seconds=0.1), timeout=2
+        )
 
     assert cancelled.is_set() and catalog.lock.releases == 1
 
@@ -266,9 +301,10 @@ async def test_failed_ingestion_is_raised_after_releasing_the_lock() -> None:
     async def failing() -> CatalogResult:
         raise http_error(429)
 
-    with pytest.raises(HttpResponseError):
+    with pytest.raises(RefreshFailed, match="^Catalog refresh failed$") as raised:
         await run_refresh(catalog.lock, failing)
 
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
     assert catalog.lock.releases == 1 and not catalog.lock.held
 
 
@@ -284,14 +320,24 @@ async def test_logs_are_content_free(caplog: pytest.LogCaptureFixture) -> None:
         error.message = "secret catalog content A216"
         raise error
 
+    class DeniedLock:
+        async def acquire(self) -> FakeLease | None:
+            error = http_error(403)
+            error.message = "secret catalog content A216"
+            raise error
+
     with caplog.at_level(logging.DEBUG):
         await catalog.refresh()
-        with pytest.raises(HttpResponseError):
+        with pytest.raises(RefreshFailed) as raised:
             await run_refresh(FakeLock(), failing)
+        with pytest.raises(RefreshFailed):
+            await run_refresh(DeniedLock(), failing)
+    assert "A216" not in str(raised.value)
 
     output = " ".join(str(record.__dict__) for record in caplog.records)
     assert "A216" not in output and "product_catalog" not in output and "broken" not in output
     assert "catalog.refresh_failed" in output and "'tra_http_status': 429" in output
+    assert "'tra_http_status': 403" in output  # the lock acquisition failure is logged too
     assert "'tra_error_code': 'file_unreadable'" in output
 
 
@@ -389,3 +435,10 @@ async def test_refresh_catalog_locks_in_the_outputs_container_with_managed_ident
 
     assert await catalog_refresh.refresh_catalog(settings) is not None
     assert containers == ["synthetic-outputs"] and ingested == [settings]
+
+    def broken(s: Settings, c: object) -> object:
+        raise http_error(403)
+
+    monkeypatch.setattr(clients, "blob_service_client", broken)
+    with pytest.raises(RefreshFailed):
+        await catalog_refresh.refresh_catalog(settings)

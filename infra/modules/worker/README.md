@@ -572,8 +572,8 @@ Functions host during a run and confirm the same Job finishes without duplicates
 ## Catalog refresh (SUG-03)
 
 `catalog_refresh` is a timer-triggered function (`TRA_CATALOG_REFRESH_SCHEDULE`, NCRONTAB, default
-`0 */30 * * * *`, set by the `catalogRefreshSchedule` parameter of `main.bicep`, `platform.bicep` and
-`worker.bicep`) that runs the catalog ingestion (`src/suggestions/catalog.py`) with the worker's
+`0 */30 * * * *`, set by the `catalogRefreshSchedule` parameter of `main.bicep` (and `platform.bicep`,
+`worker.bicep`, which forward it) that runs the catalog ingestion (`src/suggestions/catalog.py`) with the worker's
 managed identity. It is **enabled by default**, does not run at startup, and can be paused with
 `AzureWebJobs.catalog_refresh.Disabled=true`. A catalog upload is searchable after at most one
 interval; to force a refresh, lower the schedule setting (no re-publish needed). Runs are serialised
