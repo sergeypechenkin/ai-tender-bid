@@ -53,7 +53,15 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
                 package = await backend.get_package(package_id)
             except CosmosResourceNotFoundError:
                 return None
-            return delivery_route(package, job_id)
+            status = None
+            if job_id not in (package.preparation_job_id, package.processing_job_id):
+                # A finished Job that a retry replaced is dropped; else it may be a lagging read.
+                try:
+                    job = await backend.get_job(JobMessage(package_id=package_id, job_id=job_id))
+                    status = job.status
+                except CosmosResourceNotFoundError:
+                    pass
+            return delivery_route(package, job_id, status)
 
         await start_job(message.get_body(), client, route)
 
@@ -268,7 +276,7 @@ async def write_report_activity(payload: object) -> dict[str, object]:
 
 
 @app.activity_trigger(input_name="payload")
-async def processing_record_activity(payload: object) -> None:
+async def processing_record_activity(payload: object) -> bool:
     from src.functions.processing import StepUsage, record_step
 
     message, fields = _fields(payload, "step", "results")
@@ -276,7 +284,7 @@ async def processing_record_activity(payload: object) -> None:
     if not isinstance(step, str) or not isinstance(results, list):
         raise ValueError("Invalid processing step summary")
     async with _processing_backend() as backend:
-        await record_step(
+        return await record_step(
             message, step, [StepUsage.model_validate(r) for r in results], backend, settings
         )
 

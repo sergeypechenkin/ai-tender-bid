@@ -17,10 +17,10 @@ Document Intelligence, Foundry, Durable Task Scheduler
 
 - There is **one shared environment** (`dev`, resource group `rg-tender-dev`, `swedencentral`) for development and demonstrations. Do not create a second one without separate approval.
 - Web ingress is public and protected by Entra ID and one allowed security group. Every backend (Storage, Key Vault, Cosmos DB, AI Search, Document Intelligence, Foundry, Durable Task Scheduler) and the worker Function App use private endpoints and private DNS with public network access disabled. Access is Entra ID and RBAC only; no keys, connection strings with secrets or SAS tokens.
-- **Reaching the backends.** Private services are only reachable from the VNet or from a machine on a **peered network** whose DNS forwards the `privatelink` zones to Azure. `dnsLinkedVirtualNetworks` links the zones to the VNet of that DNS server. The remote peering side and the DNS forwarding are managed outside this repository; verify both peerings show `Connected`, there is no address-space overlap, and a private FQDN resolves to a private IP (`Resolve-DnsName <storage-account>.blob.core.windows.net`). CI and GitHub-hosted runners have no private path, so they only build Bicep and run what-if/deploy through ARM.
+- **Reaching the backends.** Private services are only reachable from the VNet or from a machine on a **peered network** whose DNS forwards the `privatelink` zones to Azure. The peering and the DNS-zone links to the VNet of that DNS server are a human step with network rights, not managed by the pipeline (template parameters `peerVirtualNetworkId` and `dnsLinkedVirtualNetworks`, or `az network vnet peering create` / `az network private-dns link vnet create`); the remote peering side and the DNS forwarding are managed outside this repository; verify both peerings show `Connected`, there is no address-space overlap, and a private FQDN resolves to a private IP (`Resolve-DnsName <storage-account>.blob.core.windows.net`). CI and GitHub-hosted runners have no private path, so they only build Bicep and run what-if/deploy through ARM.
 - Data-plane work (publishing worker code, catalog ingestion, model validation, index bootstrap, live acceptance) is run by a human from a peered machine with their own Entra identity.
 
-**Not yet delivered:** the App Service web host and the Entra app registration, security group and `Catalog.Admin` app role are not in IaC (INF-05); create them by hand following [section 5](#5-entra-sign-in-and-the-web-host) until then. Cancel is recorded but not honoured by the pipeline (ORC-04).
+**Not yet delivered:** the App Service web host and the Entra app registration, security group and `Catalog.Admin` app role are not in IaC (INF-05); create them by hand following [section 5](#5-entra-sign-in-and-the-web-host) until then. Retry and cancellation (ORC-04) are implemented and tested offline only.
 
 ## 2. Access you need
 
@@ -41,9 +41,7 @@ Infrastructure is deployed only through `.github/workflows/deploy-dev.yml` (manu
 
 One-time setup (administrator):
 1. Bootstrap the deployment identity and `azure-dev` environment: [deployment access](../infra/bootstrap/README.md).
-2. Set two `azure-dev` environment variables (identifiers, not secrets). The workflow fails fast if either is missing:
-   - `PEER_VIRTUAL_NETWORK_ID`: resource ID of the peered VNet. The template creates only the local side of the peering; the remote owner creates the reverse peering.
-   - `DNS_LINKED_VIRTUAL_NETWORKS`: JSON array `[{"name": "<vnet-name>", "id": "<vnet-resource-id>"}]` of VNets whose DNS server must resolve the private zones.
+2. The peering to the peer VNet and the DNS-zone links to the VNet hosting the peer's DNS server already exist and are not managed by the pipeline (it has no rights outside `rg-tender-dev`); a human with network rights creates or changes them ([topology](#1-topology)). Incremental pipeline deployments leave them untouched. If you deploy `infra/platform.bicep` directly, pass `peerVirtualNetworkId` and `dnsLinkedVirtualNetworks` again so the template and Azure agree.
 
 Each deployment:
 1. Compile locally: `az bicep build --file infra\main.bicep --stdout > $null` (also `infra\platform.bicep`; CI does this).
@@ -135,7 +133,7 @@ Run:
    or follow the [user guide](user-guide.md) in the browser with the synthetic fixtures from `tests/fixtures` (a ZIP with an XLSX and a DOCX form plus sources).
 3. Expected: preparation completes; both forms can be marked as templates; processing reaches `succeeded` with all steps, timings, token usage and a cost estimate; exactly three outputs (`filled_template`, `draft_answers`, `summary_report`) open; every `extracted` value has a quote and location in `Sources & Issues`; a second start answers 409; chat answers with citations and declines unrelated questions; a seeded disagreement shows as `conflict` and commitments as `manufacturer_decision`.
 4. Restore the starter: set `AzureWebJobs.package_job_starter.Disabled=true`. Delete the synthetic package (`DELETE /api/packages/{id}` or the UI); the cleanup removes it within about 15 minutes.
-5. Record commit, run and package IDs, durations, token counts and cost, and any gaps. Not covered: live model accuracy (`python -m tests.eval.live`), cancel (ORC-04), replay after a killed worker.
+5. Record commit, run and package IDs, durations, token counts and cost, and any gaps. Not covered: live model accuracy (`python -m tests.eval.live`), cancel/retry (ORC-04) and replay after a killed worker (exercise them separately by hand).
 
 ## 8. Manufacturer profile (out of band)
 

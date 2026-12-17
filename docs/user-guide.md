@@ -1,6 +1,6 @@
 # User guide
 
-> **Status.** The web UI, job and output API, chat and processing pipeline are implemented and tested offline. The shared `dev` environment has private backends; the web host and the first end-to-end run on it are still pending (see the [runbook](runbook.md#7-end-to-end-acceptance-run-human-run)). Until then, `VITE_MOCK_PENDING=true` simulates the run, its outputs and chat with synthetic data, and a banner says so. A cancel request is recorded but not yet honoured: the run finishes (ORC-04). Use synthetic data in `dev`.
+> **Status.** The web UI, job and output API, chat and processing pipeline are implemented and tested offline. The shared `dev` environment has private backends; the web host and the first end-to-end run on it are still pending (see the [runbook](runbook.md#7-end-to-end-acceptance-run-human-run)). Until then, `VITE_MOCK_PENDING=true` simulates the run, its outputs and chat with synthetic data, and a banner says so. A cancel request is honoured at the next step boundary (the step in progress finishes first), after which the Job shows `cancelled` and partial outputs are removed; Retry then resumes from the completed steps (ORC-04). Use synthetic data in `dev`.
 
 ## 1. Sign in
 Use your organisation Entra ID account. Access requires membership of the allowed security group; administrators (app role `Catalog.Admin`) additionally see the catalog page.
@@ -15,7 +15,7 @@ Each file is either a **source** (read for information) or a **template to fill*
 Each step shows progress and errors. A cost estimate and the retention date (30 days by default) are shown. Results stay available after you close the browser.
 - **Retry** after a failed run keeps the steps already completed.
 - **Re-send to queue** appears when a started run stays queued because the request may not have reached the queue; it is safe to use.
-- **Cancel** is recorded but the run still finishes for now.
+- **Cancel** takes effect at the next step boundary (the step in progress finishes first); the run then shows `cancelled` and partial outputs are removed. Retry resumes from the completed steps.
 - Packages are deleted automatically after the retention date. You can request deletion earlier; it is carried out in the background (typically within about 15 minutes) and is not instant, and service backups can briefly retain copies ([runbook](runbook.md#12-retention)).
 
 ## 5. Read the outputs

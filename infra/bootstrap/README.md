@@ -110,8 +110,7 @@ Do not use the local administrator's Azure CLI session for agent deployments.
 
 The workflow uses resource-group-scoped `infra/platform.bicep`, fixed to `dev`,
 `private` networking, `keyVaultSoftDeleteDays=30` and `swedencentral`, with incremental
-deployment and the peering/DNS parameters from the `azure-dev` environment variables
-(see the [runbook](../../docs/runbook.md#3-deploy-dev-infrastructure)). The
+deployment (see the [runbook](../../docs/runbook.md#3-deploy-dev-infrastructure)); the pipeline does not manage the peering or external DNS-zone links. The
 existing subscription-scoped `infra/main.bicep` remains an administrator entry point.
 
 Scope and cost review are the designated agent's responsibility, not automatic
