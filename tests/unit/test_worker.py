@@ -127,29 +127,34 @@ async def test_sdk_missing_instance_object_starts_with_only_ids() -> None:
     client.start_new.assert_awaited_once_with("infra_hello_orchestrator", IDS["job_id"], IDS)
 
 
-async def test_preparation_start_is_skipped_for_a_deleted_package() -> None:
-    from src.functions.worker import start_preparation
+async def test_job_start_is_skipped_for_a_deleted_package_and_routed_by_job_kind() -> None:
+    from src.functions.worker import start_job
 
     client = Mock(
         get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
         start_new=AsyncMock(),
     )
-    seen: list[str] = []
+    seen: list[tuple[str, str]] = []
 
-    async def gone(package_id: str) -> bool:
-        seen.append(package_id)
-        return False
+    async def gone(package_id: str, job_id: str) -> None:
+        seen.append((package_id, job_id))
 
-    await start_preparation(json.dumps(IDS).encode(), client, gone)
-    assert seen == [IDS["package_id"]]
+    await start_job(json.dumps(IDS).encode(), client, gone)
+    assert seen == [(IDS["package_id"], IDS["job_id"])]
     client.get_status.assert_not_awaited()
     client.start_new.assert_not_awaited()
 
-    async def present(package_id: str) -> bool:
-        return True
+    for route, orchestrator in (
+        ("preparation", "preparation_orchestrator"),
+        ("processing", "processing_orchestrator"),
+    ):
+        client.start_new.reset_mock()
 
-    await start_preparation(json.dumps(IDS).encode(), client, present)
-    client.start_new.assert_awaited_once()
+        async def present(package_id: str, job_id: str, route: Any = route) -> Any:
+            return route
+
+        await start_job(json.dumps(IDS).encode(), client, present)
+        client.start_new.assert_awaited_once_with(orchestrator, IDS["job_id"], IDS)
 
 
 @pytest.mark.parametrize(
@@ -215,6 +220,8 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         names = set(archive.namelist())
         assert {"host.json", "function_app.py", "requirements.txt", "pyproject.toml"} <= names
         assert "src/shared/schemas.py" in names
+        assert "src/prompts/form_answering.md" in names
+        assert "src/prompts/chat_answer.md" not in names
         assert "THIRD_PARTY_NOTICES.txt" in names
         assert not any(
             name.startswith((".azure/", "config/", "tests/", "infra/", "src/webapp/"))
@@ -227,6 +234,12 @@ def test_packaged_app_indexes_actual_bindings_without_network(
             "-c",
             "import json; from pathlib import Path; "
             "import function_app; import src.functions.worker; "
+            "import src.functions.processing, src.functions.processing_backends; "
+            "from src.commercial.model import load_prompt; "
+            "from src.extraction.fields import load_prompt as field_prompt; "
+            "[load_prompt(n) for n in ('tender_extraction', 'tender_risks', 'form_answering')]; "
+            "field_prompt(); "
+            "from src.suggestions.suggest import PROMPT_PATH; field_prompt(PROMPT_PATH); "
             "assert Path(src.functions.worker.__file__).is_relative_to(Path.cwd()); "
             "print(json.dumps({f.get_function_name(): json.loads(f.get_function_json()) "
             "for f in function_app.app.get_functions()}))",
@@ -247,6 +260,18 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         "extract_activity",
         "classify_activity",
         "preparation_failure_activity",
+        "processing_orchestrator",
+        "processing_start_activity",
+        "index_activity",
+        "summary_activity",
+        "extract_group_activity",
+        "suggest_activity",
+        "answer_activity",
+        "write_template_activity",
+        "write_report_activity",
+        "processing_record_activity",
+        "processing_complete_activity",
+        "processing_failure_activity",
         "package_cleanup",
     }
     cleanup_bindings = indexed["package_cleanup"]["bindings"]
@@ -306,32 +331,35 @@ def _package(**over: Any) -> Any:
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        ({"preparation_job_id": "job-1"}, True),
-        ({"preparation_job_id": "job-1", "deletion_requested_at": "2026-01-01T00:00:00Z"}, False),
-        ({"preparation_job_id": "job-0", "processing_job_id": "job-1"}, False),
-        ({"processing_job_id": "job-1"}, False),
+        ({"preparation_job_id": "job-1"}, "preparation"),
+        ({"preparation_job_id": "job-1", "deletion_requested_at": "2026-01-01T00:00:00Z"}, None),
+        ({"preparation_job_id": "job-0", "processing_job_id": "job-1"}, "processing"),
+        ({"processing_job_id": "job-1"}, "processing"),
+        ({"processing_job_id": "job-1", "deletion_requested_at": "2026-01-01T00:00:00Z"}, None),
     ],
 )
-def test_preparation_delivery_routes_known_jobs(fields: dict[str, Any], expected: bool) -> None:
-    from src.functions.worker import preparation_delivery
+def test_delivery_route_names_the_orchestration_for_known_jobs(
+    fields: dict[str, Any], expected: str | None
+) -> None:
+    from src.functions.worker import delivery_route
 
-    assert preparation_delivery(_package(**fields), "job-1") is expected
+    assert delivery_route(_package(**fields), "job-1") == expected
 
 
 @pytest.mark.parametrize("fields", [{}, {"preparation_job_id": "job-0"}])
-def test_preparation_delivery_retries_when_the_pointer_is_not_visible(
+def test_delivery_route_retries_when_the_pointer_is_not_visible(
     fields: dict[str, Any],
 ) -> None:
-    from src.functions.worker import PreparationNotVisible, preparation_delivery
+    from src.functions.worker import JobNotVisible, delivery_route
 
-    with pytest.raises(PreparationNotVisible):
-        preparation_delivery(_package(**fields), "job-1")
+    with pytest.raises(JobNotVisible):
+        delivery_route(_package(**fields), "job-1")
 
 
 async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     from azure.cosmos.exceptions import CosmosResourceNotFoundError
 
-    from src.functions.worker import PreparationNotVisible
+    from src.functions.worker import JobNotVisible
 
     settings = Settings(managed_identity_client_id="synthetic-worker-client-id")
     monkeypatch.setattr("src.shared.config.get_settings", lambda: settings)
@@ -385,10 +413,15 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
         "preparation_orchestrator", "prep-1", {**IDS, "job_id": "prep-1"}
     )
 
-    for ignored_message in (message("proc-1"), message("prep-1", "gone-package")):
-        ignored = client()
-        await starter(ignored_message, ignored)
-        ignored.start_new.assert_not_awaited()
+    processing = client()
+    await starter(message("proc-1"), processing)
+    processing.start_new.assert_awaited_once_with(
+        "processing_orchestrator", "proc-1", {**IDS, "job_id": "proc-1"}
+    )
+
+    ignored = client()
+    await starter(message("prep-1", "gone-package"), ignored)
+    ignored.start_new.assert_not_awaited()
 
     stored["deleting"] = _package(
         id="deleting", preparation_job_id="prep-1", deletion_requested_at="2026-01-01T00:00:00Z"
@@ -399,7 +432,7 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
 
     stored["lagging"] = _package(id="lagging")  # pointer update not visible to this read yet
     lagging = client()
-    with pytest.raises(PreparationNotVisible):
+    with pytest.raises(JobNotVisible):
         await starter(message("prep-2", "lagging"), lagging)
     lagging.start_new.assert_not_awaited()
 

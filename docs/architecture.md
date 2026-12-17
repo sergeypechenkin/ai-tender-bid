@@ -1,6 +1,6 @@
 # Architecture: Tender Response Assistant (demo prototype)
 
-> **Implementation status:** this remains the target design. Foundations/shared contracts and Wave 2 infrastructure exist. The INF-04 worker slice adds an undeployed, synthetic hello host with a disabled queue starter, not the processing pipeline or web host. See [README](../README.md), [worker runbook](../infra/modules/worker/README.md) and [user guide](user-guide.md) for boundaries and acceptance status.
+> **Implementation status:** this remains the target design. Foundations/shared contracts and Wave 2 infrastructure exist. The INF-04 worker slice adds an undeployed host whose queue starter is disabled; it runs the ORC-03 preparation pipeline and the ORC-01 processing pipeline (`processing_orchestrator`: parse templates, index, summarise, extract, suggest, answer, write; replay-safe, per-step retries, token and cost accounting). Neither pipeline has been deployed or live-accepted, and cancel (ORC-04) is not yet honoured. See [README](../README.md), [worker runbook](../infra/modules/worker/README.md) and [user guide](user-guide.md) for boundaries and acceptance status.
 
 ## 1. Overview
 A user uploads a tender package and marks which files are templates/forms. Background functions analyse the package, fill the templates and Contractor forms, produce a summary and risk report, and keep the package searchable for a chat with citations. The web app only uploads, shows status, serves downloads and hosts the chat.
@@ -42,12 +42,9 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 - Workers never call the web app. Status flows through Cosmos DB.
 - Retry and cancel: see `.github/instructions/pipeline.instructions.md`. The web identity cannot update `Job` items, so Retry creates the next attempt as a new queued Job (carrying the recorded progress) and Cancel is recorded as `processing_cancel_requested_at` on the package; the pipeline (ORC-04) honours it and sets `cancel_requested`/`cancelled` on the Job.
 - Web app and functions scale independently; functions scale to zero.
-- The INF-04 worker scaffold is not this production flow: it is disabled by default
-  and runs one pure synthetic hello activity without Cosmos Job updates. Its
-  separate keyless host/deployment storage is not tender storage. The existing
+- The INF-04 worker scaffold is disabled by default. Its separate keyless host/deployment storage is not tender storage. The existing
   `package-jobs` and standard `package-jobs-poison` queues have separate worker
-  grants; no source-account-wide permission is required. Full idempotency,
-  production state transitions and cleanup remain ORC/retention work.
+  grants; no source-account-wide permission is required. The worker runs the preparation (ORC-03) and processing (ORC-01) orchestrations; processing steps, replay safety and its limits (cancellation, ORC-04) are described in the [worker runbook](../infra/modules/worker/README.md#processing-pipeline-orc-01).
 
 ## 4. Why code orchestration (Microsoft guidance)
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.

@@ -7,7 +7,10 @@ enables anything. Marked ``integration``, deselected by default and gated by ``W
     WEB03_API_SCOPE=api://<audience>/.default \
     pytest -m integration tests/integration/test_processing_live.py
 
-The Durable pipeline (ORC-01) does not exist yet, so the started Job stays ``queued``; this test
+The Durable pipeline (ORC-01) is not enabled where this test is run: it expects the started Job to
+stay ``queued`` (the worker's ``package_job_starter`` disabled, as in WEB-03 acceptance). With the
+pipeline enabled the Job may finish before the cancel request and the test fails by design; use
+``test_pipeline_live.py`` for that case. It
 checks the handoff, status, repeat-safety, cancel request, role lock, outputs and deletion, and the
 under-2-second target for non-transfer routes. It does not check processing results.
 """

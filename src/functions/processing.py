@@ -1,0 +1,813 @@
+"""Processing-job activity bodies (ORC-01): the Durable pipeline behind ``processing_orchestrator``.
+
+The orchestrator (``worker.processing_orchestration``) only coordinates and passes IDs and small
+usage summaries. Everything here runs in activities and follows four rules:
+
+* **Idempotent.** Each model-calling activity stores its result under a deterministic path and
+  returns that stored result when it already exists, so a replay or a duplicate delivery never
+  repeats a model call. Search entries are written by ``index_file`` with deterministic chunk ids;
+  output files have deterministic names and are overwritten, never added to.
+* **Job transitions only in sequential activities** (``start_processing``, ``record_step``,
+  ``complete_processing``, ``fail_processing``), so parallel fan-out activities never race on the
+  ``Job`` document. Token usage and cost are recomputed from the per-step records each time, so
+  a replayed record never double counts.
+* **Content-free.** Logs carry IDs, counts, durations, tokens and cost only. Activities raise a
+  fixed message and never chain the original exception, so document text cannot reach logs or the
+  Durable history.
+* **Stored state is package-scoped.** A retry (a new Job for the same package) finds the earlier
+  attempt's step records and artifacts and skips those steps; roles are locked once processing
+  starts, so the inputs cannot differ.
+
+Models are reached only through the injectable interfaces of the called modules.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Final, Literal, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from src.commercial.model import StructuredModel
+from src.commercial.summary import build_tender_summary
+from src.extraction.fields import (
+    FieldExtractor,
+    FieldGroup,
+    FieldKey,
+    build_groups,
+    docx_markers,
+    extract_group,
+    marker_value,
+    schema_keys,
+    xlsx_markers,
+)
+from src.functions.steps import SKIPPABLE, STEPS
+from src.ingestion.index import ChunkIndex, Embedder, IndexOutputs, index_file
+from src.response.answers import answer_form
+from src.response.deviations import docx_row_headers
+from src.shared.config import Settings
+from src.shared.safe_logging import get_logger
+from src.shared.schemas import (
+    DraftDeviation,
+    FieldSchema,
+    FieldValue,
+    FileRole,
+    Job,
+    JobError,
+    JobMessage,
+    JobStatus,
+    ManufacturerProfile,
+    PackageFile,
+    PreparedPackage,
+    TenderSummary,
+    TokenUsage,
+)
+from src.shared.usage import estimate_cost, merge_usage
+from src.suggestions.suggest import CatalogRetriever, suggest_fields
+from src.templates.docx_parser import DocxFormError, DocxFormParse, parse_docx_form
+from src.templates.xlsx_parser import ParsedXlsxTemplate, TemplateParseError, parse_xlsx_template
+from src.writers.docx_writer import write_docx_form
+from src.writers.summary_report import summary_report_bytes
+from src.writers.xlsx_writer import write_xlsx
+
+log = get_logger("processing")
+
+PROGRESS: Final = {
+    "template_parsing": 10,
+    "indexing": 25,
+    "summary": 40,
+    "field_extraction": 65,
+    "catalog_suggestions": 75,
+    "form_answering": 85,
+    "writing": 95,
+}
+STEP_LABELS: Final = {
+    "template_parsing": "template parsing",
+    "indexing": "search indexing",
+    "summary": "tender summary",
+    "field_extraction": "field extraction",
+    "catalog_suggestions": "catalog suggestions",
+    "form_answering": "form answering",
+    "writing": "output writing",
+}
+TERMINAL: Final = (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)
+
+# Output layout served by the web API: ``outputs/<kind>/<package_id>/<name>`` (see
+# ``webapp.models.OutputKind``; a test keeps these in step). XLSX quote templates become filled
+# templates, DOCX Contractor forms become draft answers.
+KIND_FILLED_TEMPLATE: Final = "filled_template"
+KIND_DRAFT_ANSWERS: Final = "draft_answers"
+KIND_SUMMARY_REPORT: Final = "summary_report"
+REPORT_NAME: Final = "Tender summary and risk report.docx"
+WORK_PREFIX: Final = "processing"
+
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
+_UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._() -]+")
+MAX_NAMED_FILES = 3
+
+
+class StepUsage(BaseModel):
+    """What an activity reports back to the orchestrator: tokens and time, never content."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    usage: list[TokenUsage] = Field(default_factory=list)
+    seconds: float = Field(default=0.0, ge=0)
+
+
+class StepRecord(StepUsage):
+    step: str
+
+
+class TemplateRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    groups: int = Field(ge=0)
+
+
+class Plan(BaseModel):
+    """IDs and counts the orchestrator needs; ``stop`` ends it without further work."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stop: bool = False
+    done: list[str] = Field(default_factory=list)
+    sources: list[str] = Field(default_factory=list)
+    templates: list[TemplateRef] = Field(default_factory=list)
+
+
+class GroupArtifact(StepUsage):
+    values: list[FieldValue]
+
+
+class SuggestionArtifact(StepUsage):
+    values: list[FieldValue]  # merged extraction values for the whole template
+    suggestions: list[FieldValue]
+
+
+class SummaryArtifact(StepUsage):
+    summary: TenderSummary
+    drafts: list[DraftDeviation]
+
+
+class AnswerArtifact(StepUsage):
+    values: list[FieldValue]
+
+
+class ProcessingStore(IndexOutputs, Protocol):
+    async def write(self, path: str, data: bytes) -> None: ...
+
+
+class ProcessingBackend(Protocol):
+    @property
+    def outputs(self) -> ProcessingStore: ...
+    @property
+    def index(self) -> ChunkIndex: ...
+    @property
+    def embedder(self) -> Embedder: ...
+    @property
+    def field_model(self) -> FieldExtractor: ...
+    @property
+    def suggestion_model(self) -> FieldExtractor: ...
+    @property
+    def structured_model(self) -> StructuredModel: ...
+    @property
+    def catalog(self) -> CatalogRetriever: ...
+
+    async def get_package(self, package_id: str) -> PreparedPackage: ...
+    async def get_job(self, message: JobMessage) -> Job: ...
+    async def save_job(self, job: Job) -> None: ...
+    async def read_prepared(self, package_id: str, file_id: str) -> bytes: ...
+    async def load_profile(self) -> ManufacturerProfile: ...
+
+
+# --- paths and names ------------------------------------------------------------------------
+
+
+def _check(*ids: str) -> None:
+    if not all(_ID.fullmatch(value) for value in ids):
+        raise ValueError("Unsafe identifier")
+
+
+def step_path(package_id: str, step: str) -> str:
+    _check(package_id)
+    return f"{WORK_PREFIX}/{package_id}/steps/{step}.json"
+
+
+def summary_path(package_id: str) -> str:
+    _check(package_id)
+    return f"{WORK_PREFIX}/{package_id}/summary.json"
+
+
+def _template_path(package_id: str, file_id: str, name: str) -> str:
+    _check(package_id, file_id)
+    return f"{WORK_PREFIX}/{package_id}/templates/{file_id}/{name}"
+
+
+def group_path(package_id: str, file_id: str, group_no: int) -> str:
+    return _template_path(package_id, file_id, f"groups/{group_no}.json")
+
+
+def suggestions_path(package_id: str, file_id: str) -> str:
+    return _template_path(package_id, file_id, "suggestions.json")
+
+
+def answers_path(package_id: str, file_id: str) -> str:
+    return _template_path(package_id, file_id, "answers.json")
+
+
+def template_kind(file: PackageFile) -> Literal["xlsx", "docx"] | None:
+    name = file.name.lower()
+    if name.endswith(".xlsx"):
+        return "xlsx"
+    if name.endswith(".docx"):
+        return "docx"
+    return None
+
+
+def _safe_stem(name: str) -> str:
+    base = re.split(r"[\\/]", name)[-1]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return _UNSAFE_NAME.sub("_", stem).strip(" ._")[:100] or "template"
+
+
+def output_names(files: Sequence[PackageFile]) -> dict[str, tuple[str, str]]:
+    """``file_id -> (kind, name)`` for every marked template; deterministic and collision-free."""
+    names: dict[str, tuple[str, str]] = {}
+    used: set[tuple[str, str]] = set()
+    for file in sorted((f for f in files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id):
+        kind = template_kind(file)
+        if kind is None:
+            raise ValueError("Unsupported template format")
+        folder = KIND_FILLED_TEMPLATE if kind == "xlsx" else KIND_DRAFT_ANSWERS
+        suffix = "filled" if kind == "xlsx" else "draft answers"
+        stem = _safe_stem(file.name)
+        name = f"{stem} - {suffix}.{kind}"
+        if (folder, name) in used:
+            name = f"{stem} - {suffix} ({file.id}).{kind}"
+        used.add((folder, name))
+        names[file.id] = (folder, name)
+    return names
+
+
+def _by_id(file: PackageFile) -> str:
+    return file.id
+
+
+def output_path(package_id: str, kind: str, name: str) -> str:
+    _check(package_id)
+    return f"{kind}/{package_id}/{name}"
+
+
+# --- helpers --------------------------------------------------------------------------------
+
+
+@contextmanager
+def _guard(step: str, message: JobMessage) -> Iterator[None]:
+    """Fixed, content-free failure: no original text in logs or Durable history."""
+    try:
+        yield
+    except Exception as exc:
+        log.error(
+            "processing.activity_failed",
+            package_id=message.package_id,
+            job_id=message.job_id,
+            step=step,
+            error_type=type(exc).__name__,
+        )
+        raise RuntimeError(f"Processing step {step} failed") from None
+
+
+async def _read[M: BaseModel](store: ProcessingStore, path: str, model: type[M]) -> M | None:
+    raw = await store.read(path)
+    return None if raw is None else model.model_validate_json(raw)
+
+
+async def _require[M: BaseModel](store: ProcessingStore, path: str, model: type[M]) -> M:
+    found = await _read(store, path, model)
+    if found is None:
+        raise ValueError("A required processing result is missing")
+    return found
+
+
+async def _write(store: ProcessingStore, path: str, model: BaseModel) -> None:
+    await store.write(path, model.model_dump_json().encode())
+
+
+def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
+    """Name the prompt in each entry so prompts sharing a deployment stay separate in the Job."""
+    return [
+        u.model_copy(update={"prompt_version": f"{prompt}:{u.prompt_version}"})
+        if u.prompt_version
+        else u
+        for u in usage
+    ]
+
+
+def _usage_of(artifact: StepUsage) -> StepUsage:
+    return StepUsage(usage=artifact.usage, seconds=artifact.seconds)
+
+
+async def _require_current(backend: ProcessingBackend, message: JobMessage) -> PreparedPackage:
+    package = await backend.get_package(message.package_id)
+    if package.processing_job_id != message.job_id:
+        raise ValueError("Processing job is no longer current")
+    return package
+
+
+def _sources(package: PreparedPackage) -> dict[str, PackageFile]:
+    return {f.id: f for f in package.files if f.role is FileRole.SOURCE and not f.duplicate_of}
+
+
+def _template_file(package: PreparedPackage, file_id: str) -> PackageFile:
+    file = next(
+        (f for f in package.files if f.id == file_id and f.role is FileRole.TEMPLATE_TO_FILL),
+        None,
+    )
+    if file is None:
+        raise ValueError("Template file not found")
+    return file
+
+
+# --- templates ------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LoadedTemplate:
+    kind: Literal["xlsx", "docx"]
+    data: bytes
+    schema: FieldSchema
+    markers: dict[FieldKey, str]
+    xlsx: ParsedXlsxTemplate | None = None
+    docx: DocxFormParse | None = None
+
+
+def parse_template(file: PackageFile, data: bytes) -> LoadedTemplate:
+    """Deterministic: the same bytes always give the same schema, markers and slots."""
+    kind = template_kind(file)
+    if kind == "xlsx":
+        parsed = parse_xlsx_template(data, file.id)
+        return LoadedTemplate(kind, data, parsed.schema, xlsx_markers(parsed, data), xlsx=parsed)
+    if kind == "docx":
+        form = parse_docx_form(data, file.id)
+        return LoadedTemplate(kind, data, form.schema, docx_markers(form), docx=form)
+    raise ValueError("Unsupported template format")
+
+
+async def _load_template(
+    backend: ProcessingBackend, package: PreparedPackage, file_id: str
+) -> LoadedTemplate:
+    file = _template_file(package, file_id)
+    return parse_template(file, await backend.read_prepared(package.id, file.id))
+
+
+def template_groups(template: LoadedTemplate) -> list[FieldGroup]:
+    """Field groups to extract; slots already holding a template VTA/VTC marker are not asked."""
+    wanted = set(schema_keys(template.schema))
+    return build_groups(template.schema, {key for key in template.markers if key in wanted})
+
+
+def merge_extraction(
+    template: LoadedTemplate, artifacts: Sequence[GroupArtifact]
+) -> list[FieldValue]:
+    """Group results plus kept template markers, one value per slot in schema order."""
+    wanted = schema_keys(template.schema)
+    produced = {(v.field_id, v.line_item_key): v for a in artifacts for v in a.values}
+    for key, text in template.markers.items():
+        if key in wanted:
+            produced[key] = marker_value(key, text)
+    return [produced[key] for key in wanted if key in produced]
+
+
+# --- job helpers ----------------------------------------------------------------------------
+
+
+async def _records(store: ProcessingStore, package_id: str) -> dict[str, StepRecord]:
+    found: dict[str, StepRecord] = {}
+    for step in STEPS:
+        record = await _read(store, step_path(package_id, step), StepRecord)
+        if record is not None:
+            found[step] = record
+    return found
+
+
+def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
+    """Recompute completed steps, timings, tokens and cost from the stored records."""
+    for step in STEPS:
+        record = records.get(step)
+        if record is not None:
+            if step not in job.completed_steps:
+                job.completed_steps.append(step)
+            job.timings[step] = record.seconds
+    job.token_usage = merge_usage(u for r in records.values() for u in r.usage)
+    job.cost_estimate = estimate_cost(job.token_usage, settings.model_prices)
+
+
+def _advance(job: Job, step: str) -> None:
+    if step not in job.completed_steps:
+        job.completed_steps.append(step)
+    job.status = JobStatus.RUNNING
+    job.progress_percent = max(job.progress_percent, PROGRESS[step])
+    job.current_step = next((s for s in STEPS if s not in job.completed_steps), None)
+
+
+async def _reject(backend: ProcessingBackend, job: Job, step: str, text: str) -> Plan:
+    job.status = JobStatus.FAILED
+    job.current_step = step
+    error = JobError(step=step, message=text)
+    if error not in job.errors:
+        job.errors.append(error)
+    await backend.save_job(job)
+    log.info("processing.rejected", job_id=job.job_id, package_id=job.package_id, step=step)
+    return Plan(stop=True)
+
+
+def _named(files: Sequence[PackageFile]) -> str:
+    shown = ", ".join(f"'{_safe_stem(f.name)}'" for f in files[:MAX_NAMED_FILES])
+    return shown + (
+        f" and {len(files) - MAX_NAMED_FILES} more" if len(files) > MAX_NAMED_FILES else ""
+    )
+
+
+# --- activities -----------------------------------------------------------------------------
+
+
+async def start_processing(
+    message: JobMessage, backend: ProcessingBackend, settings: Settings
+) -> Plan:
+    """Check the handoff, reject unusable templates, parse the others and mark the Job running."""
+    started = time.monotonic()
+    with _guard("template_parsing", message):
+        package = await backend.get_package(message.package_id)
+        job = await backend.get_job(message)
+        if (
+            job.status in TERMINAL
+            or package.processing_job_id != message.job_id
+            or package.deletion_requested_at is not None
+        ):
+            log.info(
+                "processing.start_skipped", package_id=message.package_id, job_id=message.job_id
+            )
+            return Plan(stop=True)
+        if package.preparation_status != "prepared":
+            return await _reject(
+                backend, job, "template_parsing", "Prepare the package before processing it."
+            )
+        templates = [f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL]
+        unsupported = [f for f in templates if template_kind(f) is None]
+        if unsupported:
+            return await _reject(
+                backend,
+                job,
+                "template_parsing",
+                f"Template {_named(unsupported)} cannot be filled: only XLSX and DOCX forms are "
+                "supported (PDF form filling is not available). Use it as a source document or "
+                "remove its template role, then retry.",
+            )
+        job.status, job.current_step = JobStatus.RUNNING, "template_parsing"
+        await backend.save_job(job)
+
+        refs: list[TemplateRef] = []
+        for file in sorted(templates, key=_by_id):
+            try:
+                template = parse_template(file, await backend.read_prepared(package.id, file.id))
+            except (TemplateParseError, DocxFormError):
+                return await _reject(
+                    backend,
+                    job,
+                    "template_parsing",
+                    f"Template {_named([file])} could not be read as a valid XLSX or DOCX form.",
+                )
+            refs.append(TemplateRef(id=file.id, groups=len(template_groups(template))))
+
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings)
+        job.timings["template_parsing"] = time.monotonic() - started
+        _advance(job, "template_parsing")
+        await backend.save_job(job)
+        log.info(
+            "processing.started",
+            package_id=package.id,
+            job_id=message.job_id,
+            count=len(templates),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        return Plan(
+            done=[step for step in SKIPPABLE if step in records],
+            sources=sorted(_sources(package)),
+            templates=refs,
+        )
+
+
+async def index_source(
+    message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """Index one source file into ``package-chunks``; idempotent by deterministic chunk ids."""
+    with _guard("indexing", message):
+        package = await _require_current(backend, message)
+        file = _sources(package).get(file_id)
+        if file is None:
+            raise ValueError("Source file not found")
+        outcome = await index_file(
+            package_id=package.id,
+            file=file,
+            outputs=backend.outputs,
+            embedder=backend.embedder,
+            index=backend.index,
+            settings=settings,
+        )
+        usage = (
+            [
+                TokenUsage(
+                    deployment=settings.embeddings_deployment,
+                    input_tokens=outcome.input_tokens,
+                    output_tokens=0,
+                )
+            ]
+            if outcome.input_tokens
+            else []
+        )
+        return StepUsage(usage=usage, seconds=outcome.duration_seconds)
+
+
+async def summarise(
+    message: JobMessage, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """Tender summary, risks and draft deviations for the whole package (one stored result)."""
+    with _guard("summary", message):
+        package = await _require_current(backend, message)
+        path = summary_path(package.id)
+        cached = await _read(backend.outputs, path, SummaryArtifact)
+        if cached is not None:
+            return _usage_of(cached)
+        started = time.monotonic()
+        analysis = await build_tender_summary(
+            package_id=package.id,
+            files=package.files,
+            index=backend.index,
+            embedder=backend.embedder,
+            outputs=backend.outputs,
+            model=backend.structured_model,
+            settings=settings,
+        )
+        artifact = SummaryArtifact(
+            summary=analysis.summary,
+            drafts=analysis.drafts,
+            usage=_labelled(analysis.token_usage, "tender_summary"),
+            seconds=time.monotonic() - started,
+        )
+        await _write(backend.outputs, path, artifact)
+        return _usage_of(artifact)
+
+
+async def extract_template_group(
+    message: JobMessage,
+    file_id: str,
+    group_no: int,
+    backend: ProcessingBackend,
+    settings: Settings,
+) -> StepUsage:
+    """Extract one field group of one template; the result is stored per group."""
+    with _guard("field_extraction", message):
+        package = await _require_current(backend, message)
+        path = group_path(package.id, file_id, group_no)
+        cached = await _read(backend.outputs, path, GroupArtifact)
+        if cached is not None:
+            return _usage_of(cached)
+        groups = template_groups(await _load_template(backend, package, file_id))
+        if not 0 <= group_no < len(groups):
+            raise ValueError("Unknown field group")
+        outcome = await extract_group(
+            groups[group_no],
+            package_id=package.id,
+            files=_sources(package),
+            index=backend.index,
+            embedder=backend.embedder,
+            model=backend.field_model,
+            settings=settings,
+        )
+        artifact = GroupArtifact(
+            values=outcome.values,
+            usage=_labelled(outcome.token_usage, "field_extraction"),
+            seconds=outcome.duration_seconds,
+        )
+        await _write(backend.outputs, path, artifact)
+        return _usage_of(artifact)
+
+
+async def suggest_template(
+    message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """Merge a template's extraction results and add catalog suggestions for its open fields."""
+    with _guard("catalog_suggestions", message):
+        package = await _require_current(backend, message)
+        path = suggestions_path(package.id, file_id)
+        cached = await _read(backend.outputs, path, SuggestionArtifact)
+        if cached is not None:
+            return _usage_of(cached)
+        template = await _load_template(backend, package, file_id)
+        groups = [
+            await _require(backend.outputs, group_path(package.id, file_id, n), GroupArtifact)
+            for n in range(len(template_groups(template)))
+        ]
+        values = merge_extraction(template, groups)
+        outcome = await suggest_fields(
+            template.schema,
+            values,
+            catalog=backend.catalog,
+            embedder=backend.embedder,
+            model=backend.suggestion_model,
+            settings=settings,
+        )
+        artifact = SuggestionArtifact(
+            values=values,
+            suggestions=outcome.suggestions,
+            usage=_labelled(outcome.token_usage, "catalog_suggestion"),
+            seconds=outcome.duration_seconds,
+        )
+        await _write(backend.outputs, path, artifact)
+        return _usage_of(artifact)
+
+
+async def answer_template(
+    message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """One sourced answer per slot of the Contractor's form (RSP-01)."""
+    with _guard("form_answering", message):
+        package = await _require_current(backend, message)
+        path = answers_path(package.id, file_id)
+        cached = await _read(backend.outputs, path, AnswerArtifact)
+        if cached is not None:
+            return _usage_of(cached)
+        started = time.monotonic()
+        template = await _load_template(backend, package, file_id)
+        extracted = await _require(
+            backend.outputs, suggestions_path(package.id, file_id), SuggestionArtifact
+        )
+        summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
+        result = await answer_form(
+            schema=template.schema,
+            values=extracted.values,
+            summary=summary.summary,
+            drafts=summary.drafts,
+            profile=await backend.load_profile(),
+            model=backend.structured_model,
+            settings=settings,
+            suggestions=extracted.suggestions,
+            row_headers=(
+                docx_row_headers(template.data, template.schema)
+                if template.kind == "docx"
+                else None
+            ),
+        )
+        artifact = AnswerArtifact(
+            values=result.values,
+            usage=_labelled(result.token_usage, "form_answering"),
+            seconds=time.monotonic() - started,
+        )
+        await _write(backend.outputs, path, artifact)
+        log.info(
+            "processing.form_answered",
+            package_id=package.id,
+            file_id=file_id,
+            count=len(result.values),
+        )
+        return _usage_of(artifact)
+
+
+async def write_template(
+    message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """Write the filled template in its original format; the output name is deterministic."""
+    with _guard("writing", message):
+        started = time.monotonic()
+        package = await _require_current(backend, message)
+        template = await _load_template(backend, package, file_id)
+        answers = await _require(backend.outputs, answers_path(package.id, file_id), AnswerArtifact)
+        if template.kind == "xlsx" and template.xlsx is not None:
+            content = write_xlsx(template.data, template.xlsx, answers.values).content
+        elif template.docx is not None:
+            content = write_docx_form(template.data, template.docx, answers.values).content
+        else:
+            raise ValueError("Unsupported template format")
+        kind, name = output_names(package.files)[file_id]
+        await backend.outputs.write(output_path(package.id, kind, name), content)
+        return StepUsage(seconds=time.monotonic() - started)
+
+
+async def write_report(
+    message: JobMessage, backend: ProcessingBackend, settings: Settings
+) -> StepUsage:
+    """Tender summary and risk report, including every template's open and conflicting fields."""
+    with _guard("writing", message):
+        started = time.monotonic()
+        package = await _require_current(backend, message)
+        summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
+        values: list[FieldValue] = []
+        labels: dict[str, str] = {}
+        for number, file in enumerate(
+            sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1
+        ):
+            template = await _load_template(backend, package, file.id)
+            answers = await _require(
+                backend.outputs, answers_path(package.id, file.id), AnswerArtifact
+            )
+            # Field ids are only unique within one template, so qualify them for the shared report.
+            for field in template.schema.fields:
+                labels[f"t{number}:{field.field_id}"] = f"{_safe_stem(file.name)}: {field.label}"
+            values.extend(
+                v.model_copy(update={"field_id": f"t{number}:{v.field_id}"}) for v in answers.values
+            )
+        content = summary_report_bytes(summary.summary, values, labels)
+        await backend.outputs.write(
+            output_path(package.id, KIND_SUMMARY_REPORT, REPORT_NAME), content
+        )
+        return StepUsage(seconds=time.monotonic() - started)
+
+
+async def record_step(
+    message: JobMessage,
+    step: str,
+    results: Sequence[StepUsage],
+    backend: ProcessingBackend,
+    settings: Settings,
+) -> None:
+    """Fan-in: store the step's usage, then update the Job from all stored records."""
+    with _guard("record", message):
+        if step not in STEPS:
+            raise ValueError("Unknown processing step")
+        package = await _require_current(backend, message)
+        record = StepRecord(
+            step=step,
+            usage=merge_usage(u for r in results for u in r.usage),
+            seconds=sum(r.seconds for r in results),
+        )
+        await _write(backend.outputs, step_path(package.id, step), record)
+        job = await backend.get_job(message)
+        if job.status in TERMINAL:
+            return
+        _sync(job, await _records(backend.outputs, package.id), settings)
+        _advance(job, step)
+        await backend.save_job(job)
+        log.info(
+            "processing.step_done",
+            package_id=package.id,
+            job_id=message.job_id,
+            step=step,
+            count=len(results),
+            duration_ms=int(record.seconds * 1000),
+            input_tokens=sum(u.input_tokens for u in record.usage),
+            output_tokens=sum(u.output_tokens for u in record.usage),
+        )
+
+
+async def complete_processing(
+    message: JobMessage, backend: ProcessingBackend, settings: Settings
+) -> None:
+    """Mark the Job succeeded once every step is recorded; safe to repeat."""
+    with _guard("complete", message):
+        package = await _require_current(backend, message)
+        job = await backend.get_job(message)
+        if job.status in TERMINAL:
+            return
+        _sync(job, await _records(backend.outputs, package.id), settings)
+        if any(step not in job.completed_steps for step in STEPS):
+            raise ValueError("Processing steps are incomplete")
+        job.status, job.progress_percent, job.current_step = JobStatus.SUCCEEDED, 100, None
+        await backend.save_job(job)
+        log.info(
+            "processing.succeeded",
+            package_id=package.id,
+            job_id=message.job_id,
+            cost_estimate=job.cost_estimate,
+            input_tokens=sum(u.input_tokens for u in job.token_usage),
+            output_tokens=sum(u.output_tokens for u in job.token_usage),
+        )
+
+
+async def fail_processing(
+    message: JobMessage, step: str, backend: ProcessingBackend, settings: Settings
+) -> None:
+    """Mark the Job failed with a readable reason; a finished Job is left as it is."""
+    job = await backend.get_job(message)
+    if job.status in TERMINAL:
+        return
+    known = step if step in STEPS else "processing"
+    error = JobError(
+        step=known,
+        message=(
+            f"Processing could not complete at the {STEP_LABELS.get(step, 'processing')} step. "
+            "Check the uploaded files and retry."
+        ),
+    )
+    if error not in job.errors:
+        job.errors.append(error)
+    job.status = JobStatus.FAILED
+    _sync(job, await _records(backend.outputs, message.package_id), settings)
+    await backend.save_job(job)
+    log.error("processing.failed", package_id=message.package_id, job_id=message.job_id, step=known)

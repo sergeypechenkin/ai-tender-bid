@@ -1,0 +1,42 @@
+"""Managed-identity service adapters for the processing activities (ORC-01)."""
+
+from __future__ import annotations
+
+from src.commercial.model import FoundryStructuredModel
+from src.extraction.fields import FoundryFieldExtractor
+from src.functions.preparation_backends import PreparationBackends
+from src.ingestion.index import AzureIndexOutputs, AzureSearchChunkIndex, FoundryEmbedder
+from src.shared import clients
+from src.shared.profile import load_profile
+from src.shared.schemas import ManufacturerProfile
+from src.suggestions.suggest import AzureCatalogRetriever, SuggestionResult
+
+
+class ProcessingBackends(PreparationBackends):
+    """Preparation's Cosmos/Blob access plus Search, the Foundry models and the profile."""
+
+    async def initialize_processing(self) -> None:
+        """Call after ``initialize_storage``; every client uses the worker's managed identity."""
+        s = self.settings
+        self.outputs = AzureIndexOutputs(self.blobs.get_container_client(s.outputs_container))
+        search = await self.stack.enter_async_context(clients.search_client(s, self.credential))
+        catalog = await self.stack.enter_async_context(
+            clients.search_client(s, self.credential, s.catalog_search_index)
+        )
+        project = await self.stack.enter_async_context(
+            clients.foundry_project_client(s, self.credential)
+        )
+        assert s.foundry_project_endpoint is not None  # the client factory has required it
+        self.index = AzureSearchChunkIndex(search)
+        self.catalog = AzureCatalogRetriever(catalog)
+        self.embedder = FoundryEmbedder(
+            project, s.embeddings_deployment, s.foundry_project_endpoint
+        )
+        self.field_model = FoundryFieldExtractor(project, s.reasoning_deployment)
+        self.suggestion_model = FoundryFieldExtractor(
+            project, s.reasoning_deployment, SuggestionResult
+        )
+        self.structured_model = FoundryStructuredModel(project, s.reasoning_deployment)
+
+    async def load_profile(self) -> ManufacturerProfile:
+        return await load_profile(self.settings, self.blobs)

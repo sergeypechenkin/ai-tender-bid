@@ -23,7 +23,7 @@ export function createApi(config: AppConfig, session: Session): Api {
   const real = livePendingApi(session.getToken);
   if (!config.mockPending) return { ...core, ...real };
   // The job, output, deletion and source-content routes are real, but the Durable pipeline
-  // (ORC-01) that runs a job and indexes the package is not implemented. While it is missing,
+  // (ORC-01) that runs a job and indexes the package is not deployed yet. Until it is,
   // the run itself, its outputs and the chat that needs its index (with its citations) are
   // simulated. Everything else, including package deletion, always uses the real backend.
   const simulated = mockPendingApi(window.localStorage, Date.now, (id) => core.getPackage(id));

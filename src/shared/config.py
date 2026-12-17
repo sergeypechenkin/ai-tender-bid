@@ -49,6 +49,17 @@ class Settings(BaseSettings):
     classifier_deployment: str = "classifier"
     embeddings_deployment: str = "embeddings"
 
+    # Estimated Data Zone Standard list prices in USD per 1M tokens (input, output), by deployment
+    # name. They only feed the Job's `cost_estimate`; a deployment without a price makes the
+    # estimate unknown (None) instead of guessing. Override with TRA_MODEL_PRICES (JSON).
+    model_prices: dict[str, tuple[float, float]] = Field(
+        default_factory=lambda: {
+            "reasoning": (2.75, 16.5),
+            "classifier": (0.825, 4.95),
+            "embeddings": (0.022, 0.0),
+        }
+    )
+
     # Blob containers, queue, Cosmos and search names.
     packages_container: str = "packages"
     outputs_container: str = "outputs"

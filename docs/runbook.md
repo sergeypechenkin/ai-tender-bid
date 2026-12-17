@@ -170,7 +170,7 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
   ID-only hello, duplicate/invalid messages, service failure propagation,
   keyless identity/network wiring and symmetric worker-only delegation. They
   do not prove a running Functions host or live Azure acceptance.
-- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned** Available live checks (human-run, synthetic data only, never in CI): `tests/integration/test_summary_live.py` (`SUMMARY_LIVE=1`, COM-01: reasoning deployment returns sourced, quote-verified summary items; needs Entra access to the Foundry project and `TRA_FOUNDRY_PROJECT_ENDPOINT`).
+- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned** Available live checks (human-run, synthetic data only, never in CI): `tests/integration/test_pipeline_live.py` (`ORC01_LIVE=1`, ORC-01: end-to-end processing run through the deployed dev API; see the [worker runbook](../infra/modules/worker/README.md#runnable-orc-01-acceptance)), `tests/integration/test_summary_live.py` (`SUMMARY_LIVE=1`, COM-01: reasoning deployment returns sourced, quote-verified summary items; needs Entra access to the Foundry project and `TRA_FOUNDRY_PROJECT_ENDPOINT`).
 - **Private smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 
 ## 5. Manufacturer profile (future, out of band)
@@ -196,8 +196,8 @@ Current issue follow-up status for #5/#10 is tracked in the [Foundry module runb
 - `Microsoft.DefaultV2` was observed on all three deployments in control-plane metadata.
 - This is partial evidence only: managed-identity smoke execution has not been run, and embeddings-policy behavior remains explicitly `UNVERIFIED`.
 
-## 8. Cost visibility (Planned [ORC-01], [WEB-02], [INF-03])
-- Per package: token usage and cost estimate stored in the `Job` record and shown in the UI.
+## 8. Cost visibility (ORC-01 records it; [WEB-02], [INF-03] planned)
+- Per package: the processing `Job` records token usage per deployment and prompt (`field_extraction:1`, `tender_summary:1`, ...) and a `cost_estimate` in USD. The estimate uses `model_prices` in `src/shared/config.py` (estimated Data Zone Standard list prices per 1M tokens, by deployment name; override with `TRA_MODEL_PRICES` as JSON). A deployment without a price makes the estimate unknown (`null`) instead of guessing; prices are not a billing ledger and calls interrupted before their result was stored are not counted.
 - Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.
 - Logs contain IDs, counts, durations, tokens and cost only, never content.
 

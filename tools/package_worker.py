@@ -7,6 +7,26 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
+# The chat prompt belongs to the web app; the worker ships only the pipeline prompts.
+WORKER_PROMPTS = (
+    "page_transcription.md",
+    "field_extraction.md",
+    "catalog_suggestion.md",
+    "tender_extraction.md",
+    "tender_risks.md",
+    "form_answering.md",
+)
+WORKER_PACKAGES = (
+    "functions",
+    "shared",
+    "ingestion",
+    "templates",
+    "extraction",
+    "suggestions",
+    "commercial",
+    "response",
+    "writers",
+)
 
 
 def build_package(destination: Path) -> None:
@@ -18,12 +38,13 @@ def build_package(destination: Path) -> None:
     files[ROOT / "pyproject.toml"] = "pyproject.toml"
     files[ROOT / "infra" / "modules" / "worker" / "LICENSE.txt"] = "THIRD_PARTY_NOTICES.txt"
     files[ROOT / "src" / "__init__.py"] = "src/__init__.py"
-    for package in ("functions", "shared", "ingestion"):
+    for package in WORKER_PACKAGES:
         for path in sorted((ROOT / "src" / package).glob("*.py")):
             if path.name == "function_app.py":
                 continue
             files[path] = path.relative_to(ROOT).as_posix()
-    files[ROOT / "src" / "prompts" / "page_transcription.md"] = "src/prompts/page_transcription.md"
+    for prompt in WORKER_PROMPTS:
+        files[ROOT / "src" / "prompts" / prompt] = f"src/prompts/{prompt}"
     with ZipFile(destination, "w", compression=ZIP_DEFLATED) as archive:
         for path, name in files.items():
             archive.write(path, name)

@@ -47,14 +47,13 @@ id and leaves a visible `queued` Job; the UI offers "Re-send to queue", which ca
 `queued` job. A package that points at a missing Job (crash between the first two steps) reads as
 "not started" and Start completes it. Retry creates the next Job before moving the package pointer;
 a Job that is never claimed is inert (nothing is enqueued) and is removed with the package.
-The worker's queue starter (`preparation_delivery` in `src/functions/worker.py`) starts preparation
-only when the package's `preparation_job_id` is the message's job; a deleting package or a message
-for the package's `processing_job_id` is acknowledged and dropped, because there is no consumer for
-processing jobs until ORC-01. Any other mismatch may be a preparation delivery read before the API's
-pointer update became visible (Cosmos Session consistency), so the function fails and the queue
-retries it (ending in the poison queue) instead of losing it. A dropped processing delivery is
-recoverable: the Job stays `queued` and "Re-send to queue" (or a repeated Start) sends it again once
-a consumer exists. A Job created just as deletion completes can
+The worker's queue starter (`delivery_route` in `src/functions/worker.py`) starts `preparation_orchestrator`
+when the package's `preparation_job_id` is the message's job and `processing_orchestrator` when its
+`processing_job_id` is; a deleting package is acknowledged and dropped. Any other mismatch may be a
+delivery read before the API's pointer update became visible (Cosmos Session consistency), so the
+function fails and the queue retries it (ending in the poison queue) instead of losing it. A Job
+that was never started stays `queued` and "Re-send to queue" (or a repeated Start) sends it again.
+A Job created just as deletion completes can
 be left behind; it is inert (its message is skipped for a missing package) and Cosmos TTL removes it.
 
 ## Infrastructure grants (in IaC, not yet deployed)
@@ -74,15 +73,17 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   when the background run is started by hand.
 
 ## Known limitations (WEB-03)
-- **No pipeline yet.** The Durable pipeline (ORC-01, #37) and retry/cancel internals (ORC-04, #39)
-  are not implemented. These routes work against the Job record only: a started Job stays `queued`
-  (the worker's starter acknowledges and drops processing messages; re-send once ORC-01 exists), and nothing writes outputs, so
-  `outputs` is empty until a pipeline run succeeds.
-- **Retry** creates a new Job carrying the old Job's recorded progress; ORC-01/ORC-04 must skip the
-  steps in `completed_steps` and clean partial outputs.
-- **Cancel** is a recorded request (`processing_cancel_requested_at` on the package). Until the
-  pipeline reads it, the Job does not become `cancelled`; a queued job that was cancelled would still
-  be started. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
+- **Pipeline implemented, not deployed.** The Durable pipeline (ORC-01, #37) writes outputs and
+  advances the Job once the worker's starter is enabled (see the
+  [worker runbook](../../infra/modules/worker/README.md#processing-pipeline-orc-01)); until then a
+  started Job stays `queued` and `outputs` is empty. Retry/cancel internals (ORC-04, #39) are not
+  implemented.
+- **Retry** creates a new Job carrying the old Job's recorded progress; the pipeline skips steps it
+  finds recorded for the package, and rewrites outputs under the same names. Cleaning partial
+  outputs belongs to ORC-04.
+- **Cancel** is a recorded request (`processing_cancel_requested_at` on the package). The ORC-01
+  pipeline does not read it, so the Job does not become `cancelled` and a cancelled run still
+  finishes. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
 - The 2-second target is covered by an offline test against in-memory ports; the human-run check
   below measures it against a deployed API.
 - The live check pools timings of three GET routes into one p95 (a smoke check, not a per-route
