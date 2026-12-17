@@ -170,7 +170,7 @@ the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
   ID-only hello, duplicate/invalid messages, service failure propagation,
   keyless identity/network wiring and symmetric worker-only delegation. They
   do not prove a running Functions host or live Azure acceptance.
-- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned** Available live checks (human-run, synthetic data only, never in CI): `tests/integration/test_summary_live.py` (`SUMMARY_LIVE=1`, COM-01: reasoning deployment returns sourced, quote-verified summary items; needs Entra access to the Foundry project and `TRA_FOUNDRY_PROJECT_ENDPOINT`).
+- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned** Available live checks (human-run, synthetic data only, never in CI): `tests/integration/test_summary_live.py` (`SUMMARY_LIVE=1`, COM-01: reasoning deployment returns sourced, quote-verified summary items; needs Entra access to the Foundry project and `TRA_FOUNDRY_PROJECT_ENDPOINT`). The EVL-01 offline evaluation runs in CI (`pytest tests/eval`); its human-run live counterpart is `python -m tests.eval.live` (see [evaluation.md](evaluation.md)).
 - **Private smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
 
 ## 5. Manufacturer profile (future, out of band)
