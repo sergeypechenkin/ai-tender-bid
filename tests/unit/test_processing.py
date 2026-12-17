@@ -491,6 +491,36 @@ async def test_profile_answers_come_from_the_profile_only_when_the_model_points_
     assert contact.status is Status.NOT_SPECIFIED  # never filled without a pointer
 
 
+async def test_rejected_findings_surface_as_codes_on_the_job_the_sheet_and_the_report(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    # The scanned page is about PSV-103 only: crediting its fluid to PSV-101 must be refused.
+    world.answers[("fluid", "PSV-101")] = [
+        ("extracted", "Saturated steam", None, "Fluid: Saturated steam")
+    ]
+    run = await world_run(world)
+
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    issue = next(i for i in world.job.issues if i.code == "findings_rejected")
+    assert "field extraction" in issue.message.lower() and "item_not_named: 1" in issue.message
+    assert "Saturated steam" not in issue.message and "Fluid:" not in issue.message
+    records = [b.decode() for p, b in world.outputs.blobs.items() if p.startswith("processing/")]
+    assert any('"item_not_named":1' in r.replace(" ", "") for r in records)
+
+    filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))
+    sheet = load_workbook(io.BytesIO(world.outputs.blobs[filled]))["Sources & Issues"]
+    rows = [r for r in sheet.iter_rows(values_only=True) if r and r[2] == "PSV-101"]
+    assert [r[-1] for r in rows if r[1] == "Fluid"] == ["Dropped finding(s): item_not_named"]
+    fluid_103 = next(
+        r for r in sheet.iter_rows(values_only=True) if r and r[1] == "Fluid" and r[2] == "PSV-103"
+    )
+    assert fluid_103[3] == "extracted" and fluid_103[10] == "Fluid: Saturated steam"
+
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    assert issue.message in " ".join(p.text for p in report.paragraphs)
+
+
 async def test_content_filter_rejection_excludes_the_passage_and_the_job_still_succeeds(
     world_run: Callable[..., Any], caplog: pytest.LogCaptureFixture
 ) -> None:

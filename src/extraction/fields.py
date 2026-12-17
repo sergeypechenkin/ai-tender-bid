@@ -23,6 +23,7 @@ import io
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -34,7 +35,13 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
-from src.extraction.quotes import is_number, quote_in_text, record_mentions, value_in_quote
+from src.extraction.quotes import (
+    is_number,
+    quote_in_text,
+    record_mentions,
+    scope_mentions_only,
+    value_in_quote,
+)
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -46,6 +53,7 @@ from src.shared.schemas import (
     FieldValue,
     LineItem,
     PackageFile,
+    RejectionReason,
     Status,
     TokenUsage,
 )
@@ -208,6 +216,9 @@ class FieldGroup:
     section_id: str | None
     fields: tuple[FieldDef, ...]
     line_item: LineItem | None = None
+    # Source identifiers of every line item of the template: heading-scoped evidence needs to
+    # know which other items a page or section must not name.
+    peers: tuple[str, ...] = ()
 
     def key(self, field_def: FieldDef) -> FieldKey:
         return (field_def.field_id, self.line_item.key if self.line_item else None)
@@ -220,6 +231,7 @@ class ContextChunk:
     content: str
     page: int | None = None
     locator: str | None = None
+    section: str | None = None
 
 
 @dataclass
@@ -238,6 +250,11 @@ class FieldExtractionOutcome:
         self.ignored_results += other.ignored_results
         self.excluded.extend(p for p in other.excluded if p not in self.excluded)
         self.duration_seconds += other.duration_seconds
+
+    def rejection_counts(self) -> dict[str, int]:
+        """Dropped findings per reason code."""
+        counts = Counter(r.value for v in self.values for r in v.rejected_reasons)
+        return dict(sorted(counts.items()))
 
 
 def schema_keys(schema: FieldSchema) -> list[FieldKey]:
@@ -261,13 +278,14 @@ def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[F
     ordered += [s for s in by_section if s not in section_order]
 
     groups: list[FieldGroup] = []
+    peers = tuple(source_identifier(i.key) for i in schema.line_items)
 
     def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
         key = item.key if item else None
         wanted = [f for f in fields if (f.field_id, key) not in skip]
         for start in range(0, len(wanted), MAX_FIELDS_PER_CALL):
             batch = tuple(wanted[start : start + MAX_FIELDS_PER_CALL])
-            groups.append(FieldGroup(section, batch, item))
+            groups.append(FieldGroup(section, batch, item, peers))
 
     for section in ordered:
         fields = by_section[section]
@@ -349,7 +367,9 @@ async def retrieve_context(
                 hits.append(hit)
 
     chunks = [
-        ContextChunk(f"C{i}", h["file_id"], h["content"], h.get("page"), h.get("locator"))
+        ContextChunk(
+            f"C{i}", h["file_id"], h["content"], h.get("page"), h.get("locator"), h.get("section")
+        )
         for i, h in enumerate(hits, 1)
     ]
     return chunks, tokens
@@ -445,22 +465,66 @@ def grounded_value(
     return (value, None) if value_in_quote(value, quote) else None
 
 
+def grounding_failure(
+    field_def: FieldDef, raw_value: str | None, raw_unit: str | None, quote: str
+) -> RejectionReason:
+    """Why ``grounded_value`` found no value in the quote (a reason code, never text)."""
+    value = (raw_value or "").strip()
+    if value and _is_choice(field_def):
+        if re.search(r"\bthe\s+manufacturer\b", field_def.label, re.IGNORECASE) or (
+            value.casefold() in ("yes", "no")
+        ):
+            return RejectionReason.TYPE_MISMATCH
+    elif value and is_number(value):
+        unit = (raw_unit or "").strip() or field_def.unit_hint
+        if unit and value_in_quote(value, quote):
+            return RejectionReason.UNIT_MISMATCH
+    return RejectionReason.VALUE_NOT_IN_QUOTE
+
+
+def _names_item(chunk: ContextChunk, quote: str, key: FieldKey, peers: Collection[str]) -> bool:
+    """The quote's own record names the line item, or the chunk's heading scope is that item's.
+
+    Heading-scoped attribution (a page or section titled with the item, values on their own
+    lines) needs the schema's other items so it can refuse a scope that names more than one.
+    """
+    assert key[1] is not None
+    name = source_identifier(key[1])
+    if record_mentions(quote, chunk.content, name):
+        return True
+    # The tag must be a real item reference (a generated key such as "1" is not) and identify
+    # exactly one item of the template; otherwise a heading cannot tell the items apart.
+    if len(name) < 2 or not any(ch.isalpha() for ch in name):
+        return False
+    folded = [p.casefold() for p in peers]
+    if folded.count(name.casefold()) != 1:
+        return False  # unknown schema, or the same tag used by several items
+    others = [p for p in peers if p.casefold() != name.casefold()]
+    # A section heading counts only for sources that carry it from extraction (DOCX, XLSX). On
+    # paginated text it is inferred while chunking, where a split table row can lose its tag
+    # and pipes yet still inherit the heading, so there only the chunk's own text can name it.
+    heading = chunk.section if chunk.page is None else None
+    return scope_mentions_only(quote, chunk.content, name, others, heading)
+
+
 def _verify(
     finding: Finding,
     field_def: FieldDef,
     key: FieldKey,
     chunks: Mapping[str, ContextChunk],
     files: Mapping[str, PackageFile],
-) -> _Verified | None:
+    peers: Collection[str] = (),
+) -> _Verified | RejectionReason:
     chunk = chunks.get(finding.source_ref)
     if chunk is None or (chunk.page is None and not chunk.locator):
-        return None
+        return RejectionReason.SOURCE_UNKNOWN
     if not quote_in_text(finding.quote, chunk.content):
-        return None
+        return RejectionReason.QUOTE_NOT_IN_SOURCE
     quote = finding.quote.strip()
-    # A value for one line item must come from a sentence or row that names that item.
-    if key[1] is not None and not record_mentions(quote, chunk.content, source_identifier(key[1])):
-        return None
+    # A value for one line item must come from a sentence or row that names that item, or from
+    # text under a heading that names only that item.
+    if key[1] is not None and not _names_item(chunk, quote, key, peers):
+        return RejectionReason.ITEM_NOT_NAMED
     file = files[chunk.file_id]
     outcome = finding.outcome
     if outcome == "extracted" and is_commitment(field_def):
@@ -468,19 +532,25 @@ def _verify(
     if outcome == "extracted":
         grounded = grounded_value(field_def, finding.value, finding.unit, quote)
         if grounded is None:
-            return None
+            return grounding_failure(field_def, finding.value, finding.unit, quote)
         return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])
     if outcome in ("vta", "vtc"):
         if not _MARKER_EVIDENCE[outcome].search(quote):
-            return None
+            return RejectionReason.MARKER_NOT_IN_QUOTE
         return _Verified(finding, chunk, file, outcome, None, None, outcome.upper())
     # The requirement itself is what sources are compared on; the Manufacturer's answer is unset.
     return _Verified(finding, chunk, file, outcome, None, None, quote)
 
 
-def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
+def _not_specified(
+    key: FieldKey, notes: str | None = None, reasons: Sequence[RejectionReason] = ()
+) -> FieldValue:
     return FieldValue(
-        field_id=key[0], line_item_key=key[1], status=Status.NOT_SPECIFIED, notes=notes
+        field_id=key[0],
+        line_item_key=key[1],
+        status=Status.NOT_SPECIFIED,
+        notes=notes,
+        rejected_reasons=list(reasons),
     )
 
 
@@ -507,17 +577,29 @@ def decide(
     findings: Sequence[Finding],
     chunks: Mapping[str, ContextChunk],
     files: Mapping[str, PackageFile],
+    peers: Collection[str] = (),
 ) -> tuple[FieldValue, int]:
-    """The final value for one field and line item, and how many findings were rejected."""
-    verified = [v for f in findings if (v := _verify(f, field_def, key, chunks, files)) is not None]
-    rejected = len(findings) - len(verified)
-    note = f"{rejected} proposed finding(s) dropped: quote not verified." if rejected else None
+    """The final value for one field and line item, and how many findings were rejected.
+
+    ``peers`` are the source identifiers of all the template's line items (``FieldGroup.peers``);
+    without them only a record that names the item itself can be attributed to it.
+    """
+    checked = [_verify(f, field_def, key, chunks, files, peers) for f in findings]
+    verified = [c for c in checked if isinstance(c, _Verified)]
+    reasons = [c for c in checked if isinstance(c, RejectionReason)]
+    rejected = len(reasons)
+    note = (
+        f"{rejected} proposed finding(s) dropped: not verified ({', '.join(reasons)})."
+        if rejected
+        else None
+    )
     if not verified:
-        return _not_specified(key, note), rejected
+        return _not_specified(key, note, reasons), rejected
 
     conflicts = detect_conflicts([_observation(field_def, key, v) for v in verified])
     if conflicts:
-        return to_field_value(conflicts[0]), rejected
+        conflict = to_field_value(conflicts[0])
+        return conflict.model_copy(update={"rejected_reasons": reasons}), rejected
 
     # Same value everywhere: cite the latest revision (by label); no value is being chosen.
     first = max(verified, key=lambda v: (len(v.file.revision or ""), v.file.revision or ""))
@@ -541,6 +623,7 @@ def decide(
             quote=first.finding.quote.strip(),
             quote_verified=True,
             notes=" ".join(notes) or None,
+            rejected_reasons=reasons,
         ),
         rejected,
     )
@@ -657,7 +740,7 @@ async def extract_group(
 
     by_ref = {c.ref: c for c in chunks if c.ref not in excluded}
     for f in group.fields:
-        value, rejected = decide(f, group.key(f), findings[f.field_id], by_ref, files)
+        value, rejected = decide(f, group.key(f), findings[f.field_id], by_ref, files, group.peers)
         if excluded and value.status is Status.NOT_SPECIFIED:
             value = value.model_copy(
                 update={"notes": " ".join(n for n in (value.notes, EXCLUDED_NOTE) if n)}

@@ -508,6 +508,11 @@ def _append_appendix(
         for i in result.issues
     ]
     issues += [[s.location, s.label, f"row skipped by parser: {s.reason}"] for s in parse.skipped]
+    issues += [
+        [fd.location, fd.label, dropped]
+        for fid, fd in fields.items()
+        if (v := values.get(fid)) is not None and (dropped := v.rejection_issue())
+    ]
     if issues:
         _table(doc, ["Location", "Field", "Issue"], issues)
     else:

@@ -226,6 +226,23 @@ def test_sources_sheet_lists_every_value_with_legend() -> None:
     assert by_loc["Quote!B11"]["Written to cell"] == "no"
 
 
+def test_dropped_finding_reason_codes_fill_the_issue_column() -> None:
+    template, parsed = _template()
+    dropped = FieldValue(
+        field_id=_fid(parsed, "Fluid"),
+        line_item_key="PSV-2",
+        status=Status.NOT_SPECIFIED,
+        notes="2 proposed finding(s) dropped: not verified (item_not_named, unit_mismatch).",
+        rejected_reasons=["item_not_named", "unit_mismatch"],  # type: ignore[list-item]
+    )
+    ws = load_workbook(io.BytesIO(write_xlsx(template, parsed, [dropped]).content))[SOURCES_SHEET]
+    header = next(r for r in range(1, 20) if ws.cell(r, 1).value == "Location")
+    issue_col = next(c for c in range(1, 20) if ws.cell(header, c).value == "Issue")
+    assert ws.cell(header + 1, issue_col).value == (
+        "Dropped finding(s): item_not_named, unit_mismatch"
+    )
+
+
 def test_refused_cells_stay_completely_unchanged() -> None:
     template, parsed = _template()
     orifice = _fid(parsed, "Orifice")

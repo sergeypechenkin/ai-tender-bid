@@ -38,6 +38,7 @@ from src.shared.schemas import (
     FieldValue,
     LineItem,
     PackageFile,
+    RejectionReason,
     Section,
     Status,
 )
@@ -774,6 +775,222 @@ def test_a_line_item_value_must_come_from_a_row_that_names_the_item() -> None:
     general = {"C1": ContextChunk("C1", "fb", "All valves: 12 barg", locator="paragraph 1")}
     unnamed, _ = decide(pressure, ("p", "V1"), [finding("C1", "12 barg", "12")], general, FILES)
     assert unnamed.status is Status.NOT_SPECIFIED
+
+
+ITEM_FLUID = FieldDef(field_id="fluid", label="Fluid", location="T!9", per_line_item=True)
+PEERS = ("V1", "V2")
+OCR_PAGE = "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nOperating temperature: 180 C"
+
+
+def _fluid(
+    key_item: str,
+    text: str,
+    quote: str = "Fluid: Saturated steam",
+    peers: tuple[str, ...] = PEERS,
+    section: str | None = None,
+) -> tuple[FieldValue, int]:
+    chunk = (
+        ContextChunk("C1", "fb", text, locator="paragraph 5", section=section)
+        if section
+        else ContextChunk("C1", "fb", text, page=1)
+    )
+    chunks = {"C1": chunk}
+    found = [finding("C1", quote, "Saturated steam")]
+    return decide(ITEM_FLUID, ("fluid", key_item), found, chunks, FILES, peers)
+
+
+def test_ocr_shaped_page_titled_with_the_item_is_attributed_to_it() -> None:
+    value, rejected = _fluid("V1", OCR_PAGE)
+    assert rejected == 0 and value.rejected_reasons == []
+    assert (value.status, value.value, value.page) == (Status.EXTRACTED, "Saturated steam", 1)
+    assert value.quote == "Fluid: Saturated steam" and value.quote_verified
+
+
+def test_heading_scope_never_credits_another_item_or_an_unknown_schema() -> None:
+    other, rejected = _fluid("V2", OCR_PAGE)  # the page is about V1 only
+    assert other.status is Status.NOT_SPECIFIED and rejected == 1
+    assert other.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+    unknown, rejected = _fluid("V1", OCR_PAGE, peers=())  # no schema: no way to rule others out
+    assert unknown.status is Status.NOT_SPECIFIED and rejected == 1
+    elsewhere, _ = _fluid("V1", OCR_PAGE, peers=("X", "Y"))  # V1 is not one of the schema's items
+    assert elsewhere.status is Status.NOT_SPECIFIED
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "Datasheet addendum for V1 and V2\n\nFluid: Saturated steam",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nSee also V2.",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nDatasheet addendum for v2",
+    ],
+)
+def test_a_page_that_names_two_items_attributes_nothing(page: str) -> None:
+    for item in PEERS:
+        value, rejected = _fluid(item, page)
+        assert value.status is Status.NOT_SPECIFIED and rejected == 1
+        assert value.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+
+
+def test_an_item_tag_inside_a_longer_tag_is_not_the_item() -> None:
+    value, _ = _fluid("V1", "Datasheet addendum for V10\n\nFluid: Saturated steam")
+    assert value.status is Status.NOT_SPECIFIED
+    longer, _ = _fluid("V1", "Datasheet addendum for X-V1\n\nFluid: Saturated steam")
+    assert longer.status is Status.NOT_SPECIFIED
+    other = "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nV2 180 C"
+    peer, _ = _fluid("V1", other)  # a peer followed by a number still counts as named
+    assert peer.status is Status.NOT_SPECIFIED
+
+
+def test_heading_scope_needs_a_real_tag_that_identifies_exactly_one_item() -> None:
+    page = "Datasheet addendum for V1\n\nFluid: Saturated steam"
+    shared, _ = _fluid("V1", page, peers=("V1", "V1", "V2"))  # two tables use the tag V1
+    assert shared.status is Status.NOT_SPECIFIED
+    generated, _ = _fluid(
+        "1", "Datasheet addendum for 1\n\nFluid: Saturated steam", peers=("1", "2")
+    )
+    assert generated.status is Status.NOT_SPECIFIED
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\n| Tag | Fluid |\n| --- | --- |",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\n<table><tr><td>X9</td></tr>",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nTag | Fluid\nX9 | Water",
+    ],
+)
+def test_a_chunk_with_any_table_markup_is_never_heading_scoped(page: str) -> None:
+    value, rejected = _fluid("V1", page)
+    assert value.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def test_table_rows_of_the_wrong_item_are_never_credited_by_a_heading() -> None:
+    table = (
+        "Datasheet addendum for V1\n\n| Tag | Fluid |\n| --- | --- |\n"
+        "| V1 | Saturated steam |\n| V2 | Water |"
+    )
+    mine, _ = _fluid("V1", table, quote="| V1 | Saturated steam |")
+    assert mine.status is Status.EXTRACTED  # its own row names it
+    other, rejected = _fluid("V1", table, quote="| V2 | Water |")
+    assert other.status is Status.NOT_SPECIFIED and rejected == 1
+    # Even a heading naming only V1 does not credit a row of a tag the schema does not know.
+    unknown = (
+        "Datasheet addendum for V1\n\n| Tag | Fluid |\n| --- | --- |\n| X9 | Saturated steam |"
+    )
+    foreign, rejected = _fluid("V1", unknown, quote="| X9 | Saturated steam |")
+    assert foreign.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def test_a_section_heading_that_names_only_the_item_scopes_its_text() -> None:
+    text = "Fluid: Saturated steam"
+    value, _ = _fluid("V1", text, section="Datasheet addendum for V1")
+    assert value.status is Status.EXTRACTED
+    both, _ = _fluid("V1", text, section="Datasheet addendum for V1 and V2")
+    assert both.status is Status.NOT_SPECIFIED
+    wrong, _ = _fluid("V2", text, section="Datasheet addendum for V1")
+    assert wrong.status is Status.NOT_SPECIFIED
+    plain, _ = _fluid("V1", text, section="General data")
+    assert plain.status is Status.NOT_SPECIFIED
+    # On paginated text the heading is inferred while chunking (a split table row can keep it
+    # but lose its tag), so only the chunk's own text can name the item there.
+    paged = {
+        "C1": ContextChunk("C1", "fb", "Fluid: Water", page=2, section="Datasheet addendum for V1")
+    }
+    found = [finding("C1", "Fluid: Water", "Water")]
+    fragment, rejected = decide(ITEM_FLUID, ("fluid", "V1"), found, paged, FILES, PEERS)
+    assert fragment.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def test_groups_know_every_line_item_with_its_source_identifier() -> None:
+    schema = FieldSchema(
+        template_file_id="t",
+        template_hash="h",
+        sections=[Section(section_id="s", title="S")],
+        fields=[ITEM_FLUID],
+        line_items=[LineItem(key="Quote!A1:D1:V1", label="V1"), LineItem(key="V2", label="V2")],
+    )
+    groups = build_groups(schema)
+    assert {g.peers for g in groups} == {("V1", "V2")}
+    assert {g.line_item.key for g in groups if g.line_item} == {"Quote!A1:D1:V1", "V2"}
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        (finding("C9", "valid for 120 days", "120"), RejectionReason.SOURCE_UNKNOWN),
+        (finding("C4", "no location here", "1"), RejectionReason.SOURCE_UNKNOWN),
+        (finding("C2", "valid for 150 days", "150"), RejectionReason.QUOTE_NOT_IN_SOURCE),
+        (finding("C1", "valid for 120 days", "120"), RejectionReason.QUOTE_NOT_IN_SOURCE),
+        (finding("C2", "valid for 120 days", "130"), RejectionReason.VALUE_NOT_IN_QUOTE),
+        (finding("C2", "valid for 120 days", " "), RejectionReason.VALUE_NOT_IN_QUOTE),
+    ],
+)
+def test_every_rejected_finding_carries_a_reason_code(
+    bad: ModelFinding, reason: RejectionReason
+) -> None:
+    value, rejected = decide(NUMBER, KEY, [bad], CHUNKS, FILES)
+    assert rejected == 1 and value.rejected_reasons == [reason]
+    assert reason.value in (value.notes or "")
+    assert bad.quote not in (value.notes or "")  # codes only: the rejected text is never kept
+
+
+def test_unit_type_marker_and_item_rejections_have_their_own_codes() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fa", "Set pressure 15 psig", page=1),
+        "C2": ContextChunk("C2", "fa", "The valve is not certified.", page=1),
+        "C3": ContextChunk("C3", "fa", "Orifice size is open", page=1),
+        "C4": ContextChunk("C4", "fa", "| V2 | 12 barg |", page=1),
+    }
+    unit, _ = decide(
+        PRESSURE,
+        ("pressure", None),
+        [finding("C1", "Set pressure 15 psig", "15", unit="barg")],
+        chunks,
+        FILES,
+    )
+    assert unit.rejected_reasons == [RejectionReason.UNIT_MISMATCH]
+    certified = FieldDef(
+        field_id="cert",
+        label="Is the valve certified?",
+        location="T!5",
+        expected_type=ExpectedType.BOOLEAN,
+    )
+    polarity, _ = decide(
+        certified,
+        ("cert", None),
+        [finding("C2", "The valve is not certified", "Yes")],
+        chunks,
+        FILES,
+    )
+    assert polarity.rejected_reasons == [RejectionReason.TYPE_MISMATCH]
+    marker, _ = decide(
+        TEXT,
+        ("orifice", None),
+        [finding("C3", "Orifice size is open", outcome="vta")],
+        chunks,
+        FILES,
+    )
+    assert marker.rejected_reasons == [RejectionReason.MARKER_NOT_IN_QUOTE]
+    item = FieldDef(
+        field_id="p",
+        label="Pressure",
+        location="T!6",
+        expected_type=ExpectedType.NUMBER,
+        per_line_item=True,
+    )
+    unnamed, _ = decide(
+        item, ("p", "V1"), [finding("C4", "| V2 | 12 barg |", "12", unit="barg")], chunks, FILES
+    )
+    assert unnamed.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+
+
+def test_reasons_are_kept_next_to_a_verified_value_and_counted_per_code() -> None:
+    good, bad = finding("C2", "valid for 120 days", "120"), finding("C2", "valid for 99 days", "99")
+    value, rejected = decide(NUMBER, KEY, [bad, good], CHUNKS, FILES)
+    assert value.status is Status.EXTRACTED and rejected == 1
+    assert value.rejected_reasons == [RejectionReason.QUOTE_NOT_IN_SOURCE]
+    outcome = FieldExtractionOutcome(values=[value, value])
+    assert outcome.rejection_counts() == {"quote_not_in_source": 2}
 
 
 def test_differing_requirements_are_a_conflict_even_when_unanswered() -> None:

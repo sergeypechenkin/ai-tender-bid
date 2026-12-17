@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -127,6 +128,8 @@ class StepUsage(BaseModel):
 
     usage: list[TokenUsage] = Field(default_factory=list)
     seconds: float = Field(default=0.0, ge=0)
+    # Dropped model findings by reason code (counts only, never the rejected text).
+    rejections: dict[str, int] = Field(default_factory=dict)
     issues: list[PreparationIssue] = Field(default_factory=list)
 
 
@@ -352,7 +355,36 @@ def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
 
 
 def _usage_of(artifact: StepUsage) -> StepUsage:
-    return StepUsage(usage=artifact.usage, seconds=artifact.seconds, issues=artifact.issues)
+    return StepUsage(
+        usage=artifact.usage,
+        seconds=artifact.seconds,
+        rejections=artifact.rejections,
+        issues=artifact.issues,
+    )
+
+
+def _merge_rejections(results: Iterable[StepUsage]) -> dict[str, int]:
+    total: Counter[str] = Counter()
+    for result in results:
+        total.update(result.rejections)
+    return dict(sorted(total.items()))
+
+
+def _rejection_issues(step: str, counts: dict[str, int]) -> list[PreparationIssue]:
+    """One content-free issue for the step: how many findings were dropped, per reason code."""
+    if not counts:
+        return []
+    detail = ", ".join(f"{code}: {n}" for code, n in counts.items())
+    return [
+        PreparationIssue(
+            code="findings_rejected",
+            message=(
+                f"{STEP_LABELS[step].capitalize()}: {sum(counts.values())} proposed finding(s) "
+                f"could not be verified against their source and were dropped ({detail}). "
+                "The reason codes are listed per field on the Sources & Issues sheet."
+            ),
+        )
+    ]
 
 
 def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[PreparationIssue]:
@@ -754,6 +786,7 @@ async def extract_template_group(
             values=outcome.values,
             usage=_labelled(outcome.token_usage, "field_extraction"),
             seconds=outcome.duration_seconds,
+            rejections=outcome.rejection_counts(),
             issues=_excluded_issues("field_extraction", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)
@@ -928,11 +961,15 @@ async def record_step(
         job = await backend.get_job(message)
         if job.status in TERMINAL:
             return False
+        rejections = _merge_rejections(results)
         record = StepRecord(
             step=step,
             usage=merge_usage(u for r in results for u in r.usage),
             seconds=sum(r.seconds for r in results),
-            issues=_merge_issues(r.issues for r in results),
+            rejections=rejections,
+            issues=_merge_issues(
+                [*(r.issues for r in results), _rejection_issues(step, rejections)]
+            ),
         )
         await _write(backend.outputs, step_path(package.id, step), record)
         records = await _records(backend.outputs, package.id)
