@@ -213,18 +213,44 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
     )
 
 
+_TABLE_MARKUP = re.compile(r"\||</?(?:table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
+
+
+def _names_identifier(text: str, ident: str) -> bool:
+    """``ident`` occurs in ``text`` as a whole tag: not inside a longer tag (``X-PSV-101``)."""
+    wanted = ident.casefold()
+    if not wanted:
+        return False
+    start = text.find(wanted)
+    while start != -1:
+        end = start + len(wanted)
+        before = text[start - 1] if start else " "
+        before2 = text[start - 2] if start > 1 else " "
+        after = text[end] if end < len(text) else " "
+        after2 = text[end + 1] if end + 1 < len(text) else " "
+        glued_before = before.isalnum() or before == "_" or (before in "-./" and before2.isalnum())
+        glued_after = after.isalnum() or after == "_" or (after in "-./" and after2.isalnum())
+        if not glued_before and not glued_after:
+            return True
+        start = text.find(wanted, start + 1)
+    return False
+
+
 def scope_mentions_only(
     quote: str, text: str, name: str, others: Collection[str], heading: str | None = None
 ) -> bool:
-    """Heading-scoped evidence: the quote is a line of text (not a table row) in a scope, the
-    chunk plus its section heading, that names ``name`` and none of ``others``.
+    """Heading-scoped evidence: the quote is plain text in a scope, the chunk plus its section
+    heading, that names ``name`` as a whole tag and none of ``others``.
 
-    A scope that names any other line item, or a table, never attributes its text to ``name``.
+    A scope that names any other line item, or that contains table markup of any kind (a row
+    split across chunks loses its tag and pipes), never attributes its text to ``name``.
     """
-    scope = normalise_text(f"{heading or ''}\n{text}").casefold()
-    if not _bounded(normalise_text(name).casefold(), scope):
+    if _TABLE_MARKUP.search(text):
         return False
-    if any(_bounded(normalise_text(o).casefold(), scope) for o in others):
+    scope = normalise_text(f"{heading or ''}\n{text}").casefold()
+    if not _names_identifier(scope, normalise_text(name)):
+        return False
+    if any(_names_identifier(scope, normalise_text(o)) for o in others):
         return False
     needle = normalise_text(quote)
-    return any(not table and _bounded(needle, normalise_text(r)) for r, table in _records(text))
+    return any(_bounded(needle, normalise_text(r)) for r, _ in _records(text))

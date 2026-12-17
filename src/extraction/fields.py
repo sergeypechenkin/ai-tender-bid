@@ -492,8 +492,13 @@ def _names_item(chunk: ContextChunk, quote: str, key: FieldKey, peers: Collectio
     name = source_identifier(key[1])
     if record_mentions(quote, chunk.content, name):
         return True
-    if name.casefold() not in {p.casefold() for p in peers}:
-        return False  # the template's items are unknown: nothing to rule other items out with
+    # The tag must be a real item reference (a generated key such as "1" is not) and identify
+    # exactly one item of the template; otherwise a heading cannot tell the items apart.
+    if len(name) < 2 or not any(ch.isalpha() for ch in name):
+        return False
+    folded = [p.casefold() for p in peers]
+    if folded.count(name.casefold()) != 1:
+        return False  # unknown schema, or the same tag used by several items
     others = [p for p in peers if p.casefold() != name.casefold()]
     return scope_mentions_only(quote, chunk.content, name, others, chunk.section)
 

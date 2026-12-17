@@ -829,6 +829,34 @@ def test_a_page_that_names_two_items_attributes_nothing(page: str) -> None:
 def test_an_item_tag_inside_a_longer_tag_is_not_the_item() -> None:
     value, _ = _fluid("V1", "Datasheet addendum for V10\n\nFluid: Saturated steam")
     assert value.status is Status.NOT_SPECIFIED
+    longer, _ = _fluid("V1", "Datasheet addendum for X-V1\n\nFluid: Saturated steam")
+    assert longer.status is Status.NOT_SPECIFIED
+    other = "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nV2 180 C"
+    peer, _ = _fluid("V1", other)  # a peer followed by a number still counts as named
+    assert peer.status is Status.NOT_SPECIFIED
+
+
+def test_heading_scope_needs_a_real_tag_that_identifies_exactly_one_item() -> None:
+    page = "Datasheet addendum for V1\n\nFluid: Saturated steam"
+    shared, _ = _fluid("V1", page, peers=("V1", "V1", "V2"))  # two tables use the tag V1
+    assert shared.status is Status.NOT_SPECIFIED
+    generated, _ = _fluid(
+        "1", "Datasheet addendum for 1\n\nFluid: Saturated steam", peers=("1", "2")
+    )
+    assert generated.status is Status.NOT_SPECIFIED
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\n| Tag | Fluid |\n| --- | --- |",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\n<table><tr><td>X9</td></tr>",
+        "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nTag | Fluid\nX9 | Water",
+    ],
+)
+def test_a_chunk_with_any_table_markup_is_never_heading_scoped(page: str) -> None:
+    value, rejected = _fluid("V1", page)
+    assert value.status is Status.NOT_SPECIFIED and rejected == 1
 
 
 def test_table_rows_of_the_wrong_item_are_never_credited_by_a_heading() -> None:
