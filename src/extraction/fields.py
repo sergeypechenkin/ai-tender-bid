@@ -137,12 +137,15 @@ class FieldExtractor(Protocol):
 class FoundryFieldExtractor:
     """Structured-output chat call through the Foundry project client (managed identity)."""
 
-    def __init__(self, project_client: Any, deployment: str) -> None:
+    def __init__(
+        self, project_client: Any, deployment: str, result_model: type[BaseModel] = GroupResult
+    ) -> None:
         self._project = project_client
         self.deployment = deployment
+        self._result_model = result_model
 
     async def complete(self, *, instructions: str, payload: str) -> ModelReply:
-        schema = GroupResult.model_json_schema()
+        schema = self._result_model.model_json_schema()
         async with self._project.get_openai_client() as openai:
             response = await openai.chat.completions.create(
                 model=self.deployment,
@@ -152,7 +155,11 @@ class FoundryFieldExtractor:
                 ],
                 response_format={
                     "type": "json_schema",
-                    "json_schema": {"name": "GroupResult", "schema": schema, "strict": True},
+                    "json_schema": {
+                        "name": self._result_model.__name__,
+                        "schema": schema,
+                        "strict": True,
+                    },
                 },
             )
         usage = response.usage
@@ -170,8 +177,8 @@ class Prompt:
 
 
 @lru_cache
-def load_prompt() -> Prompt:
-    first, _, body = PROMPT_PATH.read_text(encoding="utf-8").partition("\n")
+def load_prompt(path: Path = PROMPT_PATH) -> Prompt:
+    first, _, body = path.read_text(encoding="utf-8").partition("\n")
     match = re.fullmatch(r"version:\s*(\d+)", first.strip())
     if match is None:
         raise ValueError("Prompt file has no version header")
@@ -393,12 +400,18 @@ def is_commitment(field_def: FieldDef) -> bool:
     return _is_choice(field_def) and bool(_COMMITMENT.search(_field_text(field_def)))
 
 
-def _grounded_value(
-    field_def: FieldDef, finding: Finding, quote: str
+def asks_for_commitment(field_def: FieldDef) -> bool:
+    """Like ``is_commitment`` for any field type: compliance, acceptance, deviations or prices."""
+    text = _field_text(field_def)
+    return bool(_OFFER.search(text) or _COMMITMENT.search(text))
+
+
+def grounded_value(
+    field_def: FieldDef, raw_value: str | None, raw_unit: str | None, quote: str
 ) -> tuple[str, str | None] | None:
     """The value and unit as the quote supports them, or None when it does not."""
-    value = (finding.value or "").strip()
-    given = (finding.unit or "").strip() or None
+    value = (raw_value or "").strip()
+    given = (raw_unit or "").strip() or None
     if not value:
         return None
     if _is_choice(field_def):
@@ -436,7 +449,7 @@ def _verify(
     if outcome == "extracted" and is_commitment(field_def):
         outcome = "manufacturer_decision"
     if outcome == "extracted":
-        grounded = _grounded_value(field_def, finding, quote)
+        grounded = grounded_value(field_def, finding.value, finding.unit, quote)
         if grounded is None:
             return None
         return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])
