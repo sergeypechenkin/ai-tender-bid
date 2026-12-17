@@ -6,6 +6,7 @@
     "location": { "value": "${AZURE_LOCATION=swedencentral}" },
     "networkMode": { "value": "${NETWORK_MODE=public}" },
     "keyVaultSoftDeleteDays": { "value": ${KEY_VAULT_SOFT_DELETE_DAYS=7} },
-    "allowedGroupObjectId": { "value": "${ALLOWED_GROUP_OBJECT_ID=}" }
+    "allowedGroupObjectId": { "value": "${ALLOWED_GROUP_OBJECT_ID=}" },
+    "entraAudience": { "value": "${ENTRA_AUDIENCE=}" }
   }
 }

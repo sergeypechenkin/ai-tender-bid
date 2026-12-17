@@ -32,8 +32,14 @@ param retentionDays int = 30
 @maxValue(90)
 param keyVaultSoftDeleteDays int = 7
 
-@description('Object ID of the Entra ID security group allowed to use the app. Consumed by later web app issues.')
+@description('Object ID of the Entra ID security group allowed to use the app (TRA_ALLOWED_GROUP_ID).')
 param allowedGroupObjectId string = ''
+
+@description('Entra tenant ID that issues the user tokens (identifier, not a secret).')
+param entraTenantId string = tenant().tenantId
+
+@description('Audience of the API access token: the application (client) ID of the API app registration. See infra/modules/web/README.md.')
+param entraAudience string = ''
 
 @description('Extra tags merged into the standard tags.')
 param tags object = {}
@@ -175,6 +181,30 @@ module worker 'modules/worker/main.bicep' = {
   }
 }
 
+module web 'modules/web/main.bicep' = {
+  name: 'web'
+  params: {
+    location: location
+    tags: allTags
+    resourceToken: resourceToken
+    webIdentityId: identity.outputs.webId
+    webClientId: identity.outputs.webClientId
+    logAnalyticsWorkspaceId: monitoring.outputs.logAnalyticsWorkspaceId
+    storageBlobEndpoint: data.outputs.STORAGE_BLOB_ENDPOINT
+    storageQueueEndpoint: data.outputs.STORAGE_QUEUE_ENDPOINT
+    cosmosEndpoint: data.outputs.COSMOS_ENDPOINT
+    searchEndpoint: data.outputs.SEARCH_ENDPOINT
+    foundryProjectEndpoint: foundry.outputs.projectEndpoint
+    reasoningDeployment: reasoningDeployment.name
+    embeddingsDeployment: embeddingDeployment.name
+    retentionDays: retentionDays
+    entraTenantId: entraTenantId
+    entraAudience: entraAudience
+    allowedGroupId: allowedGroupObjectId
+    appEgressSubnetId: corePrivate ? network!.outputs.appEgressSubnetId : ''
+  }
+}
+
 output AZURE_LOCATION string = location
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output NETWORK_MODE string = networkMode
@@ -203,6 +233,8 @@ output DOCUMENT_INTELLIGENCE_ENDPOINT string = data.outputs.DOCUMENT_INTELLIGENC
 output FOUNDRY_ACCOUNT_NAME string = foundry.outputs.accountName
 output FOUNDRY_PROJECT_ENDPOINT string = foundry.outputs.projectEndpoint
 output MODEL_DEPLOYMENT_NAMES object = foundry.outputs.deploymentNames
+output WEB_APP_NAME string = web.outputs.name
+output WEB_APP_HOSTNAME string = web.outputs.hostname
 output WORKER_APP_NAME string = worker.outputs.name
 output WORKER_HOST_STORAGE_NAME string = worker.outputs.hostStorageName
 output DURABLE_TASK_SCHEDULER_ENDPOINT string = worker.outputs.schedulerEndpoint

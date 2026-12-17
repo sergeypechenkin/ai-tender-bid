@@ -80,10 +80,20 @@ the `platform` default; explicitly select `worker` in the package workflow too.
 Plan metadata and successful deployment receipts bind the template/scope and exact
 commit across all three operations. See the [worker runbook](modules/worker/README.md#worker-only-infrastructure-scope).
 
+## INF-07 web app hosting (code only, not deployed)
+
+Both entry points include the [web module](modules/web/README.md): a Basic B1 Linux App Service plan
+and one Python 3.12 web app that runs as the existing `web` identity, with HTTPS only, TLS 1.2+, no
+FTP or basic-auth publishing, public ingress (Entra ID is enforced in the app) and, when the
+environment has a VNet, integration into the existing app egress subnet. It is purely additive:
+no new identity, role, endpoint or network resource. `deploy-dev.yml` passes the `azure-dev`
+variables `TRA_ENTRA_AUDIENCE` and `TRA_ALLOWED_GROUP_ID`. The module README documents the cost,
+the human-run package and publish steps (`tools/package_web.py`), the Entra app registration steps
+and the acceptance check.
+
 ## Not yet delivered (later issues)
-App Service hosting/auth, production orchestration and live/private acceptance.
-The web host will consume `APP_EGRESS_SUBNET_ID`; the worker consumes
-`WORKER_EGRESS_SUBNET_ID`. Flex Consumption uses its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation),
+Production orchestration and live/private acceptance. The web host (INF-07) consumes
+`APP_EGRESS_SUBNET_ID`; the worker consumes `WORKER_EGRESS_SUBNET_ID`. Flex Consumption uses its own [subnet delegation](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#subnet-delegation),
 not the App Service subnet. Private mode is a new deployment, not an in-place switch.
 ## Compile (no Azure login needed)
 ```powershell
