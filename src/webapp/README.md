@@ -2,7 +2,8 @@
 
 FastAPI service that authenticates, streams uploads to Blob Storage, enqueues ID-only jobs,
 reads state and serves downloads. It never parses, indexes or extracts (`tests/unit/test_webapp_boundary.py`).
-Run: `uvicorn src.webapp.main:create --factory`. Not deployed by this slice.
+Run: `uvicorn src.webapp.main:create --factory`. Hosting (App Service, packaging, Entra setup) is
+described in the [INF-07 runbook](../../infra/modules/web/README.md); the app is not deployed yet.
 
 ## Configuration (`TRA_` env vars, identifiers only)
 `ENTRA_TENANT_ID`, `ENTRA_AUDIENCE`, `ALLOWED_GROUP_ID` (required); `ADMIN_ROLE`
@@ -146,7 +147,8 @@ remains for a human or deployed environment; the harness's offline checks are no
 React + Vite + TypeScript single-page app in `src/webapp/frontend/` (hash routes, no UI library).
 Entra sign-in uses MSAL (authorization code + PKCE; no secret, no keys). The built app
 (`src/webapp/frontend/dist`) is served by the FastAPI app when it exists; `/api` always wins.
-Nothing is deployed by this slice (web hosting is INF-05).
+Nothing is deployed by this slice; hosting and the publish steps are in the
+[INF-07 runbook](../../infra/modules/web/README.md).
 
 ```powershell
 cd src\webapp\frontend

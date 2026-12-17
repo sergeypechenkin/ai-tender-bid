@@ -38,6 +38,7 @@ jobs:
           az bicep build --file infra/modules/foundry/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/data/main.bicep --stdout > /dev/null
           az bicep build --file infra/modules/worker/main.bicep --stdout > /dev/null
+          az bicep build --file infra/modules/web/main.bicep --stdout > /dev/null
           az bicep build-params --file infra/main.mixed.bicepparam --stdout > /dev/null
           for mode in public private; do
             echo "Building networkMode=$mode"
