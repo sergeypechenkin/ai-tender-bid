@@ -63,13 +63,17 @@ infrastructure or local settings. Azure installs `requirements.txt` with a Linux
 
 The frontend reads its Entra identifiers at **build** time (identifiers only, no secrets):
 ```powershell
+$ErrorActionPreference = "Stop"
+Remove-Item "$env:TEMP\web.zip" -ErrorAction SilentlyContinue
 cd src\webapp\frontend
+Remove-Item dist -Recurse -Force -ErrorAction SilentlyContinue
 $env:VITE_ENTRA_TENANT_ID = "<tenant-id>"
 $env:VITE_ENTRA_CLIENT_ID = "<spa-app-client-id>"
 $env:VITE_API_SCOPE       = "api://<api-app-client-id>/access_as_user"
-npm ci; npm run build
+npm ci; if ($LASTEXITCODE) { throw "npm ci failed" }
+npm run build; if ($LASTEXITCODE) { throw "frontend build failed" }
 cd ..\..\..
-python tools\package_web.py --output "$env:TEMP\web.zip"
+python tools\package_web.py --output "$env:TEMP\web.zip"; if ($LASTEXITCODE) { throw "packaging failed" }
 az login
 az webapp deploy --resource-group <resource-group> --name <web-app-name> `
   --src-path "$env:TEMP\web.zip" --type zip
@@ -140,7 +144,9 @@ az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$($a
 az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$($spa.id)" `
   --headers "Content-Type=application/json" --body "@$env:TEMP\spa-app.json"
 
-# 5. Service principal of the API app, then give an administrator (user or group) the Catalog.Admin role
+# 5. Service principals (the SPA needs one to sign users in), then give an administrator (user or group)
+#    the Catalog.Admin role
+az ad sp create --id $spa.appId | Out-Null
 $apiSp = az ad sp create --id $api.appId | ConvertFrom-Json
 @{ principalId = "<admin-user-object-id>"; resourceId = $apiSp.id; appRoleId = $roleId } |
   ConvertTo-Json | Set-Content "$env:TEMP\role.json"
@@ -189,6 +195,8 @@ After the infrastructure deployment, the publish and the Entra setup:
 - HTTP and console logs are not exported because they include request paths and query strings
   (package and file names); only platform and audit logs and metrics are.
 - Frontend identifiers are fixed at build time; changing the SPA registration needs a rebuild.
+- The `deploy-private-dev.yml` workflow (fresh environments, not the shared `dev`) does not pass the
+  Entra identifiers, so a web app created there stays unconfigured until they are supplied.
 - The existing `tender-web-package-write` Cosmos role (WEB-01) has no `readChangeFeed`; if the
   human-run package list is refused with 403, that grant needs a separate, reviewed change to an
   existing resource (this change is additive only).
