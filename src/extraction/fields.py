@@ -37,6 +37,7 @@ from src.extraction.conflicts import Observation, detect_conflicts, to_field_val
 from src.extraction.quotes import is_number, quote_in_text, record_mentions, value_in_quote
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
+from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
     ExpectedType,
@@ -59,6 +60,10 @@ MAX_NOTE_LOOKUPS: Final = 4
 NOTE_LOOKUP_TOP: Final = 10
 MAX_QUERY_CHARS: Final = 400
 MARKERS: Final = frozenset({"VTA", "VTC"})
+EXCLUDED_NOTE: Final = (
+    "Some source text was excluded after the content filter rejected it; "
+    "this value may be missing because of that."
+)
 _MARKER_WORD = re.compile(r"^(VTA|VTC)\b", re.IGNORECASE)  # same rule as the DOCX parser
 # What a quote must say to support a vta/vtc status.
 _MARKER_EVIDENCE: Final = {
@@ -223,6 +228,7 @@ class FieldExtractionOutcome:
     token_usage: list[TokenUsage] = field(default_factory=list)
     rejected_findings: int = 0  # proposed by the model but not verifiable; dropped
     ignored_results: int = 0  # for fields that were not requested
+    excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
     duration_seconds: float = 0.0
 
     def merge(self, other: FieldExtractionOutcome) -> None:
@@ -230,6 +236,7 @@ class FieldExtractionOutcome:
         self.token_usage.extend(other.token_usage)
         self.rejected_findings += other.rejected_findings
         self.ignored_results += other.ignored_results
+        self.excluded.extend(p for p in other.excluded if p not in self.excluded)
         self.duration_seconds += other.duration_seconds
 
 
@@ -610,35 +617,51 @@ async def extract_group(
         )
 
     findings: dict[str, list[Finding]] = {f.field_id: [] for f in group.fields}
+    excluded: set[str] = set()  # refs of chunks the content filter rejected
     if chunks:
         prompt = load_prompt()
-        reply = await model.complete(
-            instructions=prompt.text, payload=build_payload(group, chunks, files)
-        )
-        outcome.token_usage.append(
-            TokenUsage(
-                deployment=model.deployment,
-                prompt_version=str(prompt.version),
-                input_tokens=reply.input_tokens,
-                output_tokens=reply.output_tokens,
-            )
-        )
-        try:
-            parsed = GroupResult.model_validate_json(reply.text)
-        except ValidationError:
-            raise ModelOutputError("Model output did not match the schema") from None
-        returned = {r.field_id for r in parsed.results}
-        if not set(findings) <= returned:
-            raise ModelOutputError("Model output omitted requested fields")
-        for result in parsed.results:
-            if result.field_id in findings:
-                findings[result.field_id].extend(result.findings)
-            else:
-                outcome.ignored_results += 1
 
-    by_ref = {c.ref: c for c in chunks}
+        async def call(batch: Sequence[ContextChunk]) -> ModelReply:
+            reply = await model.complete(
+                instructions=prompt.text, payload=build_payload(group, batch, files)
+            )
+            outcome.token_usage.append(
+                TokenUsage(
+                    deployment=model.deployment,
+                    prompt_version=str(prompt.version),
+                    input_tokens=reply.input_tokens,
+                    output_tokens=reply.output_tokens,
+                )
+            )
+            return reply
+
+        run = await call_excluding(chunks, call, max_calls=settings.content_filter_max_calls)
+        excluded = {c.ref for c in run.excluded}
+        outcome.excluded = [
+            ExcludedPassage(files[c.file_id].name, c.page, c.locator, c.file_id)
+            for c in run.excluded
+        ]
+        for reply in run.results:
+            try:
+                parsed = GroupResult.model_validate_json(reply.text)
+            except ValidationError:
+                raise ModelOutputError("Model output did not match the schema") from None
+            returned = {r.field_id for r in parsed.results}
+            if not set(findings) <= returned:
+                raise ModelOutputError("Model output omitted requested fields")
+            for result in parsed.results:
+                if result.field_id in findings:
+                    findings[result.field_id].extend(result.findings)
+                else:
+                    outcome.ignored_results += 1
+
+    by_ref = {c.ref: c for c in chunks if c.ref not in excluded}
     for f in group.fields:
         value, rejected = decide(f, group.key(f), findings[f.field_id], by_ref, files)
+        if excluded and value.status is Status.NOT_SPECIFIED:
+            value = value.model_copy(
+                update={"notes": " ".join(n for n in (value.notes, EXCLUDED_NOTE) if n)}
+            )
         outcome.values.append(value)
         outcome.rejected_findings += rejected
     outcome.duration_seconds = time.monotonic() - started

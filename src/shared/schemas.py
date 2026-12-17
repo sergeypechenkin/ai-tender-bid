@@ -354,6 +354,9 @@ class Job(ContractModel):
     token_usage: list[TokenUsage] = Field(default_factory=list)
     cost_estimate: float | None = Field(default=None, ge=0)
     errors: list[JobError] = Field(default_factory=list)
+    # Findings that do not fail the Job, for example passages excluded after a content-filter
+    # rejection (code `passage_excluded`). Never document text.
+    issues: list[PreparationIssue] = Field(default_factory=list)
 
 
 class JobMessage(ContractModel):

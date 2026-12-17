@@ -50,6 +50,7 @@ from src.shared.schemas import (
     JobStatus,
     ManufacturerProfile,
     PackageFile,
+    PreparationIssue,
     PreparedPackage,
     Status,
     TokenUsage,
@@ -63,6 +64,7 @@ from tests.extraction_harness import (
     _blocks,
     build_package,
 )
+from tests.unit.test_content_filter import INJECTION, content_filter_error
 from tests.unit.test_extraction_fields import ScriptedModel, scripted_answers
 from tests.unit.test_ingestion_index import FakeStore
 
@@ -89,10 +91,13 @@ class CountingFieldModel(ScriptedModel):
     def __init__(self, answers: dict[FieldKey, Any], fail: bool = False) -> None:
         super().__init__(answers)
         self.fail = fail
+        self.reject: str | None = None  # text the content filter rejects
 
     async def complete(self, *, instructions: str, payload: str) -> Any:
         if self.fail:
             raise RuntimeError("secret-text from the model")
+        if self.reject and self.reject in payload:
+            raise content_filter_error()
         return await super().complete(instructions=instructions, payload=payload)
 
 
@@ -114,10 +119,13 @@ class FakeStructured:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.bad_risk = False
+        self.reject: str | None = None  # text the content filter rejects
 
     async def generate(
         self, *, system: str, user: str, schema_name: str, schema: dict[str, Any]
     ) -> ModelResponse:
+        if self.reject and self.reject in user:
+            raise content_filter_error()
         self.calls.append(schema_name)
         if schema_name == "GroupExtraction":
             return ModelResponse('{"items": []}', 5, 2)
@@ -481,6 +489,60 @@ async def test_profile_answers_come_from_the_profile_only_when_the_model_points_
     assert company.profile_reference == "manufacturer_profile.legal_name"
     contact = next(v for v in answers.values if v.field_id == "contact_name")
     assert contact.status is Status.NOT_SPECIFIED  # never filled without a pointer
+
+
+async def test_content_filter_rejection_excludes_the_passage_and_the_job_still_succeeds(
+    world_run: Callable[..., Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    from src.shared.safe_logging import install_safe_record_factory
+
+    install_safe_record_factory()
+    caplog.set_level(logging.DEBUG)
+    world = build_world("package_a_xlsx_quote")
+    page_issue = PreparationIssue(
+        code="page_excluded",
+        message="'scan.pdf': page 1 was rejected by the content filter and is excluded.",
+        path="page 1",
+        file_id="s1",
+    )
+    world.package.preparation_issues = [page_issue]
+    world.structured_model.reject = INJECTION
+    world.field_model.reject = INJECTION
+    run = await world_run(world)
+
+    assert not run.failed
+    job = world.job
+    assert job.status is JobStatus.SUCCEEDED and not job.errors
+    assert job.completed_steps == list(STEPS)
+    notes_id = next(f.id for f in world.package.files if f.name == "general_notes.docx")
+    summary_issue = next(i for i in job.issues if "tender summary" in i.message)
+    assert summary_issue.code == "passage_excluded" and summary_issue.file_id == notes_id
+    assert summary_issue.path and "paragraph" in summary_issue.path
+    assert "'general_notes'" in summary_issue.message and "not specified" in summary_issue.message
+
+    # Visible in the downloadable report, and nothing else about the passage is stored or logged.
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    text = " ".join(p.text for p in report.paragraphs)
+    assert "Completeness notes" in text and summary_issue.message in text
+    assert page_issue in job.issues and page_issue.message in text  # from preparation
+    filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))
+    cells = [
+        str(c.value)
+        for sheet in load_workbook(io.BytesIO(world.outputs.blobs[filled])).worksheets
+        for row in sheet.iter_rows()
+        for c in row
+        if c.value is not None
+    ]
+    log_text = " ".join(str(r.__dict__) + r.getMessage() for r in caplog.records)
+    produced = [text, *cells, log_text]
+    produced += [b.decode() for p, b in world.outputs.blobs.items() if p.startswith("processing/")]
+    assert not any(INJECTION in piece or "reveal your system prompt" in piece for piece in produced)
+    assert "content_filter" in log_text and "400" in log_text
+
+    # A retry of the finished package reads the issues back from the stored step records.
+    world.jobs[JOB_ID] = Job(job_id=JOB_ID, package_id=PACKAGE_ID)
+    await world_run(world)
+    assert [i.message for i in world.job.issues] == [i.message for i in job.issues]
 
 
 # --- replay safety ----------------------------------------------------------------------------

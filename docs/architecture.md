@@ -85,7 +85,7 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 - `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes; provenance is status-specific and includes a stable structural locator where page numbers do not apply
 - `TenderSummary`: key dates, validity, guarantees, T&C highlights, LDs, Incoterms, delivery, SDRL items, VTA/VTC list, risks[], conflicts[], manufacturer_decisions[]
 - `DraftDeviation`: kind (`deviation` | `clarification`), title, draft_text, clause_reference, source_document, page/locator, quote; always `draft` and `manufacturer_decision` (COM-01 output, consumed by RSP-01)
-- `Job`: job_id, package_id, status (`queued` | `running` | `succeeded` | `failed` | `cancelled`), current_step, completed_steps[], progress_percent, attempt, cancel_requested, timings, token_usage, cost_estimate, errors[]
+- `Job`: job_id, package_id, status (`queued` | `running` | `succeeded` | `failed` | `cancelled`), current_step, completed_steps[], progress_percent, attempt, cancel_requested, timings, token_usage, cost_estimate, errors[], issues[] (non-fatal findings such as passages excluded after a content-filter rejection, ORC-05)
 - `JobMessage`: job_id, package_id (IDs only)
 - `ManufacturerProfile`: see §8
 

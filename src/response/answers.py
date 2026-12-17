@@ -42,6 +42,7 @@ from src.extraction.fields import (
 )
 from src.response.deviations import is_deviation_field, place_drafts
 from src.shared.config import Settings
+from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.profile import PROFILE_ATTRIBUTES, profile_field_value
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
@@ -108,6 +109,7 @@ class FormAnswers:
     values: list[FieldValue]  # one per schema slot, in schema order
     token_usage: list[TokenUsage] = field(default_factory=list)
     issues: list[AnswerIssue] = field(default_factory=list)
+    excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
 
 
 @dataclass(frozen=True)
@@ -168,59 +170,89 @@ def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
 # --- model pointing step ---------------------------------------------------------------------
 
 
+def _rank(proposal: Proposal) -> int:
+    if proposal.summary_id:
+        return 2
+    return int(bool(proposal.profile_attribute or proposal.value))
+
+
 async def _propose(
     model: StructuredModel,
     settings: Settings,
     open_fields: Sequence[tuple[FieldDef, bool]],
     sources: Mapping[str, _Source],
     conflicts: Mapping[str, Conflict],
-) -> tuple[dict[FieldKey, Proposal], list[TokenUsage]]:
+) -> tuple[dict[FieldKey, Proposal], list[TokenUsage], dict[str, ExcludedPassage]]:
+    """Proposals per field, token usage, and the summary items the content filter rejected."""
     prompt = load_prompt(PROMPT_NAME)
-    items = [
-        {"id": sid, "label": s.item.label, "text": s.item.text, "quote": s.item.quote}
-        for sid, s in sources.items()
-    ]
     conflict_list = [{"id": cid, "label": c.label} for cid, c in conflicts.items()]
     proposals: dict[FieldKey, Proposal] = {}
+    excluded: dict[str, ExcludedPassage] = {}
     input_tokens = output_tokens = 0
     for start in range(0, len(open_fields), BATCH_SIZE):
         batch = open_fields[start : start + BATCH_SIZE]
-        payload = json.dumps(
-            {
-                "fields": [
-                    {
-                        "field_id": f.field_id,
-                        "line_item_key": None,
-                        "label": f.label,
-                        "expected_type": f.expected_type.value,
-                        "unit_hint": f.unit_hint,
-                        "commitment": commitment,
-                    }
-                    for f, commitment in batch
-                ],
-                "summary_items": items,
-                "summary_conflicts": conflict_list,
-                "profile_attributes": sorted(PROFILE_ATTRIBUTES),
-            },
-            ensure_ascii=False,
+
+        async def call(ids: Sequence[str], batch: Sequence[tuple[FieldDef, bool]] = batch) -> str:
+            nonlocal input_tokens, output_tokens
+            payload = json.dumps(
+                {
+                    "fields": [
+                        {
+                            "field_id": f.field_id,
+                            "line_item_key": None,
+                            "label": f.label,
+                            "expected_type": f.expected_type.value,
+                            "unit_hint": f.unit_hint,
+                            "commitment": commitment,
+                        }
+                        for f, commitment in batch
+                    ],
+                    "summary_items": [
+                        {
+                            "id": sid,
+                            "label": sources[sid].item.label,
+                            "text": sources[sid].item.text,
+                            "quote": sources[sid].item.quote,
+                        }
+                        for sid in ids
+                    ],
+                    "summary_conflicts": conflict_list,
+                    "profile_attributes": sorted(PROFILE_ATTRIBUTES),
+                },
+                ensure_ascii=False,
+            )
+            response = await model.generate(
+                system=prompt.text,
+                user=payload,
+                schema_name="Proposals",
+                schema=Proposals.model_json_schema(),
+            )
+            input_tokens += response.input_tokens
+            output_tokens += response.output_tokens
+            return response.content
+
+        run = await call_excluding(
+            [sid for sid in sources if sid not in excluded],
+            call,
+            max_calls=settings.content_filter_max_calls,
         )
-        response = await model.generate(
-            system=prompt.text,
-            user=payload,
-            schema_name="Proposals",
-            schema=Proposals.model_json_schema(),
-        )
-        input_tokens += response.input_tokens
-        output_tokens += response.output_tokens
-        try:
-            parsed = Proposals.model_validate_json(response.content)
-        except ValidationError:
-            raise ModelOutputError("Model output did not match the schema") from None
+        for sid in run.excluded:
+            item = sources[sid].item
+            excluded[sid] = ExcludedPassage(item.source_document, item.page, item.locator)
         wanted = {f.field_id for f, _ in batch}
-        for proposal in parsed.proposals:
-            key = (proposal.field_id, None)
-            if proposal.field_id in wanted and proposal.line_item_key is None:
-                proposals.setdefault(key, proposal)
+        for content in run.results:
+            try:
+                parsed = Proposals.model_validate_json(content)
+            except ValidationError:
+                raise ModelOutputError("Model output did not match the schema") from None
+            for proposal in parsed.proposals:
+                key = (proposal.field_id, None)
+                if proposal.field_id in wanted and proposal.line_item_key is None:
+                    kept = proposals.get(key)
+                    # Replies of separate requests: a tender pointer beats a profile or value
+                    # one, which beats an empty proposal; otherwise the first stays.
+                    if kept is None or _rank(proposal) > _rank(kept):
+                        proposals[key] = proposal
     usage = []
     if open_fields:
         usage.append(
@@ -231,7 +263,7 @@ async def _propose(
                 output_tokens=output_tokens,
             )
         )
-    return proposals, usage
+    return proposals, usage, excluded
 
 
 # --- code-decided answers ----------------------------------------------------------------------
@@ -495,8 +527,19 @@ async def answer_form(
             pending.append(key)
 
     to_ask = [(defs[k[0]], needs_decision(defs[k[0]])) for k in pending if k[1] is None]
-    proposals, usage = await _propose(model, settings, to_ask, sources, conflicts)
+    proposals, usage, excluded = await _propose(model, settings, to_ask, sources, conflicts)
     result.token_usage = usage
+    result.excluded = list(excluded.values())
+    # An excluded summary item was never shown to the model; no answer may come from it. A
+    # conflict that lists it as a candidate would still copy its value and quote, so it and the
+    # items linked to it are set aside too (their slots stay unresolved).
+    touched = {id(s.conflict) for sid, s in sources.items() if sid in excluded and s.conflict}
+    conflicts = {cid: c for cid, c in conflicts.items() if id(c) not in touched}
+    sources = {
+        sid: s
+        for sid, s in sources.items()
+        if sid not in excluded and not (s.conflict and id(s.conflict) in touched)
+    }
 
     rejected = 0
     for key in pending:

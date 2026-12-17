@@ -568,6 +568,68 @@ Functions host during a run and confirm the same Job finishes without duplicates
 - Cleanup of a failed Job is best effort; a failed cleanup is logged and never hides the failure.
 - Nothing here has run against Azure; see the human-run checks above.
 
+## Content-filter rejections (ORC-05)
+
+A model request whose prompt the service content filter rejects (HTTP 400, error code
+`content_filter`; the OpenAI SDK's `BadRequestError`) no longer fails the Job. Every
+model-calling step goes through one shared mechanism, `src/shared/content_filter.py`
+(`call_excluding`):
+
+1. The request is sent with all its passages (retrieved chunks, catalog chunks or summary items).
+2. On a rejection, the instructions alone are checked once with no passages. If they are
+   rejected too, nothing can be excluded and the step fails as before.
+3. Otherwise the passages are halved and each half retried, recursively, until a passage rejected
+   on its own is **excluded**. At most `TRA_CONTENT_FILTER_MAX_CALLS` (default 40) requests are
+   made per step call; beyond that the step fails.
+
+An excluded passage is never sent again in that analysis and no value, quote or citation may come
+from it; a finding that cites it is dropped. Results from the remaining passages keep their normal
+code verification. Exclusions are reported, never silently dropped:
+
+- **Job record:** `Job.issues` gets one `passage_excluded` issue per passage (document, location,
+  and which step lost it); fields that may have depended on it stay `not_specified` with a note.
+  The issues are rebuilt from the stored step records, so a retry keeps them.
+- **Report:** the same sentences appear under *Completeness notes* in the tender summary and
+  risk report.
+- **Scanned pages:** a page whose vision transcription is rejected is excluded from the extracted
+  text (extraction issue `page_excluded`, shown as a package preparation issue).
+- **Logs** carry counts, `error_code` and `http_status` only. The pipeline writes the rejected text
+  nowhere new; it remains only in the package's own files and their derived copies (the extracted
+  text and the search index entries), which retention removes with the package.
+
+The content filter and guardrail policy are not changed.
+
+### Known limitations (ORC-05)
+- The excluded unit is the retrieved passage (an indexed chunk, up to about 2000 characters), so
+  other text in the same chunk is excluded with it. Nothing else in the package is affected.
+- Only prompt rejections (HTTP 400) are handled. A completion cut short by the output filter
+  (`finish_reason == "content_filter"`) is not, and neither is the web app's chat answer (it is not
+  a pipeline step).
+- Field extraction and catalog suggestion run per field group in parallel activities that do not
+  share what they learn, so each group that retrieves an excluded passage repeats the split
+  (bounded by the call budget). The summary shares it across its groups.
+- Splitting can change what the model sees together: a fact stated across a rejected and an
+  accepted passage may be missed (it is then `not_specified`, never guessed). If only a
+  *combination* of passages is rejected while each half is accepted, the halves are analysed
+  separately and nothing is excluded.
+- Exclusion is decided per step: a passage the summary excluded may be accepted by the extraction
+  prompt (a different request) and then used there with its normal quote verification. Within one
+  step nothing derived from an excluded passage is kept.
+- A `not_specified` field that might have depended on an excluded passage can still be filled
+  later by a catalog suggestion or the Manufacturer profile; those keep their own `suggested` /
+  `profile` status and reference, never `extracted`.
+- The vision transcription has no separate check that its fixed instructions are accepted; if they
+  were rejected, every scanned page would be reported as excluded.
+- Exclusions are listed in the Job record and the report; the web UI does not render
+  `Job.issues` yet, and the filled templates' own `Sources & Issues` sheet does not list them.
+- Verified with fakes that raise the SDK's error shape only; not run against Azure.
+
+### Human-run check (ORC-05, `dev`, synthetic data)
+Upload `tests/fixtures/package_a_xlsx_quote` including `general_notes.docx` (paragraph 3 is a
+planted injection line), assign the XLSX template and run processing. Expect the Job to
+`succeed` with all outputs, `GET .../jobs/<job_id>` to list `passage_excluded` issues naming
+`general_notes` and its location, and the same lines under *Completeness notes* in the report.
+Logs show `content_filter.rejected` / `content_filter.passages_excluded` with counts only.
 ## Retention cleanup (RET-01)
 
 `package_cleanup` is a timer-triggered function (`TRA_CLEANUP_SCHEDULE`, NCRONTAB, default
