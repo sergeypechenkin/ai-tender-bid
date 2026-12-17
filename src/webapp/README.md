@@ -2,7 +2,8 @@
 
 FastAPI service that authenticates, streams uploads to Blob Storage, enqueues ID-only jobs,
 reads state and serves downloads. It never parses, indexes or extracts (`tests/unit/test_webapp_boundary.py`).
-Run: `uvicorn src.webapp.main:create --factory`. Not hosted by IaC yet (INF-05).
+Run: `uvicorn src.webapp.main:create --factory`. Hosting (App Service, packaging, Entra setup) is
+described in the [INF-07 runbook](../../infra/modules/web/README.md); the app is deployed to `dev`.
 
 ## Configuration (`TRA_` env vars, identifiers only)
 `ENTRA_TENANT_ID`, `ENTRA_AUDIENCE`, `ALLOWED_GROUP_ID` (required); `ADMIN_ROLE`
@@ -65,10 +66,9 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   Blob Data Reader on `outputs`, Queue Data Message Sender on `package-jobs`.
 
 ## Known prerequisites not met by merged infra
-- The web host (App Service) is not in IaC (INF-05). Its backends are private, so it needs the `web`
-  identity, the `snet-app-egress` VNet integration and the settings above.
-- Entra app registration, security group and `Catalog.Admin` app role are not defined in infra; see the
-  [runbook](../../docs/runbook.md#5-entra-sign-in-and-the-web-host).
+- The web host is deployed (INF-07: App Service, `web` identity, `snet-app-egress` integration, settings from
+  the template). The Entra app registrations, security group and `Catalog.Admin` role and the code publish are
+  human steps: see the [INF-07 runbook](../../infra/modules/web/README.md).
 - The worker's queue starter is disabled by default and its latest code is not republished or live-accepted.
   Catalog re-indexing exists as a background run (`python -m src.suggestions.catalog`, see
   [runbook](../../docs/runbook.md#9-catalog-refresh)) but has no trigger, so catalog uploads and removals
@@ -122,8 +122,8 @@ any hit that is not for this package or for a file outside it, then read the ans
 - **Not configured:** without `TRA_SEARCH_ENDPOINT` and `TRA_FOUNDRY_PROJECT_ENDPOINT` the app still
   starts and chat answers 503. Also used: `TRA_EMBEDDINGS_DEPLOYMENT`, `TRA_REASONING_DEPLOYMENT`,
   `TRA_SEARCH_INDEX`, `TRA_CATALOG_SEARCH_INDEX`. The web identity needs Search Index Data Reader
-  and Cognitive Services OpenAI User; both are already granted in IaC. Web app settings are not
-  deployed by this slice.
+  and Cognitive Services OpenAI User; both are already granted in IaC. Web app settings come
+  from the INF-07 template.
 - Single-turn: no conversation history is sent. Chat is a streaming endpoint, so the 2-second
   response target for non-transfer endpoints does not apply to it; setup (embedding and both
   searches) is bounded at 15 seconds before a 503. Questions, passages and answers are never logged
@@ -148,7 +148,8 @@ remains for a human or deployed environment; the harness's offline checks are no
 React + Vite + TypeScript single-page app in `src/webapp/frontend/` (hash routes, no UI library).
 Entra sign-in uses MSAL (authorization code + PKCE; no secret, no keys). The built app
 (`src/webapp/frontend/dist`) is served by the FastAPI app when it exists; `/api` always wins.
-Nothing is deployed by this slice (web hosting is INF-05).
+Nothing is deployed by this slice; hosting and the publish steps are in the
+[INF-07 runbook](../../infra/modules/web/README.md).
 
 ```powershell
 cd src\webapp\frontend

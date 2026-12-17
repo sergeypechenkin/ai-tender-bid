@@ -1,6 +1,6 @@
 # User guide
 
-> **Status.** The web UI, job and output API, chat and processing pipeline are implemented and tested offline. The shared `dev` environment has private backends; the web host and the first end-to-end run on it are still pending (see the [runbook](runbook.md#7-end-to-end-acceptance-run-human-run)). Until then, `VITE_MOCK_PENDING=true` simulates the run, its outputs and chat with synthetic data, and a banner says so. A cancel request is honoured at the next step boundary (the step in progress finishes first), after which the Job shows `cancelled` and partial outputs are removed; Retry then resumes from the completed steps (ORC-04). Use synthetic data in `dev`.
+> **Status.** The web UI, job and output API, chat and processing pipeline are implemented and tested offline. The shared `dev` environment has private backends; the web app is deployed there, but the first end-to-end run is still pending (see the [runbook](runbook.md#7-end-to-end-acceptance-run-human-run)). Until then, `VITE_MOCK_PENDING=true` simulates the run, its outputs and chat with synthetic data, and a banner says so. A cancel request is honoured at the next step boundary (the step in progress finishes first), after which the Job shows `cancelled` and partial outputs are removed; Retry then resumes from the completed steps (ORC-04). Use synthetic data in `dev`.
 
 ## 1. Sign in
 Use your organisation Entra ID account. Access requires membership of the allowed security group; administrators (app role `Catalog.Admin`) additionally see the catalog page.

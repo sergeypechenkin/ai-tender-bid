@@ -20,6 +20,10 @@ param retentionDays int = 30
 @maxValue(90)
 param keyVaultSoftDeleteDays int = 7
 param allowedGroupObjectId string = ''
+@description('Entra tenant ID for user tokens (identifier). Defaults to the deployment tenant.')
+param entraTenantId string = tenant().tenantId
+@description('Application (client) ID of the API app registration; the audience of the access token.')
+param entraAudience string = ''
 param tags object = {}
 param reasoningDeployment modelDeploymentType = loadJsonContent('model-deployments.json').reasoning
 param smallDeployment modelDeploymentType = loadJsonContent('model-deployments.json').classifier
@@ -48,6 +52,8 @@ module platform 'platform.bicep' = {
     retentionDays: retentionDays
     keyVaultSoftDeleteDays: keyVaultSoftDeleteDays
     allowedGroupObjectId: allowedGroupObjectId
+    entraTenantId: entraTenantId
+    entraAudience: entraAudience
     tags: tags
     reasoningDeployment: reasoningDeployment
     smallDeployment: smallDeployment
@@ -83,6 +89,8 @@ output DOCUMENT_INTELLIGENCE_ENDPOINT string = platform.outputs.DOCUMENT_INTELLI
 output FOUNDRY_ACCOUNT_NAME string = platform.outputs.FOUNDRY_ACCOUNT_NAME
 output FOUNDRY_PROJECT_ENDPOINT string = platform.outputs.FOUNDRY_PROJECT_ENDPOINT
 output MODEL_DEPLOYMENT_NAMES object = platform.outputs.MODEL_DEPLOYMENT_NAMES
+output WEB_APP_NAME string = platform.outputs.WEB_APP_NAME
+output WEB_APP_HOSTNAME string = platform.outputs.WEB_APP_HOSTNAME
 output WORKER_APP_NAME string = platform.outputs.WORKER_APP_NAME
 output WORKER_HOST_STORAGE_NAME string = platform.outputs.WORKER_HOST_STORAGE_NAME
 output DURABLE_TASK_SCHEDULER_ENDPOINT string = platform.outputs.DURABLE_TASK_SCHEDULER_ENDPOINT

@@ -20,7 +20,7 @@ Document Intelligence, Foundry, Durable Task Scheduler
 - **Reaching the backends.** Private services are only reachable from the VNet or from a machine on a **peered network** whose DNS forwards the `privatelink` zones to Azure. The peering and the DNS-zone links to the VNet of that DNS server are a human step with network rights, not managed by the pipeline (template parameters `peerVirtualNetworkId` and `dnsLinkedVirtualNetworks`, or `az network vnet peering create` / `az network private-dns link vnet create`); the remote peering side and the DNS forwarding are managed outside this repository; verify both peerings show `Connected`, there is no address-space overlap, and a private FQDN resolves to a private IP (`Resolve-DnsName <storage-account>.blob.core.windows.net`). CI and GitHub-hosted runners have no private path, so they only build Bicep and run what-if/deploy through ARM.
 - Data-plane work (publishing worker code, catalog ingestion, model validation, index bootstrap, live acceptance) is run by a human from a peered machine with their own Entra identity.
 
-**Not yet delivered:** the App Service web host and the Entra app registration, security group and `Catalog.Admin` app role are not in IaC (INF-05); create them by hand following [section 5](#5-entra-sign-in-and-the-web-host) until then. Retry and cancellation (ORC-04) are implemented and tested offline only.
+**Not yet delivered:** deployment-on-merge (INF-05). The Entra app registrations, security group and `Catalog.Admin` role are created by hand ([section 5](#5-web-app-entra-sign-in-and-publish)). Retry and cancellation (ORC-04) are implemented and tested offline only.
 
 ## 2. Access you need
 
@@ -75,13 +75,11 @@ az functionapp function list --resource-group rg-tender-dev --name $app --query 
 - The queue starter stays **disabled** by default (`AzureWebJobs.package_job_starter.Disabled=true`) so synthetic or stale messages are not consumed. A human enables it only for an acceptance run ([section 7](#7-end-to-end-acceptance-run-human-run)). `package_cleanup` is enabled by default.
 - Details of the worker (resources, identities, RBAC, pipeline): [worker runbook](../infra/modules/worker/README.md).
 
-## 5. Entra sign-in and the web host
+## 5. Web app: Entra sign-in and publish
 
-Not provisioned by IaC yet (INF-05). The API validates Entra v2 bearer tokens (authorization code + PKCE in the SPA; no secrets):
-1. App registration for the API (audience `api://<api-application-id>`) and a SPA registration for the frontend; add `groups` to the token and define the app role `Catalog.Admin`.
-2. One security group of allowed users (its object ID is `allowedGroupObjectId`); assign admins the role.
-3. API settings (identifiers only): `TRA_ENTRA_TENANT_ID`, `TRA_ENTRA_AUDIENCE`, `TRA_ALLOWED_GROUP_ID`, optional `TRA_ADMIN_ROLE`, plus the backend endpoints, `TRA_RETENTION_DAYS` (must equal the infrastructure `retentionDays`) and the deployment names. Frontend settings are `VITE_*` (see [`src/webapp/README.md`](../src/webapp/README.md)).
-4. The web host uses the `web` managed identity and the `snet-app-egress` subnet; its grants are already in IaC and are listed in the [data module](../infra/modules/data/README.md#workload-roles-all-identity-based).
+The web app is deployed with the platform template (INF-07): a Basic B1 App Service plan and one web app in the same private environment, with public ingress, Entra ID enforced in the app (not Easy Auth), VNet-integrated egress to the private backends, and the `web` managed identity. SCM and FTP basic authentication are off, so a human publishes it with Entra (Website Contributor on the app). `deploy-dev.yml` passes the `azure-dev` variables `TRA_ENTRA_AUDIENCE` (API app client ID) and `TRA_ALLOWED_GROUP_ID` (group object ID); keep them set, because every deployment rewrites the app settings.
+
+The Entra app registrations, the allowed security group, the `Catalog.Admin` role, the frontend build, packaging (`tools/package_web.py`), the publish command and the web acceptance checks are in the [web app runbook](../infra/modules/web/README.md); they are not repeated here. Settings and the grants of the `web` identity are listed there and in the [data module](../infra/modules/data/README.md#workload-roles-all-identity-based).
 
 ## 6. Mocked local development vs Azure integration
 
@@ -112,7 +110,7 @@ Run each with `python -m pytest <file> -m integration`; required settings are in
 
 ## 7. End-to-end acceptance run (human-run)
 
-Goal: one synthetic package goes from upload to downloadable outputs in `dev`. It needs the web host and Entra setup of [section 5](#5-entra-sign-in-and-the-web-host); until they exist the run cannot be completed. Never use real tender data, and never attach the web identity to the worker or grant yourself data roles to work around a gap.
+Goal: one synthetic package goes from upload to downloadable outputs in `dev`. It needs the web app published and the Entra setup of [section 5](#5-web-app-entra-sign-in-and-publish). Never use real tender data, and never attach the web identity to the worker or grant yourself data roles to work around a gap.
 
 Preconditions (check, do not assume):
 1. The latest `main` is deployed (infrastructure plan reviewed, [section 3](#3-deploy-dev-infrastructure)) and the worker published ([section 4](#4-publish-worker-code)).
@@ -150,7 +148,7 @@ A configured but unreadable or malformed profile fails the run with a content-fr
 ## 9. Catalog refresh
 
 The catalog (PDF, DOCX or XLSX files) is ingested once and refreshed on demand. Catalog values only ever appear as `suggested` with a catalog reference. Ingestion mirrors the `catalog` container into the persistent `catalog-chunks` index; see [ingestion](ingestion.md#catalog-ingestion-sug-01). It is not triggered automatically.
-1. Upload files (synthetic only) to the `catalog` container as `<uuid>/<file name>`: through the admin page or `PUT /api/catalog/uploads` once the web host exists, or `az storage blob upload --auth-mode login ...` from a peered machine. To remove a document, delete its blob (`DELETE /api/catalog/files/{uuid}/{filename}` or `az storage blob delete`).
+1. Upload files (synthetic only) to the `catalog` container as `<uuid>/<file name>`: through the admin page or `PUT /api/catalog/uploads` on the deployed web app, or `az storage blob upload --auth-mode login ...` from a peered machine. To remove a document, delete its blob (`DELETE /api/catalog/files/{uuid}/{filename}` or `az storage blob delete`).
 2. From a peered machine, set the endpoints (identifiers only): `TRA_STORAGE_BLOB_ENDPOINT`, `TRA_SEARCH_ENDPOINT`, `TRA_DOCUMENT_INTELLIGENCE_ENDPOINT`, `TRA_FOUNDRY_PROJECT_ENDPOINT` (deployment outputs), then run `python -m src.suggestions.catalog` after `az login`. It prints counts and issue codes only.
 3. Re-running is safe and idempotent; an empty container empties the index. Check with `CATALOG_LIVE=1 python -m pytest tests\integration\test_catalog_live.py -m integration`.
 
