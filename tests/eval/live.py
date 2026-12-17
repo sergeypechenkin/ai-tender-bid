@@ -165,6 +165,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be at least 1")
+    if args.api_url and not args.api_url.startswith("https://"):
+        parser.error("--api-url must start with https:// (a bearer token is sent)")
     if (args.input_price is None) != (args.output_price is None):
         parser.error("give both --input-price and --output-price, or neither")
     price = Price(args.input_price, args.output_price) if args.input_price is not None else None

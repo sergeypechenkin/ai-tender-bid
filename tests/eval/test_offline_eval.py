@@ -164,6 +164,11 @@ async def test_conflict_and_suggestion_scoring_check_sources_and_references() ->
     run = await run_package("package_a_xlsx_quote")
     label = run.package.expected["conflicts"][0]
     assert conflict_found(run.final, label)
+    respelled = {
+        **label,
+        "candidates": [{**c, "value": f"{c['value']}.0"} for c in label["candidates"]],
+    }
+    assert conflict_found(run.final, respelled)  # 90.0 is 90: numbers, not strings, are compared
     wrong_source = {
         **label,
         "candidates": [{**c, "source_document": "sources/other.pdf"} for c in label["candidates"]],

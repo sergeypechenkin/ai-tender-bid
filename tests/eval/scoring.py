@@ -65,16 +65,17 @@ def label_correct(
 def conflict_found(values: Sequence[FieldValue], label: dict[str, Any]) -> bool:
     """Reported with every candidate cited, left unresolved, and any recommendation labelled.
 
-    Candidates must match the label's value, unit, source document and revision."""
-    wanted = sorted(
-        (c["value"], c.get("unit") or "", c["source_document"], c.get("revision") or "")
-        for c in label["candidates"]
-    )
+    Candidates must match the label's source document and revision; values and units are
+    compared as numbers and unit spellings, not as raw strings."""
+    wanted = {(c["source_document"], c.get("revision") or ""): c for c in label["candidates"]}
     for v in values:
         if v.status is not Status.CONFLICT or v.value is not None:
             continue
-        got = sorted(
-            (c.value, c.unit or "", c.source_document, c.revision or "") for c in v.candidates
+        got = {(c.source_document, c.revision or ""): c for c in v.candidates}
+        same = len(got) == len(v.candidates) and got.keys() == wanted.keys()
+        same = same and all(
+            same_value(wanted[k]["value"], c.value) and same_unit(wanted[k].get("unit"), c.unit)
+            for k, c in got.items()
         )
         located = all(
             c.source_document and c.quote and (c.page is not None or c.locator)
@@ -82,7 +83,7 @@ def conflict_found(values: Sequence[FieldValue], label: dict[str, Any]) -> bool:
         )
         recommended = "recommend" in (v.notes or "").casefold()
         labelled = not recommended or "Recommendation only" in (v.notes or "")
-        if got == wanted and located and labelled:
+        if same and located and labelled:
             return True
     return False
 
