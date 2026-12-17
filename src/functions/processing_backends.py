@@ -15,10 +15,15 @@ from src.suggestions.suggest import AzureCatalogRetriever, SuggestionResult
 class ProcessingBackends(PreparationBackends):
     """Preparation's Cosmos/Blob access plus Search, the Foundry models and the profile."""
 
-    async def initialize_processing(self) -> None:
-        """Call after ``initialize_storage``; every client uses the worker's managed identity."""
+    async def initialize_outputs(self) -> None:
+        """Blob/Cosmos only (after ``initialize_storage``): enough to record or fail a Job."""
+        self.outputs = AzureIndexOutputs(
+            self.blobs.get_container_client(self.settings.outputs_container)
+        )
+
+    async def initialize_services(self) -> None:
+        """Search and Foundry clients, for activities that retrieve or call models."""
         s = self.settings
-        self.outputs = AzureIndexOutputs(self.blobs.get_container_client(s.outputs_container))
         search = await self.stack.enter_async_context(clients.search_client(s, self.credential))
         catalog = await self.stack.enter_async_context(
             clients.search_client(s, self.credential, s.catalog_search_index)

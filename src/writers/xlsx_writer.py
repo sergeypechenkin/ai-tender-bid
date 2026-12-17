@@ -120,13 +120,13 @@ def write_xlsx(
         rows.append(_source_row(location, fdef, value, written, issue))
 
     for value in unplaced:
-        fdef = defs.get(value.field_id)
-        if fdef is None:
+        missing = defs.get(value.field_id)
+        if missing is None:
             raise XlsxWriteError(f"unknown field_id {value.field_id!r}")
-        issue = "No writable slot in this template for this line item; value not written"
-        location = f"{fdef.location} (no slot)"
-        issues.append(WriteIssue(location, value.field_id, value.line_item_key, issue))
-        rows.append(_source_row(location, fdef, value, False, issue))
+        message = "No writable slot in this template for this line item; value not written"
+        location = f"{missing.location} (no slot)"
+        issues.append(WriteIssue(location, value.field_id, value.line_item_key, message))
+        rows.append(_source_row(location, missing, value, False, message))
     _add_sources_sheet(wb, rows)
     out = io.BytesIO()
     wb.save(out)
