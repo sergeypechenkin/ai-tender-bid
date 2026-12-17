@@ -269,10 +269,9 @@ def test_commitments_terms_and_yes_no_fields_are_never_eligible() -> None:
         "contact_name",
         "contact_email",
         "valves_in_scope",
-        "submission_of_drawings",
-        "inspection_and_testing",
     }
     assert "delivery_of_goods" not in keys  # commercial term
+    assert {"submission_of_drawings", "inspection_and_testing"}.isdisjoint(keys)  # schedule
 
 
 async def test_no_match_and_empty_catalog_produce_nothing_and_keep_markers() -> None:
@@ -667,3 +666,54 @@ def test_line_item_fields_are_asked_once_per_line_item() -> None:
     )
     values = [open_value("size", "A", Status.NOT_SPECIFIED), extracted("size", "B", "1")]
     assert eligible_keys(schema, values) == {("size", "A")}
+
+
+@pytest.mark.parametrize(
+    "field_def",
+    [
+        FieldDef(
+            field_id="offer", label="Offer amount", location="x", expected_type=ExpectedType.NUMBER
+        ),
+        FieldDef(
+            field_id="weeks",
+            label="Submission of drawings",
+            location="x",
+            expected_type=ExpectedType.NUMBER,
+            unit_hint="weeks",
+        ),
+        FieldDef(
+            field_id="yn", label="Is it fire-safe?", location="x", expected_type=ExpectedType.CHOICE
+        ),
+        FieldDef(field_id="dev", label="Deviations", location="x"),
+    ],
+)
+async def test_direct_group_calls_cannot_bypass_the_field_restrictions(field_def: FieldDef) -> None:
+    quote = f"{field_def.label}: 6 weeks"
+    docs: list[dict[str, Any]] = [
+        {"id": "1", "source_document": "d.pdf", "page": 1, "locator": None, "content": quote}
+    ]
+    model = ScriptedModel({(field_def.field_id, None): [("6", "weeks", quote)]})
+    outcome = await suggest_group(
+        FieldGroup(None, (field_def,)),
+        [],
+        catalog=OverlapCatalog(docs),
+        embedder=ZeroEmbedder(),
+        model=model,
+        settings=SETTINGS,
+    )
+    assert outcome.suggestions == [] and model.payloads == []
+    chunks = chunks_for(quote)
+    assert (
+        decide(field_def, (field_def.field_id, None), [sug("6", quote, "weeks")], chunks)[0] is None
+    )
+
+
+def test_apply_keeps_earlier_notes_and_is_idempotent() -> None:
+    offered = [suggestion_for("outlet_size", None)]
+    open_ = FieldValue(
+        field_id="outlet_size", status=Status.NOT_SPECIFIED, notes="1 finding dropped."
+    )
+    (applied,) = apply_suggestions([open_], offered)
+    assert applied.status is Status.SUGGESTED and "1 finding dropped." in (applied.notes or "")
+    once = apply_suggestions([FieldValue(field_id="outlet_size", status=Status.VTA)], offered)
+    assert apply_suggestions(once, offered) == once

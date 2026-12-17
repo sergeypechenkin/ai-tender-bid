@@ -69,9 +69,10 @@ NOT_SUGGESTED_TYPES: Final = frozenset({ExpectedType.BOOLEAN, ExpectedType.CHOIC
 # Commercial terms are the Manufacturer's to decide; a catalog never supplies them.
 _COMMERCIAL = re.compile(
     r"\b(?:payment|warrant\w*|incoterms?|deliver\w*|lead\s+time|validity|bank|penalt\w*"
-    r"|liquidated|insurance|retention|bond)\b",
+    r"|liquidated|insurance|retention|bond|offer\w*|amount|schedule|milestone)\b",
     re.IGNORECASE,
 )
+_DURATION_UNIT = re.compile(r"(?:hours?|days?|weeks?|months?|years?)", re.IGNORECASE)
 
 log = get_logger("tra.suggestions.suggest")
 
@@ -269,6 +270,8 @@ def decide(
     chunks: Mapping[str, CatalogChunk],
 ) -> tuple[FieldValue | None, int, bool]:
     """The suggestion for one field and line item (or None), rejected count, and ambiguity."""
+    if not suggestable_field(field_def):  # also guards direct per-group calls
+        return None, len(findings), False
     verified = [v for f in findings if (v := _verify(f, field_def, chunks)) is not None]
     rejected = len(findings) - len(verified)
     if not verified:
@@ -325,9 +328,15 @@ def _index_values(values: Sequence[FieldValue]) -> dict[FieldKey, FieldValue]:
     return current
 
 
-def _is_term(field_def: FieldDef) -> bool:
+def suggestable_field(field_def: FieldDef) -> bool:
+    """A field a catalog may fill: not a Yes/No or choice answer, commitment, price or term."""
     text = " ".join([field_def.label, *field_def.synonyms])
-    return asks_for_commitment(field_def) or bool(_COMMERCIAL.search(text))
+    return not (
+        field_def.expected_type in NOT_SUGGESTED_TYPES
+        or asks_for_commitment(field_def)
+        or _COMMERCIAL.search(text)
+        or _DURATION_UNIT.fullmatch((field_def.unit_hint or "").strip())
+    )
 
 
 def eligible_keys(schema: FieldSchema, values: Sequence[FieldValue]) -> set[FieldKey]:
@@ -339,8 +348,7 @@ def eligible_keys(schema: FieldSchema, values: Sequence[FieldValue]) -> set[Fiel
         for key in schema_keys(schema)
         if (v := current.get(key)) is not None
         and v.status in SUGGESTABLE
-        and by_id[key[0]].expected_type not in NOT_SUGGESTED_TYPES
-        and not _is_term(by_id[key[0]])
+        and suggestable_field(by_id[key[0]])
     }
 
 
@@ -394,6 +402,9 @@ async def suggest_group(
     """
     started = time.monotonic()
     outcome = SuggestionOutcome()
+    group = replace(group, fields=tuple(f for f in group.fields if suggestable_field(f)))
+    if not group.fields:
+        return outcome
     chunks, embedding_tokens = await retrieve_catalog_context(
         group, known, catalog=catalog, embedder=embedder
     )
@@ -508,7 +519,8 @@ def apply_suggestions(
         if offer is None or v.status is Status.SUGGESTED:
             merged.append(v)
         elif v.status is Status.NOT_SPECIFIED:
-            merged.append(offer)
+            notes = " ".join(p for p in (v.notes, offer.notes) if p)
+            merged.append(offer.model_copy(update={"notes": notes or None}))
         elif v.status in MARKER_STATUSES:
             ref = offer.catalog_reference
             assert ref is not None  # validated above
@@ -518,7 +530,12 @@ def apply_suggestions(
                 f"Catalog suggestion (not applied; {v.status.value.upper()} marker kept): "
                 f"{shown} ({ref.document}, {where})."
             )
-            merged.append(v.model_copy(update={"notes": " ".join(p for p in (v.notes, note) if p)}))
+            if note in (v.notes or ""):  # already applied: keep re-runs idempotent
+                merged.append(v)
+            else:
+                merged.append(
+                    v.model_copy(update={"notes": " ".join(p for p in (v.notes, note) if p)})
+                )
         else:
             merged.append(v)
     return merged
