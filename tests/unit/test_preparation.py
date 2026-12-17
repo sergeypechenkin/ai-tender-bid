@@ -252,7 +252,8 @@ async def test_a_page_excluded_by_the_content_filter_is_reported_on_the_package(
         pid = await _package(client)
         await client.put(f"/api/packages/{pid}/uploads?filename=data.txt", content=b"synthetic")
         await client.post(f"/api/packages/{pid}/prepare")
-        await run_preparation(env.queue.messages[-1], Backend(env, blobs), store)
+        message = env.queue.messages[-1]
+        await run_preparation(message, Backend(env, blobs), store)
         package = (await client.get(f"/api/packages/{pid}")).json()
         assert package["preparation_status"] == "prepared"
         (issue,) = package["preparation_issues"]
@@ -261,6 +262,8 @@ async def test_a_page_excluded_by_the_content_filter_is_reported_on_the_package(
             "page 2",
             package["files"][0]["id"],
         )
+        job = (await client.get(f"/api/packages/{pid}/jobs/{message.job_id}")).json()
+        assert [i["code"] for i in job["issues"]] == ["page_excluded"]
 
 
 def test_orchestration_retries_and_records_exhausted_failure() -> None:

@@ -363,8 +363,8 @@ def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[Pre
             message=(
                 f"Excluded from the {STEP_LABELS[step]}: "
                 f"{'catalog document ' if p.catalog else ''}'{_safe_stem(p.document)}' "
-                f"({p.location}) was rejected by the content filter. No value was taken from it; "
-                "anything that depended on it is reported as not specified."
+                f"({p.location}) was rejected by the content filter. No value was taken from it "
+                "in this step; anything that depended on it is reported as not specified."
             ),
             path=p.location,
             file_id=p.file_id,
@@ -493,11 +493,17 @@ async def _records(store: ProcessingStore, package_id: str) -> dict[str, StepRec
     return found
 
 
-def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
+def _sync(
+    job: Job,
+    records: dict[str, StepRecord],
+    settings: Settings,
+    issues: list[PreparationIssue] | None = None,
+) -> None:
     """Recompute completed steps, timings, tokens and cost from the stored records.
 
     ``writing`` is completed only by its own record activity: its outputs are deleted when a run
-    is cancelled or fails, so a stored record alone does not mean the files exist.
+    is cancelled or fails, so a stored record alone does not mean the files exist. ``issues``
+    (from ``_job_issues``) replace the Job's issues when given.
     """
     for step in STEPS:
         record = records.get(step)
@@ -507,11 +513,14 @@ def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
             job.timings[step] = record.seconds
     job.token_usage = merge_usage(u for r in records.values() for u in r.usage)
     job.cost_estimate = estimate_cost(job.token_usage, settings.model_prices)
-    job.issues = _record_issues(records)
+    if issues is not None:
+        job.issues = issues
 
 
-def _record_issues(records: dict[str, StepRecord]) -> list[PreparationIssue]:
-    return _merge_issues(records[step].issues for step in STEPS if step in records)
+def _job_issues(package: PreparedPackage, records: dict[str, StepRecord]) -> list[PreparationIssue]:
+    """Pages excluded while preparing the package, then what each processing step excluded."""
+    pages = [i for i in package.preparation_issues if i.code == "page_excluded"]
+    return _merge_issues([pages, *(records[s].issues for s in STEPS if s in records)])
 
 
 def _advance(job: Job, step: str) -> None:
@@ -621,7 +630,7 @@ async def start_processing(
             refs.append(TemplateRef(id=file.id, groups=len(template_groups(template))))
 
         records = await _records(backend.outputs, package.id)
-        _sync(job, records, settings)
+        _sync(job, records, settings, _job_issues(package, records))
         # A retry carries the earlier attempt's list; its writing is done only once written again.
         if "writing" in job.completed_steps:
             job.completed_steps.remove("writing")
@@ -874,7 +883,9 @@ async def write_report(
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
         notes: list[str] = list(summary.notes)
-        notes.extend(i.message for i in _record_issues(await _records(backend.outputs, package.id)))
+        notes.extend(
+            i.message for i in _job_issues(package, await _records(backend.outputs, package.id))
+        )
         for number, file in enumerate(
             sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1
         ):
@@ -924,7 +935,8 @@ async def record_step(
             issues=_merge_issues(r.issues for r in results),
         )
         await _write(backend.outputs, step_path(package.id, step), record)
-        _sync(job, await _records(backend.outputs, package.id), settings)
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings, _job_issues(package, records))
         _advance(job, step)
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
@@ -956,7 +968,8 @@ async def complete_processing(
         job = await backend.get_job(message)
         if job.status in TERMINAL:
             return
-        _sync(job, await _records(backend.outputs, package.id), settings)
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings, _job_issues(package, records))
         if any(step not in job.completed_steps for step in STEPS):
             raise ValueError("Processing steps are incomplete")
         # Read the request as late as possible: it narrows (not closes) the window in which a

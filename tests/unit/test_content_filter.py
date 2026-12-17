@@ -15,6 +15,7 @@ import httpx
 import openai
 import pytest
 
+from src.commercial.summary import find_markers
 from src.extraction.fields import EXCLUDED_NOTE, FieldGroup, ModelReply, extract_group
 from src.extraction.fields import Finding as ModelFinding
 from src.ingestion.extract import Block
@@ -24,7 +25,7 @@ from src.shared.content_filter import (
     is_content_filter_error,
 )
 from src.shared.safe_logging import install_safe_record_factory
-from src.shared.schemas import FieldDef, Status, SummaryItem
+from src.shared.schemas import Candidate, Conflict, FieldDef, Status, SummaryItem
 from src.suggestions.suggest import suggest_group
 from tests.extraction_harness import PACKAGE_ID, SETTINGS, ZeroEmbedder
 from tests.unit import test_catalog_suggestions as catalog_tests
@@ -119,6 +120,13 @@ async def test_a_rejection_without_passages_fails() -> None:
 async def test_the_call_budget_fails_the_step() -> None:
     with pytest.raises(openai.BadRequestError):
         await call_excluding(list(range(16)), Recorder(bad=list(range(16))), max_calls=6)
+
+
+async def test_the_call_budget_is_a_hard_cap_including_sibling_requests() -> None:
+    call = Recorder(bad=[1])
+    with pytest.raises(openai.BadRequestError):
+        await call_excluding([0, 1, 2, 3], call, max_calls=5)
+    assert len(call.requests) <= 5
 
 
 async def test_other_errors_propagate_unchanged() -> None:
@@ -279,6 +287,45 @@ async def test_summary_completes_with_the_injected_passage_excluded() -> None:
     assert model.rejected <= 7
 
 
+async def test_a_passage_rejected_in_a_later_request_leaves_nothing_in_the_summary() -> None:
+    script = {
+        **summary_tests.SCRIPT_A,
+        "liquidated_damages": [
+            *summary_tests.SCRIPT_A["liquidated_damages"],
+            {"label": "Mentioned", "text": "liquidated damages", "quote": "liquidated damages"},
+        ],
+    }
+
+    class RiskFilter(summary_tests.ScriptedModel):
+        async def generate(
+            self, *, system: str, user: str, schema_name: str, schema: dict[str, Any]
+        ) -> Any:
+            if schema_name == "RiskExtraction" and INJECTION in user:
+                raise content_filter_error()
+            return await super().generate(
+                system=system, user=user, schema_name=schema_name, schema=schema
+            )
+
+    def sources(result: Any) -> set[str]:
+        return {i.source_document for i in summary_tests.all_items(result.summary)}
+
+    baseline = await summary_tests.run(
+        summary_tests.package_a(), summary_tests.ScriptedModel(script, [])
+    )
+    assert "general_notes.docx" in sources(baseline)  # accepted in the group request
+
+    result = await summary_tests.run(summary_tests.package_a(), RiskFilter(script, []))
+    assert [p.document for p in result.excluded] == ["general_notes.docx"]
+    assert "general_notes.docx" not in sources(result)
+
+
+def test_marker_lines_of_an_excluded_passage_are_not_copied_into_the_summary() -> None:
+    file = summary_tests.pf("notes.docx", "a4")
+    blocks = [("Intro\nOrifice VTA (advise)", None, "paragraph:1")]
+    assert len(find_markers(file, blocks)) == 1
+    assert find_markers(file, blocks, ["Intro Orifice VTA (advise)"]) == []
+
+
 async def test_summary_fails_when_every_request_is_rejected() -> None:
     class Rejecting(summary_tests.ScriptedModel):
         async def generate(
@@ -389,3 +436,55 @@ async def test_a_rejected_summary_item_is_excluded_and_cannot_be_an_answer() -> 
     assert got["delivery_of_goods"].status is Status.NOT_SPECIFIED
     assert answers.excluded == [ExcludedPassage("general_notes.docx", None, "paragraph:3")]
     assert all(INJECTION not in json.dumps(p) for p in model.payloads)
+
+
+async def test_a_conflict_with_an_excluded_candidate_is_not_copied_into_answers() -> None:
+    summary = answer_tests._summary()
+    item = summary.tc_highlights[0].model_copy(
+        update={"quote": f"{INJECTION} Warranty is 24 months from commissioning."}
+    )
+    summary = summary.model_copy(
+        update={
+            "tc_highlights": [item],
+            "conflicts": [
+                Conflict(
+                    label="Warranty",
+                    candidates=[
+                        Candidate(
+                            value="24 months",
+                            source_document=item.source_document,
+                            locator="p1",
+                            quote=item.quote,
+                        ),
+                        Candidate(
+                            value="12 months",
+                            source_document="other.docx",
+                            locator="p2",
+                            quote="Warranty is 12 months.",
+                        ),
+                    ],
+                )
+            ],
+        }
+    )
+    field = FieldDef(field_id="w", label="Warranty period", location="Quote!B11")
+    probe = answer_tests.FakeModel()
+    await answer_tests._answer([field], probe, summary=summary)
+    sid = next(i["id"] for i in probe.payloads[0]["summary_items"] if i["label"] == item.label)
+
+    class Model(answer_tests.FakeModel):
+        async def generate(
+            self, *, system: str, user: str, schema_name: str, schema: dict[str, Any]
+        ) -> Any:
+            if INJECTION in user:
+                raise content_filter_error()
+            return await super().generate(
+                system=system, user=user, schema_name=schema_name, schema=schema
+            )
+
+    for pointer in (sid, "C1"):
+        got = await answer_tests._answer(
+            [field], Model({"w": {"summary_id": pointer}}), summary=summary
+        )
+        assert got["w"].status is Status.NOT_SPECIFIED and not got["w"].candidates
+        assert INJECTION not in got["w"].model_dump_json()

@@ -140,7 +140,7 @@ async def test_page_rejected_by_the_content_filter_is_excluded_not_fatal() -> No
     assert doc["blocks"] == []  # nothing of the page is indexed or used
     assert [(i["code"], i["page"]) for i in doc["issues"]] == [("page_excluded", 1)]
     assert "SECRET" not in json.dumps(doc) and outcome.complete  # a rejection is not retried
-    assert outcome.usage.vision_pages == 0
+    assert outcome.usage.vision_pages == 1  # the rejected attempt counts toward the page limit
 
 
 async def test_other_vision_errors_still_fail_the_file() -> None:

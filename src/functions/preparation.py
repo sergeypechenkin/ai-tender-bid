@@ -197,17 +197,18 @@ async def classify(
         manifest = await _manifest(store, message)
         texts: dict[str, str] = {}
         issues = list(manifest.issues)
+        excluded_pages: list[PreparationIssue] = []
         for file in manifest.files:
             source_id = file.duplicate_of or file.id
             content = await store.read(output_path(settings, message.package_id, source_id))
             if content is None:
                 raise ValueError("Extracted output is missing")
             document = json.loads(content)
-            issues.extend(
+            excluded_pages.extend(
                 PreparationIssue(
                     code="page_excluded",
-                    message=f"Page {issue.get('page')} was rejected by the content filter and "
-                    "is excluded; nothing was taken from it.",
+                    message=f"'{file.name}': page {issue.get('page')} was rejected by the content "
+                    "filter and is excluded; nothing was taken from it.",
                     path=f"page {issue.get('page')}",
                     file_id=file.id,
                 )
@@ -224,7 +225,10 @@ async def classify(
                 )
                 continue
             texts[file.id] = "\n".join(block["text"] for block in document["blocks"])
-        await backend.publish(message, classify_prepared_files(manifest.files, texts), issues)
+        job.issues = excluded_pages
+        await backend.publish(
+            message, classify_prepared_files(manifest.files, texts), [*issues, *excluded_pages]
+        )
     for step in ("normalisation", "extraction", "classification"):
         if step not in job.completed_steps:
             job.completed_steps.append(step)

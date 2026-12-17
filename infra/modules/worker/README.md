@@ -593,8 +593,9 @@ code verification. Exclusions are reported, never silently dropped:
   risk report.
 - **Scanned pages:** a page whose vision transcription is rejected is excluded from the extracted
   text (extraction issue `page_excluded`, shown as a package preparation issue).
-- **Logs** carry counts, `error_code` and `http_status` only; the rejected text is stored nowhere
-  except in the package's own files.
+- **Logs** carry counts, `error_code` and `http_status` only. The pipeline writes the rejected text
+  nowhere new; it remains only in the package's own files and their derived copies (the extracted
+  text and the search index entries), which retention removes with the package.
 
 The content filter and guardrail policy are not changed.
 
@@ -608,7 +609,17 @@ The content filter and guardrail policy are not changed.
   share what they learn, so each group that retrieves an excluded passage repeats the split
   (bounded by the call budget). The summary shares it across its groups.
 - Splitting can change what the model sees together: a fact stated across a rejected and an
-  accepted passage may be missed (it is then `not_specified`, never guessed).
+  accepted passage may be missed (it is then `not_specified`, never guessed). If only a
+  *combination* of passages is rejected while each half is accepted, the halves are analysed
+  separately and nothing is excluded.
+- Exclusion is decided per step: a passage the summary excluded may be accepted by the extraction
+  prompt (a different request) and then used there with its normal quote verification. Within one
+  step nothing derived from an excluded passage is kept.
+- A `not_specified` field that might have depended on an excluded passage can still be filled
+  later by a catalog suggestion or the Manufacturer profile; those keep their own `suggested` /
+  `profile` status and reference, never `extracted`.
+- The vision transcription has no separate check that its fixed instructions are accepted; if they
+  were rejected, every scanned page would be reported as excluded.
 - Exclusions are listed in the Job record and the report; the web UI does not render
   `Job.issues` yet, and the filled templates' own `Sources & Issues` sheet does not list them.
 - Verified with fakes that raise the SDK's error shape only; not run against Azure.

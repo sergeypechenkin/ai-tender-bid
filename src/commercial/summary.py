@@ -270,6 +270,9 @@ class Passage:
         return (self.file.id, self.page, self.locator, self.content)
 
 
+RiskResult = tuple[Passage, Risk, DraftDeviation | None, SummaryItem | None]
+
+
 # --------------------------------------------------------------------------------------
 # Deterministic helpers
 # --------------------------------------------------------------------------------------
@@ -390,16 +393,22 @@ def _dedupe(items: Sequence[SummaryItem]) -> list[SummaryItem]:
 
 
 def find_markers(
-    file: PackageFile, blocks: Sequence[tuple[str, int | None, str | None]]
+    file: PackageFile,
+    blocks: Sequence[tuple[str, int | None, str | None]],
+    excluded_texts: Sequence[str] = (),
 ) -> list[SummaryItem]:
-    """``VTA`` / ``VTC`` markers in (text, page, locator) blocks; the quote is the marker line."""
+    """``VTA`` / ``VTC`` markers in (text, page, locator) blocks; the quote is the marker line.
+
+    A line that is part of an excluded passage (``excluded_texts``) is skipped.
+    """
+    skipped = [_norm(t) for t in excluded_texts]
     items: list[SummaryItem] = []
     for text, page, locator in blocks:
         if not _has_location(page, locator):
             continue
         for line in text.splitlines():
             markers = sorted(set(_MARKER.findall(line)))
-            if not markers:
+            if not markers or any(_norm(line) in t for t in skipped):
                 continue
             items.append(
                 SummaryItem(
@@ -550,19 +559,15 @@ class _Run:
             self.issues.append(SummaryIssue("item_unverified", dropped, group.key))
         return kept
 
-    async def find_risks(
-        self, prompt: Prompt
-    ) -> tuple[list[Risk], list[DraftDeviation], list[SummaryItem]]:
+    async def find_risks(self, prompt: Prompt) -> list[RiskResult]:
         passages = await self.retrieve(RISK_QUERIES)
         if not passages:
-            return [], [], []
+            return []
         replies, by_id = await self.ask_passages(
             prompt, "", passages, RiskExtraction, "RiskExtraction"
         )
         findings = [f for raw in replies for f in RiskExtraction.model_validate_json(raw).risks]
-        risks: list[Risk] = []
-        drafts: list[DraftDeviation] = []
-        decisions: list[SummaryItem] = []
+        results: list[RiskResult] = []
         dropped = 0
         for finding in findings:
             passage = by_id.get(finding.passage_id)
@@ -583,27 +588,29 @@ class _Run:
                 locator=locator,
                 quote=finding.quote,
             )
-            risks.append(risk)
-            if finding.commitment:
-                decisions.append(
-                    _decision(_item(finding.title, "", passage, finding.quote, location=locator))
+            decision = (
+                _decision(_item(finding.title, "", passage, finding.quote, location=locator))
+                if finding.commitment
+                else None
+            )
+            draft = (
+                DraftDeviation(
+                    kind=finding.draft.kind,
+                    title=finding.title,
+                    draft_text=finding.draft.draft_text,
+                    clause_reference=clause,
+                    source_document=passage.file.name,
+                    page=passage.page,
+                    locator=passage.locator,
+                    quote=finding.quote,
                 )
-            if finding.draft is not None:
-                drafts.append(
-                    DraftDeviation(
-                        kind=finding.draft.kind,
-                        title=finding.title,
-                        draft_text=finding.draft.draft_text,
-                        clause_reference=clause,
-                        source_document=passage.file.name,
-                        page=passage.page,
-                        locator=passage.locator,
-                        quote=finding.quote,
-                    )
-                )
+                if finding.draft is not None
+                else None
+            )
+            results.append((passage, risk, draft, decision))
         if dropped:
             self.issues.append(SummaryIssue("item_unverified", dropped, "risks"))
-        return risks, drafts, decisions
+        return results
 
     async def scan_markers(self) -> list[SummaryItem]:
         items: list[SummaryItem] = []
@@ -617,7 +624,10 @@ class _Run:
             except (ValueError, KeyError, TypeError):
                 self.issues.append(SummaryIssue("extraction_invalid", file_id=file.id))
                 continue
-            items.extend(find_markers(file, [(b.text, b.page, b.locator) for b in blocks]))
+            excluded_texts = [k[3] for k in self.excluded if k[0] == file.id]
+            items.extend(
+                find_markers(file, [(b.text, b.page, b.locator) for b in blocks], excluded_texts)
+            )
         return items
 
 
@@ -737,8 +747,18 @@ async def build_tender_summary(
     risks: list[Risk] = []
     decisions: list[SummaryItem] = []
 
-    for group in GROUPS:
-        found = await run.extract_group(extraction_prompt, group)
+    # A passage can be accepted in one request and rejected in another; once excluded, nothing
+    # derived from it may stay, so every result is collected before any is used.
+    gathered = [(group, await run.extract_group(extraction_prompt, group)) for group in GROUPS]
+    risk_results = await run.find_risks(risk_prompt)
+    markers = await run.scan_markers()
+    gathered = [
+        (group, [(i, p) for i, p in found if p.key not in run.excluded])
+        for group, found in gathered
+    ]
+    risk_results = [r for r in risk_results if r[0].key not in run.excluded]
+
+    for group, found in gathered:
         if group.scalar:
             reported = (
                 _conflict_for(group.key, group.label, found, by_text=False) if found else None
@@ -778,10 +798,9 @@ async def build_tender_summary(
         for (found_item, _), item in zip(unique, items, strict=True):
             if found_item.commitment or group.target in ("guarantees", "liquidated_damages"):
                 decisions.append(_decision(item))
-    found_risks, drafts, risk_decisions = await run.find_risks(risk_prompt)
-    risks.extend(found_risks)
-    decisions.extend(risk_decisions)
-    markers = await run.scan_markers()
+    drafts = [d for _, _, d, _ in risk_results if d is not None]
+    risks.extend(r for _, r, _, _ in risk_results)
+    decisions.extend(d for _, _, _, d in risk_results if d is not None)
 
     summary = TenderSummary(
         key_dates=_dedupe(fields["key_dates"]),

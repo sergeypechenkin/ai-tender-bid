@@ -85,9 +85,12 @@ async def call_excluding[P, R](
     excluded: list[P] = []
     calls = 0
     checked_instructions = False
+    last_rejection: Exception | None = None
 
     async def attempt(batch: Sequence[P]) -> None:
-        nonlocal calls, checked_instructions
+        nonlocal calls, checked_instructions, last_rejection
+        if last_rejection is not None and calls >= max_calls:
+            raise last_rejection  # the budget is a hard cap, siblings included
         calls += 1
         try:
             results.append(await call(batch))
@@ -95,7 +98,7 @@ async def call_excluding[P, R](
         except Exception as exc:
             if not is_content_filter_error(exc):
                 raise
-            rejection = exc
+            rejection = last_rejection = exc
         log.warning(
             "content_filter.rejected",
             count=len(batch),
@@ -105,14 +108,14 @@ async def call_excluding[P, R](
         if not batch:
             raise rejection
         if not checked_instructions:
+            if calls >= max_calls:
+                raise rejection
             checked_instructions = True
             calls += 1
             await call([])  # raises when the instructions alone are rejected
         if len(batch) == 1:
             excluded.append(batch[0])
             return
-        if calls >= max_calls:
-            raise rejection
         middle = len(batch) // 2
         await attempt(batch[:middle])
         await attempt(batch[middle:])

@@ -50,6 +50,7 @@ from src.shared.schemas import (
     JobStatus,
     ManufacturerProfile,
     PackageFile,
+    PreparationIssue,
     PreparedPackage,
     Status,
     TokenUsage,
@@ -498,6 +499,13 @@ async def test_content_filter_rejection_excludes_the_passage_and_the_job_still_s
     install_safe_record_factory()
     caplog.set_level(logging.DEBUG)
     world = build_world("package_a_xlsx_quote")
+    page_issue = PreparationIssue(
+        code="page_excluded",
+        message="'scan.pdf': page 1 was rejected by the content filter and is excluded.",
+        path="page 1",
+        file_id="s1",
+    )
+    world.package.preparation_issues = [page_issue]
     world.structured_model.reject = INJECTION
     world.field_model.reject = INJECTION
     run = await world_run(world)
@@ -516,6 +524,7 @@ async def test_content_filter_rejection_excludes_the_passage_and_the_job_still_s
     report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
     text = " ".join(p.text for p in report.paragraphs)
     assert "Completeness notes" in text and summary_issue.message in text
+    assert page_issue in job.issues and page_issue.message in text  # from preparation
     filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))
     cells = [
         str(c.value)

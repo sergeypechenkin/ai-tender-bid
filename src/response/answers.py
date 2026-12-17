@@ -170,6 +170,12 @@ def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
 # --- model pointing step ---------------------------------------------------------------------
 
 
+def _rank(proposal: Proposal) -> int:
+    if proposal.summary_id:
+        return 2
+    return int(bool(proposal.profile_attribute or proposal.value))
+
+
 async def _propose(
     model: StructuredModel,
     settings: Settings,
@@ -243,10 +249,9 @@ async def _propose(
                 key = (proposal.field_id, None)
                 if proposal.field_id in wanted and proposal.line_item_key is None:
                     kept = proposals.get(key)
-                    # Replies from separate requests: an informative proposal beats an empty one.
-                    if kept is None or not (
-                        kept.summary_id or kept.profile_attribute or kept.value
-                    ):
+                    # Replies of separate requests: a tender pointer beats a profile or value
+                    # one, which beats an empty proposal; otherwise the first stays.
+                    if kept is None or _rank(proposal) > _rank(kept):
                         proposals[key] = proposal
     usage = []
     if open_fields:
@@ -525,8 +530,16 @@ async def answer_form(
     proposals, usage, excluded = await _propose(model, settings, to_ask, sources, conflicts)
     result.token_usage = usage
     result.excluded = list(excluded.values())
-    # An excluded summary item was never shown to the model; no answer may come from it.
-    sources = {sid: s for sid, s in sources.items() if sid not in excluded}
+    # An excluded summary item was never shown to the model; no answer may come from it. A
+    # conflict that lists it as a candidate would still copy its value and quote, so it and the
+    # items linked to it are set aside too (their slots stay unresolved).
+    touched = {id(s.conflict) for sid, s in sources.items() if sid in excluded and s.conflict}
+    conflicts = {cid: c for cid, c in conflicts.items() if id(c) not in touched}
+    sources = {
+        sid: s
+        for sid, s in sources.items()
+        if sid not in excluded and not (s.conflict and id(s.conflict) in touched)
+    }
 
     rejected = 0
     for key in pending:

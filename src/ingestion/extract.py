@@ -425,6 +425,7 @@ async def extract_paginated(
                     if not is_content_filter_error(exc):
                         raise
                     # The page is excluded, not retried: nothing of it is indexed or used.
+                    usage.vision_pages += 1  # the attempt counts toward the page limit
                     log.warning(
                         "extract.page_excluded",
                         http_status=http_status(exc),
