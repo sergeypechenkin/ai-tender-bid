@@ -41,7 +41,21 @@ REPEATS = 20
 async def client() -> AsyncIterator[httpx.AsyncClient]:
     if os.environ.get("WEB03_LIVE") != "1":
         pytest.skip("Set WEB03_LIVE=1 only for explicitly approved human-run dev acceptance")
-    url, scope = os.environ["WEB03_API_URL"].rstrip("/"), os.environ["WEB03_API_SCOPE"]
+    url, scope = os.environ.get("WEB03_API_URL", ""), os.environ.get("WEB03_API_SCOPE", "")
+    origin = httpx.URL(url)
+    # Validate before acquiring a token so it can never be sent over plaintext or elsewhere.
+    if (
+        origin.scheme != "https"
+        or not origin.host
+        or origin.userinfo
+        or origin.path != "/"
+        or origin.query
+        or origin.fragment
+    ):
+        pytest.fail("WEB03_API_URL must be an HTTPS origin without credentials or a path")
+    if not scope.endswith("/.default") or any(char.isspace() for char in scope):
+        pytest.fail("WEB03_API_SCOPE must be the API application scope ending /.default")
+    url = str(origin).rstrip("/")
     async with AzureCliCredential() as credential:
         token = await credential.get_token(scope)
         async with httpx.AsyncClient(

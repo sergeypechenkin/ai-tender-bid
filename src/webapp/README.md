@@ -47,8 +47,11 @@ id and leaves a visible `queued` Job; the UI offers "Re-send to queue", which ca
 `queued` job. A package that points at a missing Job (crash between the first two steps) reads as
 "not started" and Start completes it. Retry creates the next Job before moving the package pointer;
 a Job that is never claimed is inert (nothing is enqueued) and is removed with the package.
-The worker's queue starter only starts preparation for the package's `preparation_job_id`; processing
-messages are left alone until ORC-01 handles them.
+The worker's queue starter only starts preparation for the package's `preparation_job_id`; any other
+message (a processing job) is acknowledged and dropped, because there is no consumer for it until
+ORC-01. The Job stays `queued` and "Re-send to queue" (or a repeated Start) sends it again once a
+consumer exists, so a dropped delivery is recoverable. A Job created just as deletion completes can
+be left behind; it is inert (its message is skipped for a missing package) and Cosmos TTL removes it.
 
 ## Infrastructure grants (in IaC, not yet deployed)
 - Cosmos custom role `tender-web-package-write` (create/read/replace/query, no delete/upsert)
@@ -69,7 +72,7 @@ messages are left alone until ORC-01 handles them.
 ## Known limitations (WEB-03)
 - **No pipeline yet.** The Durable pipeline (ORC-01, #37) and retry/cancel internals (ORC-04, #39)
   are not implemented. These routes work against the Job record only: a started Job stays `queued`
-  (the worker's starter leaves processing messages alone), and nothing writes outputs, so
+  (the worker's starter acknowledges and drops processing messages; re-send once ORC-01 exists), and nothing writes outputs, so
   `outputs` is empty until a pipeline run succeeds.
 - **Retry** creates a new Job carrying the old Job's recorded progress; ORC-01/ORC-04 must skip the
   steps in `completed_steps` and clean partial outputs.
@@ -78,6 +81,8 @@ messages are left alone until ORC-01 handles them.
   be started. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
 - The 2-second target is covered by an offline test against in-memory ports; the human-run check
   below measures it against a deployed API.
+- Lists (outputs, catalog files) return at most 500 blobs without pagination; a demo package has a
+  handful of outputs and the catalog is small.
 - Admin catalog operations are API-only (list, remove); the UI still only uploads.
 - Live check (human-run, needs deployed dev): `WEB03_LIVE=1 pytest -m integration tests/integration/test_processing_live.py`;
   see the module docstring for the environment variables. Never run by CI.
@@ -149,8 +154,8 @@ Configuration is identifiers only, via Vite env (`.env.example`): `VITE_ENTRA_TE
 | Area | Endpoints | State |
 |---|---|---|
 | Real (WEB-01) | create/list/get package, streamed upload, prepare, preparation job status, set role, catalog upload | Called as documented above |
-| Real since WEB-03 (#42), always | delete (asynchronous, `DELETE /api/packages/{id}`, completion = package `404`), package source content (`GET .../files/{file}/content`, used by chat citations) | Real in live mode regardless of `VITE_MOCK_PENDING`; the old "deletion is unavailable while mocked" guard is gone |
-| Real since WEB-03, when `VITE_MOCK_PENDING=false` | start processing, latest processing job, retry, cancel, outputs list and download | Simulated with `true` (default) because no pipeline runs a real job yet |
+| Real since WEB-03 (#42), always | delete (asynchronous, `DELETE /api/packages/{id}`, completion = package `404`; a deletion requested before a reload shows as "Deletion in progress") | Real in live mode regardless of `VITE_MOCK_PENDING`; the old "deletion is unavailable while mocked" guard is gone |
+| Real since WEB-03, when `VITE_MOCK_PENDING=false` | start processing, latest processing job, retry, cancel, outputs list and download, package source content (`GET .../files/{file}/content`, opened from chat citations) | Simulated with `true` (default) because no pipeline runs a real job yet; simulated citations open a synthetic source, never a real file |
 | Real (ORC-02, #31), when `VITE_MOCK_PENDING=false` | chat stream (`POST /api/packages/{id}/chat`) | Simulated with `true`: it needs the search index a pipeline run fills |
 
 `VITE_MOCK_PENDING=true` (default) now means "simulate only what needs the missing Durable

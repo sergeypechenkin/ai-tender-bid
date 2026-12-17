@@ -45,6 +45,8 @@ export interface PackageDoc {
   preparation_status: PreparationStatus;
   preparation_job_id: string | null;
   preparation_issues: PreparationIssue[];
+  /** Set by a delete request; the background cleanup removes the package later. */
+  deletion_requested_at?: string | null;
 }
 
 export interface JobError {

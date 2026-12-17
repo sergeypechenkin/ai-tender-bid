@@ -49,8 +49,8 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
                 package = await backend.get_package(package_id)
             except CosmosResourceNotFoundError:
                 return False
-            # Processing jobs share this queue and are not preparation runs: leave them queued
-            # for the pipeline (ORC-01) instead of failing them as a preparation attempt.
+            # Processing jobs share this queue and are not preparation runs. There is no consumer
+            # for them until the pipeline (ORC-01); they are dropped here and re-sent by the user.
             return package.deletion_requested_at is None and package.preparation_job_id == job_id
 
         await start_preparation(message.get_body(), client, package_available)

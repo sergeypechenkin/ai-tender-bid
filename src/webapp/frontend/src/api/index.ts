@@ -24,8 +24,8 @@ export function createApi(config: AppConfig, session: Session): Api {
   if (!config.mockPending) return { ...core, ...real };
   // The job, output, deletion and source-content routes are real, but the Durable pipeline
   // (ORC-01) that runs a job and indexes the package is not implemented. While it is missing,
-  // the run itself, its outputs and the chat that needs its index are simulated. Everything
-  // else, including package deletion and opening a source file, always uses the real backend.
+  // the run itself, its outputs and the chat that needs its index (with its citations) are
+  // simulated. Everything else, including package deletion, always uses the real backend.
   const simulated = mockPendingApi(window.localStorage, Date.now, (id) => core.getPackage(id));
   return {
     ...core,
@@ -36,6 +36,7 @@ export function createApi(config: AppConfig, session: Session): Api {
     cancelJob: simulated.cancelJob,
     listOutputs: simulated.listOutputs,
     downloadOutput: simulated.downloadOutput,
+    openSource: simulated.openSource, // simulated citations must not open real package files
     chat: simulated.chat,
   };
 }
