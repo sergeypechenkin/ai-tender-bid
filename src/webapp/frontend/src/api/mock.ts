@@ -1,5 +1,5 @@
 // Synthetic stand-in for the pipeline-dependent behaviour (job run, outputs, chat) while the
-// Durable pipeline (ORC-01) does not exist, and for the whole backend in `VITE_API_MODE=mock`.
+// Durable pipeline (ORC-01) is not deployed yet, and for the whole backend in `VITE_API_MODE=mock`.
 // State is kept in localStorage so a reload or a closed
 // browser behaves like the real, server-side state. No document content is ever involved.
 

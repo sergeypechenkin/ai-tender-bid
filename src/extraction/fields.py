@@ -87,6 +87,16 @@ log = get_logger("tra.extraction.fields")
 
 FieldKey = tuple[str, str | None]  # (field_id, line_item_key)
 
+# The XLSX parser qualifies an item key shared by several tables as <table range>:<item>,
+# for example Quote!A1:D1:X-1; only the item is written in the source documents.
+_QUALIFIED_ITEM = re.compile(r"^(?:'[^']+'|[^!]+)![A-Z]+\d+:[A-Z]+\d+:(?P<item>.+)$")
+
+
+def source_identifier(line_item_key: str) -> str:
+    """The item identifier as it appears in source text (the key itself unless table-qualified)."""
+    match = _QUALIFIED_ITEM.match(line_item_key)
+    return match.group("item") if match else line_item_key
+
 
 class ModelOutputError(ValueError):
     """The model's structured output did not match the schema; the activity can be retried."""
@@ -442,7 +452,7 @@ def _verify(
         return None
     quote = finding.quote.strip()
     # A value for one line item must come from a sentence or row that names that item.
-    if key[1] is not None and not record_mentions(quote, chunk.content, key[1]):
+    if key[1] is not None and not record_mentions(quote, chunk.content, source_identifier(key[1])):
         return None
     file = files[chunk.file_id]
     outcome = finding.outcome

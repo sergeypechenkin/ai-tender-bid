@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from typing import Any
+from typing import Any, Self
 
 from azure.core import MatchConditions
 from azure.cosmos.exceptions import CosmosAccessConditionFailedError
@@ -30,7 +30,7 @@ class PreparationBackends:
         self.settings = settings
         self.stack = AsyncExitStack()
 
-    async def __aenter__(self) -> PreparationBackends:
+    async def __aenter__(self) -> Self:
         s = self.settings
         try:
             self.credential = await self.stack.enter_async_context(clients.get_credential(s))
@@ -48,6 +48,7 @@ class PreparationBackends:
         blobs = await self.stack.enter_async_context(
             clients.blob_service_client(s, self.credential)
         )
+        self.blobs = blobs
         self.package_blobs = blobs.get_container_client(s.packages_container)
         self.store = BlobExtractionStore(blobs.get_container_client(s.outputs_container))
 

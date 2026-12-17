@@ -11,6 +11,10 @@ param networkMode string = 'public'
 param foundryProjectName string = 'tender-response'
 @description('Name of the existing vision-capable deployment.')
 param classifierDeployment string = loadJsonContent('model-deployments.json').classifier.name
+@description('Name of the existing reasoning deployment.')
+param reasoningDeployment string = loadJsonContent('model-deployments.json').reasoning.name
+@description('Name of the existing embeddings deployment.')
+param embeddingsDeployment string = loadJsonContent('model-deployments.json').embeddings.name
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = {
@@ -74,6 +78,8 @@ module worker 'modules/worker/main.bicep' = {
     documentIntelligenceEndpoint: docIntel.properties.endpoint
     foundryProjectEndpoint: 'https://${foundry.name}.services.ai.azure.com/api/projects/${foundryProjectName}'
     classifierDeployment: classifierDeployment
+    reasoningDeployment: reasoningDeployment
+    embeddingsDeployment: embeddingsDeployment
   }
 }
 

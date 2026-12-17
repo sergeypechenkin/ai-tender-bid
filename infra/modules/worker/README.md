@@ -102,13 +102,16 @@ reapplication restores that safe default. Do not enable it with real queued jobs
 1. `package_job_starter` reads a shared `JobMessage` with only `package_id` and
    `job_id` (an optional shared schema version is accepted). IDs are constrained
    to 1-100 ASCII letters/digits/underscore/hyphen, starting with a letter/digit.
-2. It queries Durable state and starts `preparation_orchestrator` using
-   `instance_id=job_id` only if `runtime_status` is absent. The Python SDK returns
+2. It reads the package and starts `preparation_orchestrator` (the message's job is the
+   package's `preparation_job_id`) or `processing_orchestrator` (it is the `processing_job_id`)
+   with `instance_id=job_id`, only if `runtime_status` is absent. The Python SDK returns
    a status object even for a missing instance. Existing instances in **any**
-   state, including completed/failed/terminated, are not restarted.
-3. The orchestrator calls normalization, fans out extraction per file, and then
+   state, including completed/failed/terminated, are not restarted. A deleting package is
+   acknowledged and dropped; a job the package does not name yet is retried.
+3. The preparation orchestrator calls normalization, fans out extraction per file, and then
    classifies and publishes prepared files and issues. Activities persist package
-   state, progress and deterministic outputs. Full processing remains ORC-01.
+   state, progress and deterministic outputs. The processing orchestrator is described in
+   [Processing pipeline (ORC-01)](#processing-pipeline-orc-01).
 
 The state check is not an atomic exactly-once claim. Concurrent deliveries can
 race. Durable IDs and the state
@@ -117,7 +120,7 @@ persistent production idempotency ledger after history purging.
 
 Malformed input fails with a fixed, content-free exception before Durable I/O;
 service failures propagate for normal queue retry/poison handling. Queue retry
-limits/concurrency are platform defaults. ORC-01 pipeline and ORC-04 retry/cancel
+limits/concurrency are platform defaults. ORC-04 retry/cancel internals
 remain separate work; retention cleanup is described under
 [Retention cleanup](#retention-cleanup-ret-01).
 
@@ -326,6 +329,171 @@ implemented MI-bound Foundry/data acceptance entry points are still needed;
 the Foundry ARM/inference credential separation, Search schema bootstrap
 identity/role and web-versus-worker negative tests remain outside this slice.
 Never attach the web identity to the worker as a workaround. Keep #5 and #6 open.
+
+## Processing pipeline (ORC-01)
+
+`processing_orchestrator` runs the processing Job that the web API creates (`Job(queued)`) and
+enqueues as `{package_id, job_id}`. The starter picks it by the package's `processing_job_id`. The
+orchestrator is deterministic and holds only IDs, counts and token summaries; all work is in
+activities. Functions own every Job transition after the API's creation.
+
+| Step (Job `completed_steps`) | Activities | Result |
+|---|---|---|
+| `template_parsing` | `processing_start_activity` | Checks the handoff (current job, prepared package), rejects unusable templates, parses the others, marks the Job `running` |
+| `indexing` | `index_activity` per source file | `package-chunks` entries (deterministic chunk ids) |
+| `summary` | `summary_activity` | `TenderSummary` and draft deviations (COM-01), stored once per package |
+| `field_extraction` | `extract_group_activity` per template field group | Verified-quote values (EXT-01), stored per group |
+| `catalog_suggestions` | `suggest_activity` per template | Merged extraction values plus verified catalog suggestions (SUG-02) |
+| `form_answering` | `answer_activity` per template | One sourced answer per slot (RSP-01); profile loaded from Blob with managed identity |
+| `writing` | `write_template_activity` per template, `write_report_activity` | Filled templates and the summary/risk report |
+
+Each step ends in `processing_record_activity` (the only fan-in writer of the Job), and
+`processing_complete_activity` marks the Job `succeeded`. Any exception after the Durable retries
+(3 attempts at a fixed 5 s interval: the Python SDK does not serialise a backoff coefficient) reaches `processing_failure_activity`, which
+marks the Job `failed` with a readable step-level message (never content).
+
+**Outputs** are written under the layout the download API already serves,
+`outputs/<kind>/<package_id>/<name>`: XLSX templates as `filled_template` (`<name> - filled.xlsx`),
+DOCX forms as `draft_answers` (`<name> - draft answers.docx`; this split by format is an
+assumption, both are filled forms in their original format), and `summary_report`
+(`Tender summary and risk report.docx`). Provenance and the `Sources & Issues` sheet or appendix
+come from the writers. The API serves outputs only for a `succeeded` run. Intermediate results live
+under `outputs/processing/<package_id>/` (not served; removed with the package by the retention
+cleanup, which deletes every top-level prefix for the package).
+
+**Replay safety.**
+- A model-calling activity first looks for its stored result (deterministic path) and returns it,
+  so a replay or duplicate delivery makes no second model call and cannot change a stored answer.
+- `index_file` writes deterministic chunk ids and deletes stale ones, so re-running never
+  duplicates index entries; outputs have deterministic names and are overwritten, never added.
+- Only sequential activities change the Job (no concurrent read-modify-write); the Job's token
+  usage and cost are recomputed from the per-step records, so a repeated record never counts twice.
+- A queue redelivery or a finished or superseded Job is a no-op (`start` returns `stop`).
+- **Retry** (a new Job for the same package, carrying recorded progress) finds the earlier
+  attempt's step records and skips `indexing`, `summary`, `field_extraction`,
+  `catalog_suggestions` and `form_answering`; `template_parsing` and `writing` are cheap and
+  deterministic and always run again. Roles are locked once processing starts, so inputs cannot
+  differ between attempts.
+
+**Accounting and tracing.** Each step's usage is recorded per deployment and prompt
+(`field_extraction:1`, `tender_summary:1`, `catalog_suggestion:1`, `form_answering:1`, embeddings)
+with a `cost_estimate` from `model_prices` in `src/shared/config.py` (unknown deployment price gives
+`null`). `timings` hold cumulative worker seconds per step (parallel activities add up; not
+wall-clock). Logs carry IDs, counts, durations, tokens and cost only; activities raise a fixed
+message and never chain the original exception, so document text cannot reach logs or Durable
+history.
+
+**Configuration.** No new endpoints: the worker needs the preparation settings plus
+`TRA_SEARCH_ENDPOINT` (already set by the template). The templates now pass the reasoning and
+embeddings deployment names (`TRA_REASONING_DEPLOYMENT`, `TRA_EMBEDDINGS_DEPLOYMENT`) from
+`infra/model-deployments.json` next to the classifier name, so non-default names work.
+`TRA_PROFILE_BLOB` (optional) locates the Manufacturer profile; without it profile fields are `[TBD]`
+and `manufacturer_decision`. The worker identity already holds Search index data contributor, Cosmos
+item and Blob contributor roles; no new resource or role.
+
+**Guards.** The activities that read or write refuse a package whose deletion was requested, and
+re-read the package's `processing_job_id` for a short bounded time (4 reads, 2 s apart) before
+failing, so a lagging Cosmos read marks the Job failed visibly instead of ending the instance with
+the Job still queued. Recording or failing a Job uses Cosmos/Blob only (no Search or Foundry
+client), so a misconfigured endpoint cannot leave a Job stuck. A duplicate whose first copy was
+marked as a template keeps the first copy's content as the source (decided by role assignment).
+Answers for XLSX line-item slots the parsed template does not expose are not written; they are
+listed in `Sources & Issues` (issue column). Drafted deviations and clarifications, including those
+that fit no form row, and notes about the filled forms are listed in the summary report.
+`index_activity` stores its result per file, so a replay does not embed the chunks again.
+
+### Known limitations (ORC-01)
+- **Cancel is not honoured.** The API records `processing_cancel_requested_at` on the package;
+  this pipeline does not read it, so a cancelled run finishes (ORC-04, #39). Likewise partial-output
+  cleanup, concurrent-start races beyond the `instance_id=job_id` check, and host-interruption
+  handling are ORC-04.
+- **Unsupported marked formats fail the Job** with a clear message (only XLSX and DOCX forms are
+  filled; PDF form filling is backlog). The API already refuses such roles, so this guards against
+  a stale or hand-edited package.
+- The `draft_answers` / `filled_template` split by format is an assumption (see above).
+- Incomplete extraction (`complete: false`) is reported by preparation (`incomplete_extraction`)
+  and not repeated by this pipeline; indexing still includes what was extracted.
+- Token totals are the usage of stored results: a model call interrupted before its result was
+  stored is repeated and only the repeat is counted. When a step fails after some of its parallel
+  activities stored results, the failed Job shows only recorded steps' usage; the retry's recorded
+  step includes the stored results. This is not a billing ledger.
+- **Fixed-interval retries.** Retries use a fixed 5 s interval, not exponential backoff; the Durable
+  Python SDK serialises only the first interval and the attempt count. This also applies to the
+  preparation orchestrator's `RetryOptions`.
+- **Multi-table XLSX.** Fields are asked for every line item of every table (a cross product), so a
+  template with several line-item tables spends model calls on combinations that do not exist; their
+  answers are reported as unwritable in `Sources & Issues`. Items repeated across tables are
+  table-qualified (`Sheet!A1:D1:X-1`); extraction verifies the source identifier (`X-1`) while the
+  slot keeps the qualified key.
+- **Template-parsing timing.** `template_parsing` is recorded only on the Job (not as a step
+  record), so a later activity that reads a stale Cosmos snapshot could overwrite it; the final
+  completeness check would then fail the run, which a retry recovers.
+- **Prompt provenance labels.** Token usage names the prompt as `tender_summary:<version>` for both
+  summary prompts (`tender_extraction`, `tender_risks`), which are merged per version.
+- **Search query visibility.** Indexed chunks become searchable near-real-time; the pipeline does
+  not wait for or verify visibility before the summary and extraction retrieve (a bounded
+  readiness barrier is not implemented). A step that retrieved too little is not detected.
+- Racing deletion: a deletion request is refused at the start of every activity, but an activity
+  already running can still publish after the cleanup's final sweep; coordinating that is not
+  implemented.
+- Nothing here has run against Azure. The starter stays disabled until an authorised human enables
+  it (see below); the activities were tested only with fakes and synthetic fixtures.
+
+### Runnable ORC-01 acceptance
+
+`tests/integration/test_pipeline_live.py` is an opt-in, human-run acceptance for an approved
+**public dev** environment. It never deploys code, changes settings or permissions, injects queue
+messages or enables the starter; default `pytest` runs deselect it and it is skipped unless
+`ORC01_LIVE=1` and `ORC01_ENVIRONMENT=dev`. It uploads only an in-memory archive assembled from the
+repository's synthetic fixtures and does not accept a package path. **Agents must not run it.**
+
+Before opting in:
+
+1. Review the deployed web and worker revisions (both must contain ORC-01 and WEB-03), endpoints,
+   identities and RBAC. Deployment is a separate, explicitly approved step (the manual main-only
+   workflow); this document is not deployment approval.
+2. Confirm the worker indexes `package_job_starter`, `preparation_orchestrator`,
+   `processing_orchestrator`, `processing_start_activity`, `index_activity`, `summary_activity`,
+   `extract_group_activity`, `suggest_activity`, `answer_activity`, `write_template_activity`,
+   `write_report_activity`, `processing_record_activity`, `processing_complete_activity` and
+   `processing_failure_activity`.
+3. The `catalog-chunks` index must exist (catalog ingestion, `python -m src.suggestions.catalog`, with
+   synthetic catalog files); an empty catalog is fine. The model deployments must be reachable by the
+   worker identity (INF-06 smoke tests). Optionally place a synthetic Manufacturer profile in the
+   `config` container and set `TRA_PROFILE_BLOB`.
+4. An authorised human reviews pending `package-jobs` messages, then enables the starter
+   (`AzureWebJobs.package_job_starter.Disabled=false`) and restores the approved state after the run.
+5. Sign in with Azure CLI as a test user in the API's allowed group (same token requirements as the
+   [ORC-03 acceptance](#runnable-orc-03-api-acceptance)).
+
+```powershell
+az login --tenant <approved-tenant-id>
+$env:ORC01_ENVIRONMENT = 'dev'
+$env:ORC01_API_URL = 'https://<approved-dev-api-host>'
+$env:ORC01_API_SCOPE = 'api://<api-application-id>/.default'
+$env:ORC01_LIVE = '1'
+try {
+  python -m pytest tests\integration\test_pipeline_live.py -m integration -q --tb=short -o junit_family=xunit1 --junitxml="$env:TEMP\orc01-acceptance.xml"
+} finally {
+  Remove-Item Env:ORC01_LIVE
+}
+```
+
+The run uploads the synthetic ZIP, waits for preparation, marks `form.docx` and `quote.xlsx` as
+templates, starts processing, reconnects, and waits (20 minutes) for `succeeded`. It then checks the
+Job record (all seven steps, a timing per step, token usage, a cost estimate, 100%, no errors), that
+exactly three outputs exist (`filled_template`, `draft_answers`, `summary_report`) and open, that
+every `extracted` row of the workbook's `Sources & Issues` sheet has a verified quote, source and
+location, and that a second start returns 409 and adds no output. JUnit evidence holds package and
+job IDs and counts only. `cost_estimate` is required, so the deployment names must have prices in
+`model_prices`.
+
+**Not covered by this suite** (verify separately, never faked): live model accuracy; replay after
+a killed worker or a duplicate queue delivery (offline tests cover the activities; to check
+live, an operator with queue and Search access can re-send the job's message with the usual tools and
+compare `package-chunks` counts for the package filter before and after, and the output listing);
+cancellation (ORC-04); private-network operation. Each run leaves one synthetic package, which the
+test deletes through the API (asynchronous; see [retention cleanup](#retention-cleanup-ret-01)).
 
 ## Retention cleanup (RET-01)
 

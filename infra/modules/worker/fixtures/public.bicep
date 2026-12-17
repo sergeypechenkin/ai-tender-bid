@@ -19,5 +19,7 @@ module worker '../main.bicep' = {
     documentIntelligenceEndpoint: 'https://di-fixture.cognitiveservices.azure.com/'
     foundryProjectEndpoint: 'https://ais-fixture.services.ai.azure.com/api/projects/tender-response'
     classifierDeployment: 'classifier'
+    reasoningDeployment: 'reasoning'
+    embeddingsDeployment: 'embeddings'
   }
 }

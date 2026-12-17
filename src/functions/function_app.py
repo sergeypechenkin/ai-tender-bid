@@ -1,7 +1,9 @@
 """Disabled-by-default preparation worker; deployment acceptance remains outstanding."""
 
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Generator
+from contextlib import asynccontextmanager
 from math import isfinite
+from typing import TYPE_CHECKING
 
 import azure.durable_functions as df  # type: ignore[import-untyped]
 import azure.functions as func
@@ -11,16 +13,21 @@ from src.functions.retention import OrchestrationHistory
 from src.functions.worker import (
     DurableClient,
     OrchestrationContext,
+    Route,
+    delivery_route,
     hello_activity,
     hello_orchestration,
-    preparation_delivery,
     preparation_orchestration,
-    start_preparation,
+    processing_orchestration,
+    start_job,
 )
 from src.shared.config import get_settings
 from src.shared.safe_logging import configure_logging
 from src.shared.schemas import JobMessage
 from src.shared.telemetry import configure_telemetry
+
+if TYPE_CHECKING:
+    from src.functions.processing_backends import ProcessingBackends
 
 configure_logging()
 settings = get_settings()
@@ -40,24 +47,25 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
     from src.functions.preparation_backends import PreparationBackends
 
     async with PreparationBackends(settings) as backend:
-        try:
-            job_id = JobMessage.model_validate_json(message.get_body()).job_id
-        except ValueError:
-            job_id = None  # start_preparation rejects the malformed message
 
-        async def package_available(package_id: str) -> bool:
+        async def route(package_id: str, job_id: str) -> Route | None:
             try:
                 package = await backend.get_package(package_id)
             except CosmosResourceNotFoundError:
-                return False
-            return preparation_delivery(package, job_id or "")
+                return None
+            return delivery_route(package, job_id)
 
-        await start_preparation(message.get_body(), client, package_available)
+        await start_job(message.get_body(), client, route)
 
 
 @app.orchestration_trigger(context_name="context")
 def preparation_orchestrator(context: OrchestrationContext) -> Generator[object, object, None]:
     return (yield from preparation_orchestration(context))
+
+
+@app.orchestration_trigger(context_name="context")
+def processing_orchestrator(context: OrchestrationContext) -> Generator[object, object, None]:
+    return (yield from processing_orchestration(context))
 
 
 @app.activity_trigger(input_name="payload")
@@ -142,6 +150,156 @@ async def preparation_failure_activity(payload: object) -> None:
     async with PreparationBackends(settings) as backend:
         await backend.initialize_storage()
         await fail_preparation(_message(payload), backend, backend.store)
+
+
+@asynccontextmanager
+async def _processing_backend(services: bool = False) -> AsyncIterator["ProcessingBackends"]:
+    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry."""
+    from src.functions.processing_backends import ProcessingBackends
+
+    async with ProcessingBackends(settings) as backend:
+        await backend.initialize_storage()
+        await backend.initialize_outputs()
+        if services:
+            await backend.initialize_services()
+        yield backend
+
+
+def _fields(payload: object, *extra: str) -> tuple[JobMessage, dict[str, object]]:
+    """Validate an ID-only activity payload with exactly the named extra fields.
+
+    Runs before any service client is opened, so a malformed payload costs no service call.
+    """
+    from src.functions.worker import _ID, _message
+
+    if not isinstance(payload, dict) or set(payload) != {"package_id", "job_id", *extra}:
+        raise ValueError("Invalid ID-only worker message")
+    file_id, group = payload.get("file_id"), payload.get("group")
+    if "file_id" in extra and (not isinstance(file_id, str) or not _ID.fullmatch(file_id)):
+        raise ValueError("Invalid ID-only worker message")
+    if "group" in extra and (type(group) is not int or group < 0):
+        raise ValueError("Invalid ID-only worker message")
+    return _message({key: payload[key] for key in ("package_id", "job_id")}), payload
+
+
+def _file_id(fields: dict[str, object]) -> str:
+    return str(fields["file_id"])
+
+
+@app.activity_trigger(input_name="payload")
+async def processing_start_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import start_processing
+
+    message, _ = _fields(payload)
+    async with _processing_backend() as backend:
+        plan = await start_processing(message, backend, settings)
+    return plan.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def index_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import index_source
+
+    message, fields = _fields(payload, "file_id")
+    async with _processing_backend(services=True) as backend:
+        result = await index_source(message, _file_id(fields), backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def summary_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import summarise
+
+    message, _ = _fields(payload)
+    async with _processing_backend(services=True) as backend:
+        result = await summarise(message, backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def extract_group_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import extract_template_group
+
+    message, fields = _fields(payload, "file_id", "group")
+    group = int(str(fields["group"]))
+    async with _processing_backend(services=True) as backend:
+        result = await extract_template_group(message, _file_id(fields), group, backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def suggest_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import suggest_template
+
+    message, fields = _fields(payload, "file_id")
+    async with _processing_backend(services=True) as backend:
+        result = await suggest_template(message, _file_id(fields), backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def answer_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import answer_template
+
+    message, fields = _fields(payload, "file_id")
+    async with _processing_backend(services=True) as backend:
+        result = await answer_template(message, _file_id(fields), backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def write_template_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import write_template
+
+    message, fields = _fields(payload, "file_id")
+    async with _processing_backend() as backend:
+        result = await write_template(message, _file_id(fields), backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def write_report_activity(payload: object) -> dict[str, object]:
+    from src.functions.processing import write_report
+
+    message, _ = _fields(payload)
+    async with _processing_backend() as backend:
+        result = await write_report(message, backend, settings)
+    return result.model_dump(mode="json")
+
+
+@app.activity_trigger(input_name="payload")
+async def processing_record_activity(payload: object) -> None:
+    from src.functions.processing import StepUsage, record_step
+
+    message, fields = _fields(payload, "step", "results")
+    step, results = fields["step"], fields["results"]
+    if not isinstance(step, str) or not isinstance(results, list):
+        raise ValueError("Invalid processing step summary")
+    async with _processing_backend() as backend:
+        await record_step(
+            message, step, [StepUsage.model_validate(r) for r in results], backend, settings
+        )
+
+
+@app.activity_trigger(input_name="payload")
+async def processing_complete_activity(payload: object) -> None:
+    from src.functions.processing import complete_processing
+
+    message, _ = _fields(payload)
+    async with _processing_backend() as backend:
+        await complete_processing(message, backend, settings)
+
+
+@app.activity_trigger(input_name="payload")
+async def processing_failure_activity(payload: object) -> None:
+    from src.functions.processing import fail_processing
+
+    message, fields = _fields(payload, "step")
+    step = fields["step"]
+    if not isinstance(step, str):
+        raise ValueError("Invalid processing step summary")
+    async with _processing_backend() as backend:
+        await fail_processing(message, step, backend, settings)
 
 
 @app.timer_trigger(arg_name="timer", schedule=settings.cleanup_schedule, run_on_startup=False)

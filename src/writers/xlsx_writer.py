@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -80,9 +81,17 @@ class XlsxWriteResult:
 
 
 def write_xlsx(
-    template: bytes, parsed: ParsedXlsxTemplate, values: list[FieldValue]
+    template: bytes,
+    parsed: ParsedXlsxTemplate,
+    values: list[FieldValue],
+    unplaced: Sequence[FieldValue] = (),
 ) -> XlsxWriteResult:
-    """Return the filled workbook. Raises ``XlsxWriteError`` for unknown fields or slots."""
+    """Return the filled workbook. Raises ``XlsxWriteError`` for unknown fields or slots.
+
+    ``unplaced`` are values for line-item slots the parsed template does not expose (for example
+    prefilled cells). Nothing is written for them; each is reported on the sources sheet and in
+    ``issues`` so no answer disappears silently.
+    """
     try:
         wb = load_workbook(io.BytesIO(template))
     except Exception as exc:
@@ -110,6 +119,14 @@ def write_xlsx(
             issues.append(WriteIssue(location, value.field_id, value.line_item_key, issue))
         rows.append(_source_row(location, fdef, value, written, issue))
 
+    for value in unplaced:
+        missing = defs.get(value.field_id)
+        if missing is None:
+            raise XlsxWriteError(f"unknown field_id {value.field_id!r}")
+        message = "No writable slot in this template for this line item; value not written"
+        location = f"{missing.location} (no slot)"
+        issues.append(WriteIssue(location, value.field_id, value.line_item_key, message))
+        rows.append(_source_row(location, missing, value, False, message))
     _add_sources_sheet(wb, rows)
     out = io.BytesIO()
     wb.save(out)
