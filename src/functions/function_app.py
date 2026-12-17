@@ -153,12 +153,15 @@ async def preparation_failure_activity(payload: object) -> None:
 
 
 @asynccontextmanager
-async def _processing_backend() -> AsyncIterator["ProcessingBackends"]:
+async def _processing_backend(services: bool = False) -> AsyncIterator["ProcessingBackends"]:
+    """Cosmos/Blob only unless `services`, so recording or failing a Job never needs Search/Foundry."""
     from src.functions.processing_backends import ProcessingBackends
 
     async with ProcessingBackends(settings) as backend:
         await backend.initialize_storage()
-        await backend.initialize_processing()
+        await backend.initialize_outputs()
+        if services:
+            await backend.initialize_services()
         yield backend
 
 
@@ -198,7 +201,7 @@ async def index_activity(payload: object) -> dict[str, object]:
     from src.functions.processing import index_source
 
     message, fields = _fields(payload, "file_id")
-    async with _processing_backend() as backend:
+    async with _processing_backend(services=True) as backend:
         result = await index_source(message, _file_id(fields), backend, settings)
     return result.model_dump(mode="json")
 
@@ -208,7 +211,7 @@ async def summary_activity(payload: object) -> dict[str, object]:
     from src.functions.processing import summarise
 
     message, _ = _fields(payload)
-    async with _processing_backend() as backend:
+    async with _processing_backend(services=True) as backend:
         result = await summarise(message, backend, settings)
     return result.model_dump(mode="json")
 
@@ -219,7 +222,7 @@ async def extract_group_activity(payload: object) -> dict[str, object]:
 
     message, fields = _fields(payload, "file_id", "group")
     group = int(str(fields["group"]))
-    async with _processing_backend() as backend:
+    async with _processing_backend(services=True) as backend:
         result = await extract_template_group(message, _file_id(fields), group, backend, settings)
     return result.model_dump(mode="json")
 
@@ -229,7 +232,7 @@ async def suggest_activity(payload: object) -> dict[str, object]:
     from src.functions.processing import suggest_template
 
     message, fields = _fields(payload, "file_id")
-    async with _processing_backend() as backend:
+    async with _processing_backend(services=True) as backend:
         result = await suggest_template(message, _file_id(fields), backend, settings)
     return result.model_dump(mode="json")
 
@@ -239,7 +242,7 @@ async def answer_activity(payload: object) -> dict[str, object]:
     from src.functions.processing import answer_template
 
     message, fields = _fields(payload, "file_id")
-    async with _processing_backend() as backend:
+    async with _processing_backend(services=True) as backend:
         result = await answer_template(message, _file_id(fields), backend, settings)
     return result.model_dump(mode="json")
 

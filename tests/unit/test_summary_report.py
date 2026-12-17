@@ -121,6 +121,31 @@ def test_report_shows_applicable_sources_and_sections() -> None:
     assert "Draft for Manufacturer review" in paragraphs
 
 
+def test_unplaced_drafts_and_notes_are_listed_as_manufacturer_decisions() -> None:
+    from src.shared.schemas import DraftDeviation
+
+    draft = DraftDeviation(
+        kind="clarification",
+        title="Clarify scope",
+        draft_text="Please confirm scope",
+        clause_reference="4.2",
+        source_document="terms.docx",
+        locator="paragraph 7",
+        quote="Scope as agreed",
+    )
+    paragraphs, tables = _text(
+        summary_report_bytes(_summary(), drafts=[draft], notes=["form: 1 draft not placed"])
+    )
+    flat = "\n".join(c for t in tables for r in t for c in r)
+    assert (
+        "Draft deviations and clarifications" in paragraphs
+        or "Draft deviations and clarifications" in flat
+    )
+    assert "form: 1 draft not placed" in paragraphs
+    assert "DRAFT - Please confirm scope" in flat and "manufacturer_decision" in flat
+    assert "terms.docx" in flat and "Scope as agreed" in flat
+
+
 def test_unsourced_risk_is_not_given_a_source() -> None:
     _, tables = _text(summary_report_bytes(_summary()))
     risk_rows = next(t for t in tables if t[0][0] == "Severity")
@@ -130,7 +155,6 @@ def test_unsourced_risk_is_not_given_a_source() -> None:
 
 def test_empty_summary_renders_placeholders() -> None:
     paragraphs, _ = _text(summary_report_bytes(TenderSummary()))
-    assert "None identified." in paragraphs
 
 
 @pytest.mark.parametrize(

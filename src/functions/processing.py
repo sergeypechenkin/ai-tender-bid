@@ -23,6 +23,7 @@ Models are reached only through the injectable interfaces of the called modules.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Iterator, Sequence
@@ -108,6 +109,8 @@ WORK_PREFIX: Final = "processing"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._() -]+")
 MAX_NAMED_FILES = 3
+STALE_READ_ATTEMPTS = 4
+STALE_READ_WAIT_SECONDS = 2.0
 
 
 class StepUsage(BaseModel):
@@ -157,6 +160,7 @@ class SummaryArtifact(StepUsage):
 
 class AnswerArtifact(StepUsage):
     values: list[FieldValue]
+    notes: list[str] = Field(default_factory=list)  # fixed, content-free remarks for the report
 
 
 class ProcessingStore(IndexOutputs, Protocol):
@@ -207,6 +211,11 @@ def summary_path(package_id: str) -> str:
 def _template_path(package_id: str, file_id: str, name: str) -> str:
     _check(package_id, file_id)
     return f"{WORK_PREFIX}/{package_id}/templates/{file_id}/{name}"
+
+
+def indexed_path(package_id: str, file_id: str) -> str:
+    _check(package_id, file_id)
+    return f"{WORK_PREFIX}/{package_id}/indexed/{file_id}.json"
 
 
 def group_path(package_id: str, file_id: str, group_no: int) -> str:
@@ -314,14 +323,44 @@ def _usage_of(artifact: StepUsage) -> StepUsage:
 
 
 async def _require_current(backend: ProcessingBackend, message: JobMessage) -> PreparedPackage:
-    package = await backend.get_package(message.package_id)
-    if package.processing_job_id != message.job_id:
-        raise ValueError("Processing job is no longer current")
-    return package
+    """The package for this Job, refusing to work once its deletion has been requested.
+
+    The pointer may be read from a lagging replica (Cosmos Session consistency): re-read for a
+    short, bounded time, then fail visibly so the Job is marked failed rather than left queued.
+    """
+    for attempt in range(STALE_READ_ATTEMPTS):
+        package = await backend.get_package(message.package_id)
+        if package.deletion_requested_at is not None:
+            raise ValueError("Package deletion has been requested")
+        if package.processing_job_id == message.job_id:
+            return package
+        if attempt + 1 < STALE_READ_ATTEMPTS:
+            await asyncio.sleep(STALE_READ_WAIT_SECONDS)
+    raise ValueError("Processing job is not the package's current job")
 
 
 def _sources(package: PreparedPackage) -> dict[str, PackageFile]:
-    return {f.id: f for f in package.files if f.role is FileRole.SOURCE and not f.duplicate_of}
+    """Files whose content counts as source material, decided by role assignment.
+
+    A duplicate shares the extraction and index entries of its first copy. When the user marked
+    the first copy as a template but kept a duplicate as a source, the first copy's content is
+    used as that source (otherwise the only source copy would be dropped).
+    """
+    by_id = {f.id: f for f in package.files}
+    found: dict[str, PackageFile] = {}
+    for file in package.files:
+        if file.role is not FileRole.SOURCE:
+            continue
+        canonical = by_id.get(file.duplicate_of) if file.duplicate_of else file
+        if canonical is None:
+            continue
+        if canonical.role is FileRole.SOURCE:
+            found[canonical.id] = canonical
+        else:
+            found[canonical.id] = canonical.model_copy(
+                update={"role": FileRole.SOURCE, "duplicate_of": None}
+            )
+    return found
 
 
 def _template_file(package: PreparedPackage, file_id: str) -> PackageFile:
@@ -445,15 +484,13 @@ async def start_processing(
     with _guard("template_parsing", message):
         package = await backend.get_package(message.package_id)
         job = await backend.get_job(message)
-        if (
-            job.status in TERMINAL
-            or package.processing_job_id != message.job_id
-            or package.deletion_requested_at is not None
-        ):
+        if job.status in TERMINAL or package.deletion_requested_at is not None:
             log.info(
                 "processing.start_skipped", package_id=message.package_id, job_id=message.job_id
             )
             return Plan(stop=True)
+        if package.processing_job_id != message.job_id:
+            package = await _require_current(backend, message)
         if package.preparation_status != "prepared":
             return await _reject(
                 backend, job, "template_parsing", "Prepare the package before processing it."
@@ -513,6 +550,10 @@ async def index_source(
         file = _sources(package).get(file_id)
         if file is None:
             raise ValueError("Source file not found")
+        path = indexed_path(package.id, file_id)
+        cached = await _read(backend.outputs, path, StepUsage)
+        if cached is not None:
+            return cached
         outcome = await index_file(
             package_id=package.id,
             file=file,
@@ -532,7 +573,9 @@ async def index_source(
             if outcome.input_tokens
             else []
         )
-        return StepUsage(usage=usage, seconds=outcome.duration_seconds)
+        result = StepUsage(usage=usage, seconds=outcome.duration_seconds)
+        await _write(backend.outputs, path, result)
+        return result
 
 
 async def summarise(
@@ -548,7 +591,7 @@ async def summarise(
         started = time.monotonic()
         analysis = await build_tender_summary(
             package_id=package.id,
-            files=package.files,
+            files=list(_sources(package).values()),
             index=backend.index,
             embedder=backend.embedder,
             outputs=backend.outputs,
@@ -669,6 +712,10 @@ async def answer_template(
             values=result.values,
             usage=_labelled(result.token_usage, "form_answering"),
             seconds=time.monotonic() - started,
+            notes=[
+                f"{_safe_stem(_template_file(package, file_id).name)}: {i.message}"
+                for i in result.issues
+            ],
         )
         await _write(backend.outputs, path, artifact)
         log.info(
@@ -690,7 +737,13 @@ async def write_template(
         template = await _load_template(backend, package, file_id)
         answers = await _require(backend.outputs, answers_path(package.id, file_id), AnswerArtifact)
         if template.kind == "xlsx" and template.xlsx is not None:
-            content = write_xlsx(template.data, template.xlsx, answers.values).content
+            slots = template.xlsx.slots
+            exposed: list[FieldValue] = []
+            unplaced: list[FieldValue] = []
+            for v in answers.values:
+                has_slot = v.line_item_key is None or v.line_item_key in slots.get(v.field_id, {})
+                (exposed if has_slot else unplaced).append(v)
+            content = write_xlsx(template.data, template.xlsx, exposed, unplaced).content
         elif template.docx is not None:
             content = write_docx_form(template.data, template.docx, answers.values).content
         else:
@@ -710,6 +763,7 @@ async def write_report(
         summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
+        notes: list[str] = []
         for number, file in enumerate(
             sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1
         ):
@@ -723,7 +777,10 @@ async def write_report(
             values.extend(
                 v.model_copy(update={"field_id": f"t{number}:{v.field_id}"}) for v in answers.values
             )
-        content = summary_report_bytes(summary.summary, values, labels)
+            notes.extend(answers.notes)
+        content = summary_report_bytes(
+            summary.summary, values, labels, drafts=summary.drafts, notes=notes
+        )
         await backend.outputs.write(
             output_path(package.id, KIND_SUMMARY_REPORT, REPORT_NAME), content
         )

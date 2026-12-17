@@ -79,6 +79,8 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
         "TRA_DOCUMENT_INTELLIGENCE_ENDPOINT": "documentIntelligenceEndpoint",
         "TRA_FOUNDRY_PROJECT_ENDPOINT": "foundryProjectEndpoint",
         "TRA_CLASSIFIER_DEPLOYMENT": "classifierDeployment",
+        "TRA_REASONING_DEPLOYMENT": "reasoningDeployment",
+        "TRA_EMBEDDINGS_DEPLOYMENT": "embeddingsDeployment",
     }.items():
         assert settings[setting] == f"[parameters('{parameter}')]"
     assert settings["AzureWebJobs.package_job_starter.Disabled"] == "true"
@@ -186,6 +188,8 @@ def test_root_wires_existing_identities_monitoring_and_returned_endpoints() -> N
     }.items():
         assert output in parameters[parameter]["value"]
     assert "smallDeployment" in parameters["classifierDeployment"]["value"]
+    assert "reasoningDeployment" in parameters["reasoningDeployment"]["value"]
+    assert "embeddingDeployment" in parameters["embeddingsDeployment"]["value"]
     assert "workerEgressSubnetId" in str(parameters["workerEgressSubnetId"])
     assert "schedulerEndpoint" in template["outputs"]["DURABLE_TASK_SCHEDULER_ENDPOINT"]["value"]
 
@@ -254,7 +258,8 @@ def test_worker_only_root_references_backends_without_deploying_them() -> None:
     assert "srch-" in params["searchEndpoint"]["value"]
     assert "di-" in params["documentIntelligenceEndpoint"]["value"]
     assert "foundryProjectName" in params["foundryProjectEndpoint"]["value"]
-    assert params["classifierDeployment"]["value"] == "[parameters('classifierDeployment')]"
+    for name in ("classifierDeployment", "reasoningDeployment", "embeddingsDeployment"):
+        assert params[name]["value"] == f"[parameters('{name}')]"
     assignments = [r for r in resources if r["type"] == "Microsoft.Authorization/roleAssignments"]
     # Host storage has a three-role loop; the remaining three grants are individual.
     assert len(assignments) == 4

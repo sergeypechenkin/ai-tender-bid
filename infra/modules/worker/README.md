@@ -384,12 +384,23 @@ message and never chain the original exception, so document text cannot reach lo
 history.
 
 **Configuration.** No new endpoints: the worker needs the preparation settings plus
-`TRA_SEARCH_ENDPOINT` (already set by the template). Deployment names default to the
-`model-deployments.json` names (`reasoning`, `embeddings`); set `TRA_REASONING_DEPLOYMENT` and
-`TRA_EMBEDDINGS_DEPLOYMENT` if they differ. `TRA_PROFILE_BLOB` (optional) locates the Manufacturer
-profile; without it profile fields are `[TBD]` and `manufacturer_decision`. The worker identity
-already holds Search index data contributor, Cosmos item and Blob contributor roles; the web
-identity gets nothing new. No infrastructure changed.
+`TRA_SEARCH_ENDPOINT` (already set by the template). The templates now pass the reasoning and
+embeddings deployment names (`TRA_REASONING_DEPLOYMENT`, `TRA_EMBEDDINGS_DEPLOYMENT`) from
+`infra/model-deployments.json` next to the classifier name, so non-default names work.
+`TRA_PROFILE_BLOB` (optional) locates the Manufacturer profile; without it profile fields are `[TBD]`
+and `manufacturer_decision`. The worker identity already holds Search index data contributor, Cosmos
+item and Blob contributor roles; no new resource or role.
+
+**Guards.** The activities that read or write refuse a package whose deletion was requested, and
+re-read the package's `processing_job_id` for a short bounded time (4 reads, 2 s apart) before
+failing, so a lagging Cosmos read marks the Job failed visibly instead of ending the instance with
+the Job still queued. Recording or failing a Job uses Cosmos/Blob only (no Search or Foundry
+client), so a misconfigured endpoint cannot leave a Job stuck. A duplicate whose first copy was
+marked as a template keeps the first copy's content as the source (decided by role assignment).
+Answers for XLSX line-item slots the parsed template does not expose are not written; they are
+listed in `Sources & Issues` (issue column). Drafted deviations and clarifications, including those
+that fit no form row, and notes about the filled forms are listed in the summary report.
+`index_activity` stores its result per file, so a replay does not embed the chunks again.
 
 ### Known limitations (ORC-01)
 - **Cancel is not honoured.** The API records `processing_cancel_requested_at` on the package;
@@ -403,7 +414,15 @@ identity gets nothing new. No infrastructure changed.
 - Incomplete extraction (`complete: false`) is reported by preparation (`incomplete_extraction`)
   and not repeated by this pipeline; indexing still includes what was extracted.
 - Token totals are the usage of stored results: a model call interrupted before its result was
-  stored is repeated and only the repeat is counted. This is not a billing ledger.
+  stored is repeated and only the repeat is counted. When a step fails after some of its parallel
+  activities stored results, the failed Job shows only recorded steps' usage; the retry's recorded
+  step includes the stored results. This is not a billing ledger.
+- **Search query visibility.** Indexed chunks become searchable near-real-time; the pipeline does
+  not wait for or verify visibility before the summary and extraction retrieve (a bounded
+  readiness barrier is not implemented). A step that retrieved too little is not detected.
+- Racing deletion: a deletion request is refused at the start of every activity, but an activity
+  already running can still publish after the cleanup's final sweep; coordinating that is not
+  implemented.
 - Nothing here has run against Azure. The starter stays disabled until an authorised human enables
   it (see below); the activities were tested only with fakes and synthetic fixtures.
 

@@ -21,12 +21,14 @@ from unittest.mock import Mock
 
 import pytest
 from docx import Document
+from openpyxl import load_workbook
 
 from src.commercial.model import ModelResponse
 from src.extraction.fields import FieldKey
 from src.functions.processing import (
     REPORT_NAME,
     AnswerArtifact,
+    SummaryArtifact,
     answers_path,
     group_path,
     output_names,
@@ -72,7 +74,10 @@ CONTENT_MARKERS = ("Hydrocarbon", "barg", "RFQ-A-0001", "Fixture Manufacturer Lt
 
 
 class ZeroEmbedder:
+    calls = 0
+
     async def embed(self, texts: Any) -> Embeddings:
+        self.calls += 1
         return Embeddings([[0.0] * DIMS for _ in texts], input_tokens=len(texts))
 
 
@@ -145,7 +150,8 @@ class World:
     catalog: EmptyCatalog = field(default_factory=EmptyCatalog)
     suggestion_model: NoSuggestions = field(default_factory=NoSuggestions)
     structured_model: FakeStructured = field(default_factory=FakeStructured)
-    save_failures: int = 0
+    services_started: int = 0
+    stale_reads: int = 0  # package reads that still show an older processing job
 
     def __post_init__(self) -> None:
         self.field_model = CountingFieldModel(self.answers)
@@ -159,8 +165,11 @@ class World:
     async def initialize_storage(self) -> None:
         return None
 
-    async def initialize_processing(self) -> None:
+    async def initialize_outputs(self) -> None:
         return None
+
+    async def initialize_services(self) -> None:
+        self.services_started += 1
 
     async def get_package(self, package_id: str) -> PreparedPackage:
         assert package_id == self.package.id
@@ -565,20 +574,190 @@ async def test_a_package_without_templates_still_gets_the_summary_report(
     assert world.output_paths() == {f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"}
 
 
-async def test_a_job_that_is_not_current_or_already_finished_does_nothing(
+async def test_a_finished_job_or_a_deleting_package_does_nothing(
     world_run: Callable[..., Any],
 ) -> None:
     world = build_world("package_b_docx_form")
-    world.package.processing_job_id = "proc-9"
-    run = await world_run(world)
-    assert run.calls == ["processing_start_activity"] and world.job.status is JobStatus.QUEUED
-    assert not world.index.docs
-
-    world.package.processing_job_id = JOB_ID
     world.jobs[JOB_ID] = world.job.model_copy(update={"status": JobStatus.CANCELLED})
     run = await world_run(world)
     assert run.calls == ["processing_start_activity"]
     assert world.jobs[JOB_ID].status == JobStatus.CANCELLED and not world.index.docs
+
+    deleting = build_world("package_b_docx_form")
+    deleting.package.deletion_requested_at = "2026-01-02T00:00:00Z"  # type: ignore[assignment]
+    run = await world_run(deleting)
+    assert run.calls == ["processing_start_activity"]
+    assert not deleting.index.docs and not deleting.output_paths()
+
+
+async def test_activities_refuse_to_work_once_deletion_is_requested(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    ids = {"package_id": PACKAGE_ID, "job_id": JOB_ID}
+    before = set(world.outputs.blobs)
+    world.package.deletion_requested_at = "2026-01-02T00:00:00Z"  # type: ignore[assignment]
+    for name, payload in (
+        ("index_activity", {**ids, "file_id": "s0"}),
+        ("summary_activity", ids),
+        ("write_report_activity", ids),
+    ):
+        with pytest.raises(RuntimeError):
+            await functions[name](payload)
+    assert not world.index.docs and set(world.outputs.blobs) == before
+
+
+async def test_a_stale_pointer_read_is_retried_briefly_then_fails_visibly(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing as processing
+
+    monkeypatch.setattr(processing, "STALE_READ_WAIT_SECONDS", 0)
+    world = build_world("package_b_docx_form")
+    real = world.get_package
+    lagging = {"reads": 2}
+
+    async def get_package(package_id: str) -> PreparedPackage:
+        package = await real(package_id)
+        if lagging["reads"] > 0:
+            lagging["reads"] -= 1
+            package.processing_job_id = "older-job"
+        return package
+
+    world.get_package = get_package  # type: ignore[method-assign]
+    await world_run(world)
+    assert world.job.status is JobStatus.SUCCEEDED  # the pointer became visible within the bound
+
+    stuck = build_world("package_b_docx_form")
+    stuck.package.processing_job_id = "proc-9"
+    run = await world_run(stuck)
+    assert run.calls == ["processing_start_activity", "processing_failure_activity"]
+    assert stuck.job.status is JobStatus.FAILED and stuck.job.errors
+    assert not stuck.index.docs
+
+
+async def test_failing_a_job_needs_no_search_or_foundry_client(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+
+    async def broken() -> None:
+        raise RuntimeError("endpoint is not configured")
+
+    world.initialize_services = broken  # type: ignore[method-assign]
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    ids = {"package_id": PACKAGE_ID, "job_id": JOB_ID}
+    for name, payload in (
+        ("processing_start_activity", ids),
+        ("processing_failure_activity", {**ids, "step": "indexing"}),
+    ):
+        await functions[name](payload)
+    assert world.job.status is JobStatus.FAILED and world.job.errors
+    assert world.services_started == 0
+
+
+async def test_a_duplicate_keeps_the_only_source_when_its_first_copy_is_a_template(
+    world_run: Callable[..., Any],
+) -> None:
+    from src.functions.processing import _sources
+
+    world = build_world("package_b_docx_form")
+    sources = [f for f in world.package.files if f.role is FileRole.SOURCE]
+    first = sources[0]
+    copy = first.model_copy(update={"id": "s9", "name": "copy.docx", "duplicate_of": first.id})
+    world.package.files.append(copy)
+    assert set(_sources(world.package)) == {f.id for f in sources}  # first copy is a source
+
+    # The user marks the first copy as a form and keeps the duplicate as the source.
+    first.role = FileRole.TEMPLATE_TO_FILL
+    promoted = _sources(world.package)
+    assert first.id in promoted and promoted[first.id].role is FileRole.SOURCE
+    assert promoted[first.id].duplicate_of is None and "s9" not in promoted
+    assert {f.id for f in sources[1:]} <= set(promoted)
+
+    # Only duplicates of templates are promoted: a duplicate of a missing file is ignored.
+    copy.duplicate_of = "missing"
+    assert first.id not in _sources(world.package)
+
+
+async def test_index_replay_does_not_embed_again(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    payload = {"package_id": PACKAGE_ID, "job_id": JOB_ID, "file_id": "s0"}
+    first = await functions["index_activity"](payload)
+    embedded = world.embedder.calls
+    assert embedded > 0 and first["usage"]
+    assert await functions["index_activity"](payload) == first
+    assert world.embedder.calls == embedded
+
+
+async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing as processing
+
+    real = processing.parse_template
+
+    def without_a_slot(file: PackageFile, data: bytes) -> Any:
+        template = real(file, data)
+        if template.xlsx is not None:
+            field_id = next(iter(template.xlsx.slots))
+            template.xlsx.slots[field_id].popitem()
+        return template
+
+    world = build_world("package_a_xlsx_quote")
+    monkeypatch.setattr(processing, "parse_template", without_a_slot)
+    await world_run(world)
+    assert world.job.status is JobStatus.SUCCEEDED
+    filled = next(b for p, b in world.outputs.blobs.items() if p.startswith("filled_template/"))
+    sheet = load_workbook(io.BytesIO(filled))["Sources & Issues"]
+    assert any(
+        "No writable slot" in str(cell) for row in sheet.iter_rows(values_only=True) for cell in row
+    )
+
+
+async def test_unplaced_drafts_and_form_notes_reach_the_downloadable_report(
+    world_run: Callable[..., Any],
+) -> None:
+    from src.shared.schemas import DraftDeviation
+
+    world = build_world("package_b_docx_form")
+    await world_run(world)
+    path = summary_path(PACKAGE_ID)
+    artifact = SummaryArtifact.model_validate_json(world.outputs.blobs[path])
+    draft = DraftDeviation(
+        kind="deviation",
+        title="Alternative delivery",
+        draft_text="Propose 34 weeks",
+        source_document="tender.docx",
+        locator="paragraph 4",
+        quote="Delivery 30 weeks",
+    )
+    artifact.drafts = [draft]
+    world.outputs.blobs[path] = artifact.model_dump_json().encode()
+    answers_key = answers_path(PACKAGE_ID, world.template_ids()[0])
+    answers = AnswerArtifact.model_validate_json(world.outputs.blobs[answers_key])
+    answers.notes = ["bid_form: 1 draft deviation(s) have no suitable place in this form"]
+    world.outputs.blobs[answers_key] = answers.model_dump_json().encode()
+
+    world.jobs[JOB_ID] = Job(job_id=JOB_ID, package_id=PACKAGE_ID)
+    await world_run(world)
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    text = " ".join(p.text for p in report.paragraphs) + " ".join(
+        c.text for t in report.tables for r in t.rows for c in r.cells
+    )
+    assert "Draft deviations and clarifications" in text
+    assert "DRAFT - Propose 34 weeks" in text and "manufacturer_decision" in text
+    assert "no suitable place in this form" in text
 
 
 async def test_an_unprepared_package_fails_the_job_clearly(world_run: Callable[..., Any]) -> None:

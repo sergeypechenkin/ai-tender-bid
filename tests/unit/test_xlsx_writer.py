@@ -277,6 +277,23 @@ def test_existing_comment_is_kept_and_duplicates_or_unknown_slots_fail() -> None
         write_xlsx(template, parsed, [one.model_copy(update={"line_item_key": "PSV-1"})])
 
 
+def test_values_without_a_slot_are_reported_on_the_sources_sheet_not_written() -> None:
+    template, parsed = _template()
+    values = _values(parsed)
+    missing = values[3].model_copy(update={"line_item_key": "PSV-9"})
+    result = write_xlsx(template, parsed, values[:3], [missing])
+    assert [
+        i.message
+        for i in result.issues
+        if "no slot" in i.location.lower() or "No writable" in i.message
+    ]
+    sheet = load_workbook(io.BytesIO(result.content))["Sources & Issues"]
+    rows = [r for r in sheet.iter_rows(values_only=True) if r and "No writable slot" in str(r[-1])]
+    assert len(rows) == 1 and rows[0][3] == "extracted" and rows[0][6] == "no"
+    with pytest.raises(XlsxWriteError, match="unknown field_id"):
+        write_xlsx(template, parsed, [], [missing.model_copy(update={"field_id": "nope"})])
+
+
 def test_stale_schema_for_a_different_workbook_is_rejected() -> None:
     template, parsed = _template()
     wb = load_workbook(io.BytesIO(template))

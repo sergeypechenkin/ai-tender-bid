@@ -19,6 +19,7 @@ from docx.table import _Cell  # pyright: ignore[reportPrivateUsage]
 from src.shared.schemas import (
     STATUS_COLOURS,
     Candidate,
+    DraftDeviation,
     FieldValue,
     Risk,
     Status,
@@ -207,14 +208,53 @@ def _field_values_section(
     return matching
 
 
+def _drafts_section(
+    doc: DocumentType, drafts: Sequence[DraftDeviation], notes: Sequence[str]
+) -> None:
+    doc.add_heading("Draft deviations and clarifications", level=2)
+    doc.add_paragraph(
+        "Drafts only: each needs a decision by the Manufacturer. Those that fit a row of a "
+        "form are also placed there; the rest are listed only here."
+    )
+    for note in notes:
+        doc.add_paragraph(note)
+    if not drafts:
+        doc.add_paragraph(NONE_FOUND)
+        return
+    _table(
+        doc,
+        ["Kind", "Title", "Draft text", "Clause", "Source", "Quote", "Status"],
+        [
+            [
+                d.kind,
+                d.title,
+                "DRAFT - " + d.draft_text,
+                d.clause_reference or "",
+                format_source(d.source_document, d.page, d.locator),
+                d.quote,
+                d.status.value,
+            ]
+            for d in drafts
+        ],
+    )
+    for row in doc.tables[-1].rows[1:]:
+        _shade(row.cells[6], STATUS_COLOURS[Status.MANUFACTURER_DECISION])
+
+
 def build_summary_report(
     summary: TenderSummary,
     field_values: Sequence[FieldValue] = (),
     field_labels: Mapping[str, str] | None = None,
     *,
     title: str = "Tender Summary and Risk Report",
+    drafts: Sequence[DraftDeviation] = (),
+    notes: Sequence[str] = (),
 ) -> DocumentType:
-    """Render the report. ``field_labels`` maps ``field_id`` to a human label."""
+    """Render the report. ``field_labels`` maps ``field_id`` to a human label.
+
+    ``drafts`` are every drafted deviation or clarification, including those that could not be
+    placed in a form; ``notes`` are fixed, content-free remarks about the filled forms.
+    """
     labels = field_labels or {}
     doc = Document()
     doc.add_heading(title, level=0)
@@ -248,6 +288,7 @@ def build_summary_report(
         labels,
     )
 
+    _drafts_section(doc, drafts, notes)
     _conflicts_section(doc, summary, field_values, labels)
     _risks_section(doc, summary.risks)
 
@@ -275,7 +316,12 @@ def summary_report_bytes(
     summary: TenderSummary,
     field_values: Sequence[FieldValue] = (),
     field_labels: Mapping[str, str] | None = None,
+    *,
+    drafts: Sequence[DraftDeviation] = (),
+    notes: Sequence[str] = (),
 ) -> bytes:
     buffer = BytesIO()
-    build_summary_report(summary, field_values, field_labels).save(buffer)
+    build_summary_report(summary, field_values, field_labels, drafts=drafts, notes=notes).save(
+        buffer
+    )
     return buffer.getvalue()
