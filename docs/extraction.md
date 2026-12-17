@@ -1,6 +1,6 @@
 # Field extraction (EXT-01)
 
-`src/extraction/fields.py` fills a parsed template (`FieldSchema` from TPL-01/TPL-02) from the indexed package. It is a library of activity bodies (`extract_group`, `extract_fields`); it is not yet wired into the orchestrator and has not been run against Azure.
+`src/extraction/fields.py` fills a parsed template (`FieldSchema` from TPL-01/TPL-02) from the indexed package. It is a library of activity bodies (`extract_group`, `extract_fields`) that runs as the `field_extraction` step of the ORC-01 processing orchestration; it has not been run against Azure.
 
 ## How a value is decided
 

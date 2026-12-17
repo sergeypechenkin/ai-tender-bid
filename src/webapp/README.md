@@ -2,7 +2,7 @@
 
 FastAPI service that authenticates, streams uploads to Blob Storage, enqueues ID-only jobs,
 reads state and serves downloads. It never parses, indexes or extracts (`tests/unit/test_webapp_boundary.py`).
-Run: `uvicorn src.webapp.main:create --factory`. Not deployed by this slice.
+Run: `uvicorn src.webapp.main:create --factory`. Not hosted by IaC yet (INF-05).
 
 ## Configuration (`TRA_` env vars, identifiers only)
 `ENTRA_TENANT_ID`, `ENTRA_AUDIENCE`, `ALLOWED_GROUP_ID` (required); `ADMIN_ROLE`
@@ -56,7 +56,7 @@ that was never started stays `queued` and "Re-send to queue" (or a repeated Star
 A Job created just as deletion completes can
 be left behind; it is inert (its message is skipped for a missing package) and Cosmos TTL removes it.
 
-## Infrastructure grants (in IaC, not yet deployed)
+## Infrastructure grants (in IaC)
 - Cosmos custom role `tender-web-package-write` (create/read/replace/query, no delete/upsert)
   on `packages`; `jobs` stays create/read only; no access to `results`. WEB-03 needs no new
   grant: Jobs are only created and read, cancel is recorded on the package.
@@ -64,19 +64,20 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   Blob Data Reader on `outputs`, Queue Data Message Sender on `package-jobs`.
 
 ## Known prerequisites not met by merged infra
-- The grants above need a reviewed deployment before these endpoints work in an environment.
-- Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
-- Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
-  exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
-  has no trigger or deployed worker yet.
-- Catalog re-indexing has no trigger, so catalog uploads and removals reach `catalog-chunks` only
-  when the background run is started by hand.
+- The web host (App Service) is not in IaC (INF-05). Its backends are private, so it needs the `web`
+  identity, the `snet-app-egress` VNet integration and the settings above.
+- Entra app registration, security group and `Catalog.Admin` app role are not defined in infra; see the
+  [runbook](../../docs/runbook.md#5-entra-sign-in-and-the-web-host).
+- The worker's queue starter is disabled by default and its latest code is not republished or live-accepted.
+  Catalog re-indexing exists as a background run (`python -m src.suggestions.catalog`, see
+  [runbook](../../docs/runbook.md#9-catalog-refresh)) but has no trigger, so catalog uploads and removals
+  reach `catalog-chunks` only when an operator starts it.
 
 ## Known limitations (WEB-03)
-- **Pipeline implemented, not deployed.** The Durable pipeline (ORC-01, #37) writes outputs and
+- **Pipeline implemented, not live-accepted.** The Durable pipeline (ORC-01, #37) writes outputs and
   advances the Job once the worker's starter is enabled (see the
-  [worker runbook](../../infra/modules/worker/README.md#processing-pipeline-orc-01)); until then a
-  started Job stays `queued` and `outputs` is empty. Retry/cancel internals (ORC-04, #39) are not
+  [worker runbook](../../infra/modules/worker/README.md#processing-pipeline-orc-01)); while the starter is
+  disabled a started Job stays `queued` and `outputs` is empty. Retry/cancel internals (ORC-04, #39) are not
   implemented.
 - **Retry** creates a new Job carrying the old Job's recorded progress; the pipeline skips steps it
   finds recorded for the package, and rewrites outputs under the same names. Cleaning partial
@@ -133,7 +134,7 @@ any hit that is not for this package or for a file outside it, then read the ans
 ## Human-run preparation acceptance
 
 `tests/integration/test_preparation_live.py` exercises these endpoints against an explicitly
-approved public dev API, using a test user's Azure CLI Entra credentials and only synthetic
+approved dev API, using a test user's Azure CLI Entra credentials and only synthetic
 uploads. It reconnects between upload, polling and role assignment, and checks preparation
 failure followed by a new successful Job. It is marked `integration`, deselected by default
 and additionally gated by `ORC03_LIVE=1`. It never deploys or enables the worker.

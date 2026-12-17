@@ -1,207 +1,181 @@
 # Runbook
 
-Labels: **Available** = exists in the repo today; **Planned [ID]** = depends on that issue, not yet verified. Exact commands are filled in once the owning issue is validated; do not invent them.
+How to deploy, operate and accept the single shared `dev` environment. Placeholders in angle brackets (`<...>`) are environment identifiers: take them from the Azure portal or deployment outputs, never commit them. Use synthetic data only.
 
 ## 1. Topology
+
 ```
 Users (Entra ID, one security group)
-   |  public HTTPS
-App Service (FastAPI + React) --enqueue--> Storage Queue package-jobs
-   |  VNet egress (target)                       |
-   v                                             v
-Cosmos DB, Blob, AI Search, Foundry  <---- Function App (Durable Functions, VNet egress in target)
+   |  public HTTPS (Entra-protected)
+App Service (FastAPI + React)  --enqueue-->  Storage Queue package-jobs
+   |  VNet egress                                   |
+   v                                                v
+Private endpoints (public access disabled):     Function App (Durable Functions, worker)
+Storage, Cosmos DB, AI Search, Key Vault,       VNet egress, private endpoint, public access disabled
+Document Intelligence, Foundry, Durable Task Scheduler
 ```
-- The target is one shared environment for development and demonstrations, with private backend endpoints and public Entra-protected web ingress. In-place migration of the existing `dev` environment is being prepared; it is not deployed or validated.
-- The existing `dev` configuration uses public backend endpoints. The mixed-dev option below is an undeployed compatibility configuration, not the target full-private topology.
-- Mode is selected by the Bicep `networkMode` parameter (`public` | `private`).
-  Foundation and Wave 2 are reported deployed in the implementation handoff;
-  the complete app topology and acceptance remain incomplete.
 
-### Cosmos DB network access
-- `private`: `publicNetworkAccess` is `Disabled`; a `Sql` private endpoint in the private-endpoint subnet registers in `privatelink.documents.azure.com`. Data-plane access is Entra ID/RBAC only (`disableLocalAuth`). Callers must be VNet-integrated (web app, worker) and resolve the account through that private DNS zone; there is no VNet-connected CI runner, so bootstrap and smoke tests run from the workers.
-- `public` (`dev`): `publicNetworkAccess` stays `Enabled` (Entra ID + RBAC, keys off). This is deliberate: `infra.instructions.md` allows private endpoints only in `private` mode and dev has no VNet. Making Cosmos DB private-only in `public` mode needs a repository-rule change (the issue #72 conflict) plus a dev network with the endpoint, DNS and VNet-integrated callers.
-- Switching a deployed account between modes is a new deployment, not an in-place change.
+- There is **one shared environment** (`dev`, resource group `rg-tender-dev`, `swedencentral`) for development and demonstrations. Do not create a second one without separate approval.
+- Web ingress is public and protected by Entra ID and one allowed security group. Every backend (Storage, Key Vault, Cosmos DB, AI Search, Document Intelligence, Foundry, Durable Task Scheduler) and the worker Function App use private endpoints and private DNS with public network access disabled. Access is Entra ID and RBAC only; no keys, connection strings with secrets or SAS tokens.
+- **Reaching the backends.** Private services are only reachable from the VNet or from a machine on a **peered network** whose DNS forwards the `privatelink` zones to Azure. `dnsLinkedVirtualNetworks` links the zones to the VNet of that DNS server. The remote peering side and the DNS forwarding are managed outside this repository; verify both peerings show `Connected`, there is no address-space overlap, and a private FQDN resolves to a private IP (`Resolve-DnsName <storage-account>.blob.core.windows.net`). CI and GitHub-hosted runners have no private path, so they only build Bicep and run what-if/deploy through ARM.
+- Data-plane work (publishing worker code, catalog ingestion, model validation, index bootstrap, live acceptance) is run by a human from a peered machine with their own Entra identity.
 
-## 2. Prerequisites (Planned [INF-01..INF-05])
-- Azure subscription with quota for the Foundry model deployments in `swedencentral` (Data Zone Standard EU, never Global Standard); validate per [INF-06].
-- Entra ID: one security group of allowed users and an admin app role.
-- Tooling: Azure CLI, `azd`, Python 3.12, Node.js.
-- GitHub Actions uses OIDC federated credentials; no stored secrets.
+**Not yet delivered:** the App Service web host and the Entra app registration, security group and `Catalog.Admin` app role are not in IaC (INF-05); create them by hand following [section 5](#5-entra-sign-in-and-the-web-host) until then. Cancel is recorded but not honoured by the pipeline (ORC-04).
 
-## 3. Deploy `dev`
+## 2. Access you need
 
-**Available offline**, from the repo root; the entry template is subscription-scoped:
+| Task | Identity and role |
+|---|---|
+| Dispatch infrastructure workflows | Repository write access; the `azure-dev` GitHub environment holds the deployment identity (Contributor on `rg-tender-dev`, see [deployment access](../infra/bootstrap/README.md)) |
+| Publish worker code | Machine on the peered network; your or the machine's Entra identity needs **Website Contributor** on the worker Function App |
+| Model validation | **Reader** on the subscription and **Cognitive Services OpenAI User** on the Foundry account |
+| Catalog refresh | Storage Blob Data Contributor on the `catalog` container, Search Index Data Contributor on the Search service, Cognitive Services User on Document Intelligence, Cognitive Services OpenAI User on Foundry |
+| Manufacturer profile blob | Storage Blob Data Contributor on the `config` container; Website Contributor on the worker to set the blob name |
+| Search index bootstrap | A user-assigned managed identity with Search Service Contributor, run on a host where it is attached |
+
+Roles are assigned by an administrator; workloads never get human roles, and humans never get keys.
+
+## 3. Deploy `dev` infrastructure
+
+Infrastructure is deployed only through `.github/workflows/deploy-dev.yml` (manual, `main` only, environment `azure-dev`, OIDC; serialized). It deploys `infra/platform.bicep` into the existing `rg-tender-dev` with `networkMode=private` and `keyVaultSoftDeleteDays=30`; the workflow itself fixes those, so `dev` can never fall back to public access.
+
+One-time setup (administrator):
+1. Bootstrap the deployment identity and `azure-dev` environment: [deployment access](../infra/bootstrap/README.md).
+2. Set two `azure-dev` environment variables (identifiers, not secrets). The workflow fails fast if either is missing:
+   - `PEER_VIRTUAL_NETWORK_ID`: resource ID of the peered VNet. The template creates only the local side of the peering; the remote owner creates the reverse peering.
+   - `DNS_LINKED_VIRTUAL_NETWORKS`: JSON array `[{"name": "<vnet-name>", "id": "<vnet-resource-id>"}]` of VNets whose DNS server must resolve the private zones.
+
+Each deployment:
+1. Compile locally: `az bicep build --file infra\main.bicep --stdout > $null` (also `infra\platform.bicep`; CI does this).
+2. Dispatch **Deploy dev infrastructure** with `operation=plan`, `scope=platform`, the open issue number and a content-free cost review. Review the `deployment-plan` artifact (what-if).
+3. Dispatch it again with `operation=deploy`, the same issue and cost review, and the successful `plan_run` ID. The plan must come from the same `main` commit; a new commit needs a new plan.
+4. Deployments are incremental. **Re-apply out-of-band app settings** (profile blob name, starter enabled state) afterwards: the template owns the worker's app settings and resets them, including the safe default `AzureWebJobs.package_job_starter.Disabled=true`.
+5. Publish the worker code ([section 4](#4-publish-worker-code)).
+
+Not used any more: `scope=worker` (rejected), `.github/workflows/deploy-worker.yml` (a GitHub-hosted runner cannot reach the private worker), `deploy-private-dev.yml`, `main.mixed.bicepparam` and `devPrivateBackends` (an earlier mixed public/private design for a fresh resource group). `infra/main.bicep` (subscription scope) is only the administrator entry point.
+
+Facts to keep in mind:
+- **Key Vault** has purge protection (irreversible) and 30-day soft delete (immutable after creation, hence the pinned parameter). A deleted vault keeps its name reserved for 30 days.
+- **Search resource logs are intentionally not enabled**: the only category records query text, which can contain tender content. Only metrics are exported. The audit policy asking for Search resource logs therefore stays unmet unless someone approves an exemption.
+- Private endpoint approvals, DNS and RBAC are verified by humans, not CI ([data services live checks](../infra/modules/data/README.md#live-validation-human-or-deployed-environment)).
+
+## 4. Publish worker code
+
+Worker code is published from a machine on the peered network, because the Function App (including its SCM endpoint `<app>.scm.azurewebsites.net`) has no public access. SCM and FTP basic publishing are disabled: there is no publish profile, key or SAS; authentication is Entra ID.
+
 ```powershell
-az bicep build --file infra\main.bicep --stdout > $null
-az bicep build-params --file infra\main.public.bicepparam --stdout > $null
-az bicep build-params --file infra\main.mixed.bicepparam --stdout > $null
-az bicep build-params --file infra\main.private.bicepparam --stdout > $null
+python tools\package_worker.py --output "$env:TEMP\worker.zip"          # allow-listed source; Linux remote build installs dependencies
+az login                                                                  # or: az login --identity (machine with a managed identity)
+$app = az functionapp list --resource-group rg-tender-dev --query "[?starts_with(name,'func-worker-')].name | [0]" --output tsv
+az functionapp deployment source config-zip --resource-group rg-tender-dev --name $app `
+  --src "$env:TEMP\worker.zip" --build-remote true
+az functionapp function list --resource-group rg-tender-dev --name $app --query "[].name" --output tsv
 ```
-The templates include foundation, Wave 2 and the new **undeployed** INF-04
-worker slice. Worker infrastructure uses the existing worker identity, separate
-keyless host/deployment storage and DTS only, without an Azure Storage durable
-provider fallback. The hello queue starter is disabled by default. There is no
-root `azure.yaml`: **do not use `azd up`**.
 
-### Single-environment migration preparation
+- The signed-in identity needs **Website Contributor** on the app. Do not build the ZIP's dependencies on Windows; always use `--build-remote true`.
+- Check that the function list contains the starter, both orchestrators (`preparation_orchestrator`, `processing_orchestrator`), their activities and `package_cleanup`. An empty list is a failed deployment even if the app is `Running`.
+- The queue starter stays **disabled** by default (`AzureWebJobs.package_job_starter.Disabled=true`) so synthetic or stale messages are not consumed. A human enables it only for an acceptance run ([section 7](#7-end-to-end-acceptance-run-human-run)). `package_cleanup` is enabled by default.
+- Details of the worker (resources, identities, RBAC, pipeline): [worker runbook](../infra/modules/worker/README.md).
 
-`infra/private-network-preparation.bicep` is an undeployed, resource-group
-scoped network-only preparation template. It uses the same VNet, private DNS
-zones, worker NAT and local-side peering as the full-private platform template.
-It does not create backend private endpoints or change backend public access.
-Its peer ID is required; the remote owner separately manages reverse peering
-and DNS forwarding. Review permissions, policy, costs and an exact-revision
-what-if before any deployment. Later endpoint setup, worker/package access,
-cutover and rollback remain separate unresolved migration steps.
+## 5. Entra sign-in and the web host
 
-`infra/private-endpoints-preparation.bicep` stages private endpoints for the
-existing services after the network and DNS zones exist, without modifying
-their public access. It has not been deployed or validated against Azure.
-Creation alone does not make the services private; an independently reviewed
-cutover and private connectivity verification remain necessary.
+Not provisioned by IaC yet (INF-05). The API validates Entra v2 bearer tokens (authorization code + PKCE in the SPA; no secrets):
+1. App registration for the API (audience `api://<api-application-id>`) and a SPA registration for the frontend; add `groups` to the token and define the app role `Catalog.Admin`.
+2. One security group of allowed users (its object ID is `allowedGroupObjectId`); assign admins the role.
+3. API settings (identifiers only): `TRA_ENTRA_TENANT_ID`, `TRA_ENTRA_AUDIENCE`, `TRA_ALLOWED_GROUP_ID`, optional `TRA_ADMIN_ROLE`, plus the backend endpoints, `TRA_RETENTION_DAYS` (must equal the infrastructure `retentionDays`) and the deployment names. Frontend settings are `VITE_*` (see [`src/webapp/README.md`](../src/webapp/README.md)).
+4. The web host uses the `web` managed identity and the `snet-app-egress` subnet; its grants are already in IaC and are listed in the [data module](../infra/modules/data/README.md#workload-roles-all-identity-based).
 
-For the network owner, the full-private design uses the `privatelink` zones
-for Key Vault, Blob, Queue, Table, Cosmos DB, AI Search, Document Intelligence,
-Foundry, Durable Task Scheduler and the Function app. Custom DNS must resolve
-the services' normal hostnames to the intended private endpoint addresses;
-linking zones to the application VNet alone does not configure the peer's
-custom DNS. Agree on a forwarding/resolver design with the owner, check both
-peering directions and address-space overlap, then verify resolution from the
-actual client network. Neither peering nor DNS changes are authorized by this
-runbook.
+## 6. Mocked local development vs Azure integration
 
-### Mixed-dev private networking
+**Local, mocked (no Azure, no keys; what CI runs).** From the repo root in PowerShell (Python 3.12):
+```powershell
+python -m venv .venv; .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+ruff check .; ruff format --check .; mypy; pytest
+python -m src.shared.schema_export --check
+cd src\webapp\frontend; npm ci; npm run typecheck; npm test; npm run build
+```
+`pytest tests/eval` is the offline evaluation (scripted fakes, synthetic fixtures). The frontend with `VITE_API_MODE=mock` (`npm run dev`) needs no backend or sign-in and shows synthetic data only. `VITE_API_MODE=live` with `VITE_MOCK_PENDING=false` talks to a real API and shows real runs, outputs and chat.
 
-This earlier configuration and its fresh-resource-group workflow do **not**
-implement the approved single-environment target. Do not dispatch that workflow
-for the in-place migration.
+**Azure integration (human-run, synthetic data only, never in CI or by agents).** Tests are marked `integration`, skipped by default and gated by an environment variable. Run them from a peered machine with your Entra identity (`az login`):
 
-The optional `devPrivateBackends=true` configuration creates a VNet and private
-DNS for Key Vault, application Storage (Blob and Queue), worker host Storage
-(Blob, Queue and Table), Cosmos DB and AI Search. Their public network access
-and trusted-service firewall bypasses are disabled; service access uses Entra
-ID and RBAC. Document Intelligence, Foundry and Durable Task Scheduler remain
-public in this mode. Worker VNet integration and a NAT gateway with a public
-outbound IP provide access to the remaining public services; NAT does not
-provide an inbound route. Native Azure Monitor platform metrics monitor NAT:
-[NAT Gateway metrics cannot be exported through diagnostic settings](https://learn.microsoft.com/en-us/azure/nat-gateway/monitor-nat-gateway-reference).
-The web host is not yet provisioned; the template outputs its future egress
-subnet. This configuration has not been deployed or integration-tested.
+| Check | Gate | What it proves |
+|---|---|---|
+| `tests/integration/test_data_services_live.py` | `DATA_LIVE_ENDPOINTS=1` | Package isolation and negative RBAC |
+| `tests/integration/test_preparation_live.py` | `ORC03_LIVE=1` | Upload, preparation and role assignment through the API |
+| `tests/integration/test_pipeline_live.py` | `ORC01_LIVE=1`, `ORC01_ENVIRONMENT=dev` | Full processing run, outputs, job record |
+| `tests/integration/test_processing_live.py` | `WEB03_LIVE=1` | Job/output API behaviour and timing |
+| `tests/integration/test_chat_live.py` | `CHAT_LIVE=1` | Chat citations, isolation, declining |
+| `tests/integration/test_catalog_live.py` | `CATALOG_LIVE=1` | Catalog re-ingestion is a no-op |
+| `tests/integration/test_retention_live.py` | `RETENTION_LIVE=1` | Cleanup (deletes every due package: dev only) |
+| `python -m tests.eval.live` | see [evaluation](evaluation.md) | Live model quality |
 
-Set `peerVirtualNetworkId` to the approved peer VNet resource ID; it creates
-only the application VNet's side of the peering. Mixed-dev deployment rejects
-an empty peer ID. The peer owner must create
-the reverse peering. Peering is not transitive, and the address spaces must
-not overlap. A linked private DNS zone on the application VNet alone does
-not make the peer's custom DNS resolve private endpoints. Coordinate
-conditional forwarding and private-zone resolution with the DNS owner.
-The checked peer uses custom DNS; its forwarding and effective routes are
-not verified. `infra/main.mixed.bicepparam` is an offline fixture with a
-synthetic peer ID, not deployment configuration.
+Run each with `python -m pytest <file> -m integration`; required settings are in the module docstring. Record results with identifiers and counts only.
 
-The separate manual `deploy-private-dev.yml` workflow targets a **fresh,
-already-created empty** resource group named `rg-tender-<environment_name>`
-in `swedencentral`; it rejects the existing `dev` and `demo` names. It binds
-the peer ID, subscription, tenant, environment, issue, cost review and exact
-commit to a what-if receipt, which a later deploy must match. It checks that
-the issue is open, but does not verify issue approval or the cost review;
-these require human review. Provisioning the resource group,
-deployment, remote peering and DNS changes are not authorized by code review.
-Before enabling the flag, obtain a separately approved network setup issue,
-review permissions on both VNets, resource-provider registration, model and
-network quotas, full cost (including eight private endpoints, DNS, NAT, public
-IP, peering and data transfer), and complete Azure validation. A successful
-what-if alone is not approval. The existing public-dev and worker-only
-workflows do not deploy this configuration; the private workflow does not
-authorize worker package deployment.
+## 7. End-to-end acceptance run (human-run)
 
-A human must verify both peerings show `Connected`, private FQDNs resolve to the
-intended endpoint IPs from the actual DNS client network, private services
-reject access outside the private path, and the worker can reach the private
-backends and remaining public services. Validate package deployment and startup
-separately; no private runner or worker smoke endpoint is assumed. The Search
-resource-log confidentiality and existing Azure Policy findings remain open.
-The updated full-private templates also disable trusted-service bypass for
-Key Vault and application Storage, and provide worker outbound NAT. These
-changes are undeployed and require migration and connectivity validation.
+Goal: one synthetic package goes from upload to downloadable outputs in `dev`. It needs the web host and Entra setup of [section 5](#5-entra-sign-in-and-the-web-host); until they exist the run cannot be completed. Never use real tender data, and never attach the web identity to the worker or grant yourself data roles to work around a gap.
 
-A read-only comparison of the exploratory full-private what-if's 25
-unclassified role assignments found 23 matching by principal, role and scope,
-one missing web catalog Blob Data Contributor grant, and one web Cosmos packages
-assignment using a different role than the template. The expected Cosmos
-package-write role definition is absent. Assignment resource names and
-idempotency were not verified; do not apply grants until the exact change set
-and permissions are reviewed.
+Preconditions (check, do not assume):
+1. The latest `main` is deployed (infrastructure plan reviewed, [section 3](#3-deploy-dev-infrastructure)) and the worker published ([section 4](#4-publish-worker-code)).
+2. The Search indexes `package-chunks` and `catalog-chunks` exist. If not: `python -m tools.search_bootstrap.bootstrap --endpoint https://<search-service>.search.windows.net --managed-identity-client-id <client-id>` on a peered host where that identity is attached.
+3. Model deployments are validated ([section 10](#10-change-model-deployments)) and every deployment name has an entry in `model_prices`.
+4. A synthetic catalog is ingested ([section 9](#9-catalog-refresh)); an empty catalog is also valid.
+5. Optionally a synthetic Manufacturer profile is configured ([section 8](#8-manufacturer-profile-out-of-band)); without it profile fields are `[TBD]` and `manufacturer_decision`.
 
-The [worker runbook](../infra/modules/worker/README.md) documents the offline
-package build, manual OIDC/OneDeploy path and a human-triggered synthetic
-hello check after separate approval. Six proposed worker runtime assignments
-(including the standard poison queue), worker-only bootstrap delegation,
-provider registration, actual Flex capacity and costs require separate review.
-Code-only approval authorizes none of those Azure changes.
+Run:
+1. A human reviews pending `package-jobs` messages, then enables the starter: `az functionapp config appsettings set --resource-group rg-tender-dev --name $app --settings AzureWebJobs.package_job_starter.Disabled=false`.
+2. Either run the automated check (needs `az login` as a user in the allowed group):
+   ```powershell
+   $env:ORC01_ENVIRONMENT = 'dev'; $env:ORC01_API_URL = 'https://<dev-web-host>'
+   $env:ORC01_API_SCOPE = 'api://<api-application-id>/.default'; $env:ORC01_LIVE = '1'
+   python -m pytest tests\integration\test_pipeline_live.py -m integration -q
+   Remove-Item Env:ORC01_LIVE
+   ```
+   or follow the [user guide](user-guide.md) in the browser with the synthetic fixtures from `tests/fixtures` (a ZIP with an XLSX and a DOCX form plus sources).
+3. Expected: preparation completes; both forms can be marked as templates; processing reaches `succeeded` with all steps, timings, token usage and a cost estimate; exactly three outputs (`filled_template`, `draft_answers`, `summary_report`) open; every `extracted` value has a quote and location in `Sources & Issues`; a second start answers 409; chat answers with citations and declines unrelated questions; a seeded disagreement shows as `conflict` and commitments as `manufacturer_decision`.
+4. Restore the starter: set `AzureWebJobs.package_job_starter.Disabled=true`. Delete the synthetic package (`DELETE /api/packages/{id}` or the UI); the cleanup removes it within about 15 minutes.
+5. Record commit, run and package IDs, durations, token counts and cost, and any gaps. Not covered: live model accuracy (`python -m tests.eval.live`), cancel (ORC-04), replay after a killed worker.
 
-The initial OIDC deployment setup is manual-dispatch only, with plan and cost
-review before deployment; see [deployment access](../infra/bootstrap/README.md).
-Automatic application deployment on merge remains future INF-05 work.
+## 8. Manufacturer profile (out of band)
 
-**Worker-only scope (superseded by the private deployment; `scope=worker` is now rejected in `deploy-dev.yml`):** use the public-dev `infra/worker.bicep` entry point via
-manual `deploy-dev.yml`, explicitly choosing `scope=worker` for the plan and
-deployment. Review a fresh exact-commit worker-only preview; do not apply the
-full platform's unrelated backend reconciliation under that approval. Select
-`scope=worker` in `deploy-worker.yml` too. Scope/template metadata and a successful
-deployment receipt bind the same plan, issue, cost review and main commit.
-The old `platform` default remains unchanged. This isolates worker resources,
-the standard poison queue and six existing-worker-only grants; existing backends
-and monitoring are referenced, not redeployed. No new runtime or acceptance
-behavior is added. See the [scope procedure](../infra/modules/worker/README.md#worker-only-infrastructure-scope).
+There is no profile upload feature and no real profile in the MVP. Without a configured profile, profile fields are the literal `[TBD]` with status `manufacturer_decision`.
 
-Flex does not supply an SSH/exec shell for the existing standalone Foundry smoke
-and Search bootstrap scripts, nor does provisioning bind their CLI credentials
-to the worker identity. This slice adds no remote execution endpoint or extra
-acceptance functions. MI-bound Foundry/data acceptance entry points, separate
-Search schema bootstrap identity/role and web-versus-worker negative checks are
-still outstanding. Do not attach the web identity to the worker or imply that
-the synthetic hello passes those checks. Keep INF-04 partial and #5/#6 open.
+When a real profile exists, an operator on a peered machine, using their own Entra identity:
+1. Prepare a YAML file following `config/manufacturer_profile.example.yaml` and `docs/architecture.md` §8. Never commit it.
+2. Upload it to the access-controlled `config` container: `az storage blob upload --auth-mode login --account-name <storage-account> --container-name config --name manufacturer_profile.yaml --file <local-file>`.
+3. Tell the worker which blob to read (a name only): `az functionapp config appsettings set --resource-group rg-tender-dev --name $app --settings TRA_PROFILE_BLOB=manufacturer_profile.yaml`. Optionally `TRA_PROFILE_CONTAINER` (default `config`).
+4. Re-apply the setting after each infrastructure deployment ([section 3](#3-deploy-dev-infrastructure)). Only the worker can read the container; the web app has no grant.
 
-## 4. Testing: mocked local vs Azure integration
-- **Unit tests (local, mocked)**: no Azure, no storage emulator with shared keys.
-  Commands: README quick start (`ruff check .`, `ruff format --check .`, `mypy`,
-  `pytest`). Worker tests cover real binding indexing from the ZIP, deterministic
-  ID-only hello, duplicate/invalid messages, service failure propagation,
-  keyless identity/network wiring and symmetric worker-only delegation. They
-  do not prove a running Functions host or live Azure acceptance.
-- **Azure integration tests**: marked and skipped by default; a human runs them with developer Entra credentials. Private services require a VNet-connected route. Never run against real tender data. **Planned** Available live checks (human-run, synthetic data only, never in CI): `tests/integration/test_pipeline_live.py` (`ORC01_LIVE=1`, ORC-01: end-to-end processing run through the deployed dev API; see the [worker runbook](../infra/modules/worker/README.md#runnable-orc-01-acceptance)), `tests/integration/test_summary_live.py` (`SUMMARY_LIVE=1`, COM-01: reasoning deployment returns sourced, quote-verified summary items; needs Entra access to the Foundry project and `TRA_FOUNDRY_PROJECT_ENDPOINT`). The EVL-01 offline evaluation runs in CI (`pytest tests/eval`); its human-run live counterpart is `python -m tests.eval.live` (see [evaluation.md](evaluation.md)).
-- **Private smoke tests**: run from the VNet-integrated app/workers; CI has no private-network access and only performs Bicep builds. **Planned [NET-01]**
+A configured but unreadable or malformed profile fails the run with a content-free error; an unconfigured one never fails.
 
-## 5. Manufacturer profile (future, out of band)
-- No profile upload feature exists in the MVP, and no real profile is available.
-- Without a configured profile blob, profile fields are the literal `[TBD]` and are marked `manufacturer_decision`.
-- When a real profile exists, an operator places it in an access-controlled Blob container using their own Entra identity and RBAC, and sets only the blob identifier in configuration. The app reads it with managed identity. Never commit it or put its contents in app settings.
-- Schema: `docs/architecture.md` §8 and `config/manufacturer_profile.example.yaml`. **Planned [FND-02]**
+## 9. Catalog refresh
 
-## 6. Catalog refresh (SUG-01 ingestion available; [WEB-02] admin operations planned)
-Admins upload catalog documents (PDF, DOCX, XLSX; admin role) through `PUT /api/catalog/uploads`. A background run then mirrors the `catalog` container into `catalog-chunks`; see [Catalog ingestion](ingestion.md#catalog-ingestion-sug-01). Catalog values appear only as `suggested`, with a catalog reference. Steps:
-1. Upload the catalog files (synthetic only in `dev`).
-2. Run `python -m src.suggestions.catalog` from the VNet-integrated worker or a VNet-connected host with Entra credentials (`TRA_*` endpoint settings, same RBAC as the worker). It prints counts only.
-3. Re-running is safe; to remove a document, delete its blob from the `catalog` container (no delete endpoint yet) and run it again. An empty container empties the index.
-This run is not yet wired to a trigger or deployed worker, and has not been run live (`tests/integration/test_catalog_live.py`, `CATALOG_LIVE=1`).
+The catalog (PDF, DOCX or XLSX files) is ingested once and refreshed on demand. Catalog values only ever appear as `suggested` with a catalog reference. Ingestion mirrors the `catalog` container into the persistent `catalog-chunks` index; see [ingestion](ingestion.md#catalog-ingestion-sug-01). It is not triggered automatically.
+1. Upload files (synthetic only) to the `catalog` container as `<uuid>/<file name>`: through the admin page or `PUT /api/catalog/uploads` once the web host exists, or `az storage blob upload --auth-mode login ...` from a peered machine. To remove a document, delete its blob (`DELETE /api/catalog/files/{uuid}/{filename}` or `az storage blob delete`).
+2. From a peered machine, set the endpoints (identifiers only): `TRA_STORAGE_BLOB_ENDPOINT`, `TRA_SEARCH_ENDPOINT`, `TRA_DOCUMENT_INTELLIGENCE_ENDPOINT`, `TRA_FOUNDRY_PROJECT_ENDPOINT` (deployment outputs), then run `python -m src.suggestions.catalog` after `az login`. It prints counts and issue codes only.
+3. Re-running is safe and idempotent; an empty container empties the index. Check with `CATALOG_LIVE=1 python -m pytest tests\integration\test_catalog_live.py -m integration`.
 
-## 7. Change model deployments (Planned [INF-02], [INF-06])
-Deployment names and versions are Bicep parameters (reasoning, small, embeddings) loaded from `infra/model-deployments.json`. To change: validate availability, structured output, vision, quota and capacity for Data Zone Standard EU in `swedencentral` first; update parameters; redeploy; rerun smoke tests; re-run evaluation on synthetic fixtures. Candidate versions in the plan are not a deployment guarantee.
+## 10. Change model deployments
 
-**Available, human-run (INF-06):** `python scripts/foundry/validate_models.py` from a machine on the peered network (the account has public access disabled); it discovers the subscription, `rg-tender-dev` and the Foundry account, and needs only Python with `azure-identity` (no Azure CLI). It checks listing, `DataZoneStandard` SKU, quota, deployed model/version/capacity, structured output, image input and embeddings, and prints a content-free Markdown record for the issue. See the [INF-06 runbook](../infra/modules/foundry/README.md#inf-06-model-validation-runbook-human-run). No live result has been recorded yet, so the INF-06 acceptance criterion is open.
+Deployments are defined in `infra/model-deployments.json` (`reasoning`, `classifier`, `embeddings`), all Data Zone Standard (EU) in `swedencentral`, never Global Standard. Names match the application defaults (`TRA_REASONING_DEPLOYMENT`, `TRA_CLASSIFIER_DEPLOYMENT`, `TRA_EMBEDDINGS_DEPLOYMENT`). To change one:
+1. Check a candidate without deploying it: `python scripts/foundry/validate_models.py --also-check <model>:<version>:<capacity>`.
+2. Edit `infra/model-deployments.json` (and `model_prices` in `src/shared/config.py`, or `TRA_MODEL_PRICES`, if the deployment name changes), open a PR, then plan and deploy through [section 3](#3-deploy-dev-infrastructure).
+3. Changing the embeddings model or its dimensions requires recreating `package-chunks` and `catalog-chunks` (`--vector-dimensions`, default 1536) and re-ingesting the catalog.
+4. Re-run validation and the offline evaluation; then the live evaluation if quality may have changed.
 
-Current issue follow-up status for #5/#10 is tracked in the [Foundry module runbook](../infra/modules/foundry/README.md#evidence-status-user-reported-not-independently-verified):
-- User-reported **human-identity** data-plane smoke evidence exists for structured output, vision input and embeddings.
-- `Microsoft.DefaultV2` was observed on all three deployments in control-plane metadata.
-- This is partial evidence only: managed-identity smoke execution has not been run, and embeddings-policy behavior remains explicitly `UNVERIFIED`.
+Model validation is human-run and needs no arguments (`pip install azure-identity` is the only prerequisite; the script discovers the subscription, resource group and Foundry account and uses Entra ID, not the Azure CLI):
+```powershell
+python scripts/foundry/validate_models.py
+```
+Run it from a peered machine (the account has public access disabled; a pre-flight DNS check reports otherwise), signed in with **Reader** on the subscription and **Cognitive Services OpenAI User** on the Foundry account (on an Azure VM its managed identity works without a login). It checks listing, `DataZoneStandard`, quota, deployed model/version/capacity, structured output, image input and embeddings, and prints a content-free Markdown record for the issue. Listing and quota are not a capacity guarantee. See the [Foundry module runbook](../infra/modules/foundry/README.md#inf-06-model-validation-runbook-human-run). No live result is recorded in this repository, so INF-06 stays open until a human posts one.
 
-## 8. Cost visibility (ORC-01 records it; [WEB-02], [INF-03] planned)
-- Per package: the processing `Job` records token usage per deployment and prompt (`field_extraction:1`, `tender_summary:1`, ...) and a `cost_estimate` in USD. The estimate uses `model_prices` in `src/shared/config.py` (estimated Data Zone Standard list prices per 1M tokens, by deployment name; override with `TRA_MODEL_PRICES` as JSON). A deployment without a price makes the estimate unknown (`null`) instead of guessing; prices are not a billing ledger and calls interrupted before their result was stored are not counted.
-- Platform: Azure Cost Management by resource group. Record estimated SKU costs before provisioning.
-- Logs contain IDs, counts, durations, tokens and cost only, never content.
+## 11. Cost visibility
 
-## 9. Retention (RET-01)
-Packages expire 30 days after creation (`TRA_RETENTION_DAYS`). Blob lifecycle (`packages/`, `outputs/`, daily run) and Cosmos TTL (retention plus one day, a backstop) do the bulk; the `package_cleanup` timer function (`TRA_CLEANUP_SCHEDULE`, default every 15 minutes) removes search entries, Durable orchestration history, blobs, `jobs`/`results` items and finally the package document for expired packages and for manual deletion requests (`DELETE /api/packages/{id}` records the request and returns 202). Deletion is asynchronous, not instant; Cosmos periodic backups (about 4-hourly, latest two kept), optional blob soft delete (not configured by the template), Search internal merges and log retention mean copies can outlive the request briefly. See [architecture section 9](architecture.md#9-data-residency-and-retention).
+- **Per package:** the processing `Job` (shown in the UI) records token usage per deployment and prompt and a `cost_estimate` in USD from `model_prices` in `src/shared/config.py` (estimated list prices per 1M tokens; override with `TRA_MODEL_PRICES` as JSON). A deployment without a price makes the estimate `null`. It is not a billing ledger; calls interrupted before their result was stored are not counted.
+- **Platform:** Azure Cost Management, scope `rg-tender-dev`. Fixed costs to watch: AI Search Basic, the private endpoints and private DNS, the worker NAT gateway and public IP, VNet peering data transfer, and per-use Document Intelligence and model tokens. Record the estimate in each deployment's `cost_review`.
+- Logs and telemetry hold IDs, counts, durations, tokens and cost only, never content.
 
-Operate: failures are logged as `retention.package_failed` (ID and error type only) and fail the invocation; the next run retries. To pause cleanup, set the app setting `AzureWebJobs.package_cleanup.Disabled=true`. The live check is `tests/integration/test_retention_live.py` (`RETENTION_LIVE=1`, see the [worker runbook](../infra/modules/worker/README.md#retention-cleanup-ret-01)); it deletes every due package in the target environment, so use dev only.
+## 12. Retention
+
+Packages expire 30 days after creation (`TRA_RETENTION_DAYS`, which must equal the infrastructure `retentionDays`). Blob lifecycle and Cosmos TTL (retention plus one day) are the backstop; the `package_cleanup` timer function (default every 15 minutes) removes search entries, Durable history, blobs, `jobs`/`results` items and the package document for expired packages and manual deletion requests. Deletion is asynchronous and service backups can briefly retain copies ([architecture §9](architecture.md#9-data-residency-and-retention)). Pause it with `AzureWebJobs.package_cleanup.Disabled=true`; failures are logged as `retention.package_failed` (ID and error type only) and retried by the next run.
