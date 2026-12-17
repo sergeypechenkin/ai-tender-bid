@@ -39,6 +39,7 @@ from src.extraction.fields import (
     FieldGroup,
     FieldKey,
     ModelOutputError,
+    ModelReply,
     asks_for_commitment,
     build_groups,
     grounded_value,
@@ -48,6 +49,7 @@ from src.extraction.fields import (
 from src.extraction.quotes import is_number, quote_in_text
 from src.ingestion.index import SEMANTIC_CONFIGURATION, Embedder
 from src.shared.config import Settings
+from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
     CatalogReference,
@@ -376,6 +378,7 @@ class SuggestionOutcome:
     rejected_findings: int = 0  # proposed by the model but not verifiable; dropped
     ambiguous: int = 0  # catalog passages disagreed; no suggestion
     ignored_results: int = 0  # for fields that were not requested
+    excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
     duration_seconds: float = 0.0
 
     def merge(self, other: SuggestionOutcome) -> None:
@@ -384,6 +387,7 @@ class SuggestionOutcome:
         self.rejected_findings += other.rejected_findings
         self.ambiguous += other.ambiguous
         self.ignored_results += other.ignored_results
+        self.excluded.extend(p for p in other.excluded if p not in self.excluded)
         self.duration_seconds += other.duration_seconds
 
 
@@ -421,31 +425,41 @@ async def suggest_group(
         return outcome
 
     prompt = load_prompt(PROMPT_PATH)
-    reply = await model.complete(
-        instructions=prompt.text, payload=build_payload(group, known, chunks)
-    )
-    outcome.token_usage.append(
-        TokenUsage(
-            deployment=model.deployment,
-            prompt_version=str(prompt.version),
-            input_tokens=reply.input_tokens,
-            output_tokens=reply.output_tokens,
-        )
-    )
-    try:
-        parsed = SuggestionResult.model_validate_json(reply.text)
-    except ValidationError:
-        raise ModelOutputError("Model output did not match the schema") from None
-    findings: dict[str, list[Suggestion]] = {f.field_id: [] for f in group.fields}
-    if not set(findings) <= {r.field_id for r in parsed.results}:
-        raise ModelOutputError("Model output omitted requested fields")
-    for result in parsed.results:
-        if result.field_id in findings:
-            findings[result.field_id].extend(result.suggestions)
-        else:
-            outcome.ignored_results += 1
 
-    by_ref = {c.ref: c for c in chunks}
+    async def call(batch: Sequence[CatalogChunk]) -> ModelReply:
+        reply = await model.complete(
+            instructions=prompt.text, payload=build_payload(group, known, batch)
+        )
+        outcome.token_usage.append(
+            TokenUsage(
+                deployment=model.deployment,
+                prompt_version=str(prompt.version),
+                input_tokens=reply.input_tokens,
+                output_tokens=reply.output_tokens,
+            )
+        )
+        return reply
+
+    run = await call_excluding(chunks, call, max_calls=settings.content_filter_max_calls)
+    rejected_refs = {c.ref for c in run.excluded}
+    outcome.excluded = [
+        ExcludedPassage(c.document, c.page, c.locator, catalog=True) for c in run.excluded
+    ]
+    findings: dict[str, list[Suggestion]] = {f.field_id: [] for f in group.fields}
+    for reply in run.results:
+        try:
+            parsed = SuggestionResult.model_validate_json(reply.text)
+        except ValidationError:
+            raise ModelOutputError("Model output did not match the schema") from None
+        if not set(findings) <= {r.field_id for r in parsed.results}:
+            raise ModelOutputError("Model output omitted requested fields")
+        for result in parsed.results:
+            if result.field_id in findings:
+                findings[result.field_id].extend(result.suggestions)
+            else:
+                outcome.ignored_results += 1
+
+    by_ref = {c.ref: c for c in chunks if c.ref not in rejected_refs}
     for f in group.fields:
         suggestion, rejected, ambiguous = decide(f, group.key(f), findings[f.field_id], by_ref)
         outcome.rejected_findings += rejected

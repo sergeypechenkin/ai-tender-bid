@@ -52,6 +52,7 @@ from src.ingestion.index import ChunkIndex, Embedder, IndexOutputs, index_file
 from src.response.answers import answer_form
 from src.response.deviations import docx_row_headers
 from src.shared.config import Settings
+from src.shared.content_filter import ExcludedPassage, error_code, http_status
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
     DraftDeviation,
@@ -64,6 +65,7 @@ from src.shared.schemas import (
     JobStatus,
     ManufacturerProfile,
     PackageFile,
+    PreparationIssue,
     PreparedPackage,
     TenderSummary,
     TokenUsage,
@@ -116,7 +118,11 @@ STALE_READ_WAIT_SECONDS = 2.0
 
 
 class StepUsage(BaseModel):
-    """What an activity reports back to the orchestrator: tokens and time, never content."""
+    """What an activity reports back to the orchestrator: tokens and time, never content.
+
+    ``issues`` are small, content-free findings (passages excluded after a content-filter
+    rejection: document and location only) that end up on the Job and in the report.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -124,6 +130,7 @@ class StepUsage(BaseModel):
     seconds: float = Field(default=0.0, ge=0)
     # Dropped model findings by reason code (counts only, never the rejected text).
     rejections: dict[str, int] = Field(default_factory=dict)
+    issues: list[PreparationIssue] = Field(default_factory=list)
 
 
 class StepRecord(StepUsage):
@@ -295,24 +302,10 @@ def _guard(step: str, message: JobMessage) -> Iterator[None]:
             job_id=message.job_id,
             step=step,
             error_type=type(exc).__name__,
-            http_status=_http_status(exc),
-            error_code=_error_code(exc),
+            http_status=http_status(exc),
+            error_code=error_code(exc),
         )
         raise RuntimeError(f"Processing step {step} failed") from None
-
-
-def _http_status(exc: BaseException) -> int | None:
-    """HTTP status of an SDK error (never its message, which may quote content)."""
-    status = getattr(exc, "status_code", None)
-    return status if isinstance(status, int) and not isinstance(status, bool) else None
-
-
-def _error_code(exc: BaseException) -> str | None:
-    """Service error code such as `content_filter` (OpenAI or Azure SDK); None if absent."""
-    code = getattr(exc, "code", None)
-    if code is None:
-        code = getattr(getattr(exc, "error", None), "code", None)
-    return code if isinstance(code, str) else None
 
 
 async def _read[M: BaseModel](store: ProcessingStore, path: str, model: type[M]) -> M | None:
@@ -363,7 +356,10 @@ def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
 
 def _usage_of(artifact: StepUsage) -> StepUsage:
     return StepUsage(
-        usage=artifact.usage, seconds=artifact.seconds, rejections=artifact.rejections
+        usage=artifact.usage,
+        seconds=artifact.seconds,
+        rejections=artifact.rejections,
+        issues=artifact.issues,
     )
 
 
@@ -372,6 +368,48 @@ def _merge_rejections(results: Iterable[StepUsage]) -> dict[str, int]:
     for result in results:
         total.update(result.rejections)
     return dict(sorted(total.items()))
+
+
+def _rejection_issues(step: str, counts: dict[str, int]) -> list[PreparationIssue]:
+    """One content-free issue for the step: how many findings were dropped, per reason code."""
+    if not counts:
+        return []
+    detail = ", ".join(f"{code}: {n}" for code, n in counts.items())
+    return [
+        PreparationIssue(
+            code="findings_rejected",
+            message=(
+                f"{STEP_LABELS[step].capitalize()}: {sum(counts.values())} proposed finding(s) "
+                f"could not be verified against their source and were dropped ({detail}). "
+                "The reason codes are listed per field on the Sources & Issues sheet."
+            ),
+        )
+    ]
+
+
+def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[PreparationIssue]:
+    """One issue per excluded passage: where it is, never what it says."""
+    return [
+        PreparationIssue(
+            code="passage_excluded",
+            message=(
+                f"Excluded from the {STEP_LABELS[step]}: "
+                f"{'catalog document ' if p.catalog else ''}'{_safe_stem(p.document)}' "
+                f"({p.location}) was rejected by the content filter. No value was taken from it "
+                "in this step; anything that depended on it is reported as not specified."
+            ),
+            path=p.location,
+            file_id=p.file_id,
+        )
+        for p in excluded
+    ]
+
+
+def _merge_issues(groups: Iterable[Sequence[PreparationIssue]]) -> list[PreparationIssue]:
+    merged: list[PreparationIssue] = []
+    for issues in groups:
+        merged.extend(i for i in issues if i not in merged)
+    return merged
 
 
 async def _require_current(backend: ProcessingBackend, message: JobMessage) -> PreparedPackage:
@@ -487,11 +525,17 @@ async def _records(store: ProcessingStore, package_id: str) -> dict[str, StepRec
     return found
 
 
-def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
+def _sync(
+    job: Job,
+    records: dict[str, StepRecord],
+    settings: Settings,
+    issues: list[PreparationIssue] | None = None,
+) -> None:
     """Recompute completed steps, timings, tokens and cost from the stored records.
 
     ``writing`` is completed only by its own record activity: its outputs are deleted when a run
-    is cancelled or fails, so a stored record alone does not mean the files exist.
+    is cancelled or fails, so a stored record alone does not mean the files exist. ``issues``
+    (from ``_job_issues``) replace the Job's issues when given.
     """
     for step in STEPS:
         record = records.get(step)
@@ -501,6 +545,14 @@ def _sync(job: Job, records: dict[str, StepRecord], settings: Settings) -> None:
             job.timings[step] = record.seconds
     job.token_usage = merge_usage(u for r in records.values() for u in r.usage)
     job.cost_estimate = estimate_cost(job.token_usage, settings.model_prices)
+    if issues is not None:
+        job.issues = issues
+
+
+def _job_issues(package: PreparedPackage, records: dict[str, StepRecord]) -> list[PreparationIssue]:
+    """Pages excluded while preparing the package, then what each processing step excluded."""
+    pages = [i for i in package.preparation_issues if i.code == "page_excluded"]
+    return _merge_issues([pages, *(records[s].issues for s in STEPS if s in records)])
 
 
 def _advance(job: Job, step: str) -> None:
@@ -610,7 +662,7 @@ async def start_processing(
             refs.append(TemplateRef(id=file.id, groups=len(template_groups(template))))
 
         records = await _records(backend.outputs, package.id)
-        _sync(job, records, settings)
+        _sync(job, records, settings, _job_issues(package, records))
         # A retry carries the earlier attempt's list; its writing is done only once written again.
         if "writing" in job.completed_steps:
             job.completed_steps.remove("writing")
@@ -698,6 +750,7 @@ async def summarise(
             notes=[_issue_note(i) for i in analysis.issues],
             usage=_labelled(analysis.token_usage, "tender_summary"),
             seconds=time.monotonic() - started,
+            issues=_excluded_issues("summary", analysis.excluded),
         )
         await _write(backend.outputs, path, artifact)
         return _usage_of(artifact)
@@ -734,6 +787,7 @@ async def extract_template_group(
             usage=_labelled(outcome.token_usage, "field_extraction"),
             seconds=outcome.duration_seconds,
             rejections=outcome.rejection_counts(),
+            issues=_excluded_issues("field_extraction", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)
         return _usage_of(artifact)
@@ -768,6 +822,7 @@ async def suggest_template(
             suggestions=outcome.suggestions,
             usage=_labelled(outcome.token_usage, "catalog_suggestion"),
             seconds=outcome.duration_seconds,
+            issues=_excluded_issues("catalog_suggestions", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)
         return _usage_of(artifact)
@@ -808,6 +863,7 @@ async def answer_template(
             values=result.values,
             usage=_labelled(result.token_usage, "form_answering"),
             seconds=time.monotonic() - started,
+            issues=_excluded_issues("form_answering", result.excluded),
             notes=[
                 f"{_safe_stem(_template_file(package, file_id).name)}: {i.message}"
                 for i in result.issues
@@ -860,6 +916,9 @@ async def write_report(
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
         notes: list[str] = list(summary.notes)
+        notes.extend(
+            i.message for i in _job_issues(package, await _records(backend.outputs, package.id))
+        )
         for number, file in enumerate(
             sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1
         ):
@@ -902,14 +961,19 @@ async def record_step(
         job = await backend.get_job(message)
         if job.status in TERMINAL:
             return False
+        rejections = _merge_rejections(results)
         record = StepRecord(
             step=step,
             usage=merge_usage(u for r in results for u in r.usage),
             seconds=sum(r.seconds for r in results),
-            rejections=_merge_rejections(results),
+            rejections=rejections,
+            issues=_merge_issues(
+                [*(r.issues for r in results), _rejection_issues(step, rejections)]
+            ),
         )
         await _write(backend.outputs, step_path(package.id, step), record)
-        _sync(job, await _records(backend.outputs, package.id), settings)
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings, _job_issues(package, records))
         _advance(job, step)
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
@@ -941,7 +1005,8 @@ async def complete_processing(
         job = await backend.get_job(message)
         if job.status in TERMINAL:
             return
-        _sync(job, await _records(backend.outputs, package.id), settings)
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings, _job_issues(package, records))
         if any(step not in job.completed_steps for step in STEPS):
             raise ValueError("Processing steps are incomplete")
         # Read the request as late as possible: it narrows (not closes) the window in which a

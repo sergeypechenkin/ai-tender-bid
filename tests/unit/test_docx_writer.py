@@ -120,7 +120,9 @@ def test_dropped_finding_reason_codes_are_listed_in_the_appendix(parsed: DocxFor
     )
     _, out = _fill(parsed, [dropped])
     issues = out.tables[-1]
-    assert any("Dropped finding(s): quote_not_in_source" in c.text for r in issues.rows for c in r.cells)
+    assert any(
+        "Dropped finding(s): quote_not_in_source" in c.text for r in issues.rows for c in r.cells
+    )
 
 
 def test_marker_withholds_suggested_choice(parsed: DocxFormParse) -> None:

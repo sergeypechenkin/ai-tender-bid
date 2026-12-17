@@ -1,8 +1,6 @@
 # INF-04 worker host
 
-**Preparation changes are code and offline checks only; not deployed or live-accepted.** Issue #9 is
-partial: the web host, Entra user/group rejection and private-network acceptance
-are not delivered by this worker slice.
+The worker is deployed to `dev` with private networking (infrastructure through `deploy-dev.yml`, code published from a peered machine; see the [runbook](../../../docs/runbook.md)). Its queue starter is disabled by default. The preparation (ORC-03) and processing (ORC-01) pipelines have not been live-accepted, and the code merged since the last publish has not been republished. The web host, Entra user/group rejection and end-to-end acceptance are not delivered by this worker slice.
 
 ## Reference and adaptations
 
@@ -79,19 +77,15 @@ that might also reject clients.
 
 References: [scheduler private endpoints](https://learn.microsoft.com/azure/durable-task/scheduler/durable-task-scheduler-private-endpoints)
 and [DTS host configuration](https://learn.microsoft.com/azure/durable-task/scheduler/quickstart-durable-task-scheduler).
-Private endpoint approval, the returned required DNS zones, DNS resolution,
-private package deployment/build connectivity, and identity-authenticated
-operations are **deployment/acceptance gates**, not proven by a Bicep build.
-The manual workflow below is for public `dev` only, not a private runner solution.
+Private endpoint approval, DNS resolution from the peered network, private package
+deployment and identity-authenticated operations are human-verified deployment/acceptance
+gates, not proven by a Bicep build.
 
-In full private mode (`networkMode=private`, not `devPrivateBackends` alone) the Function
-app has `publicNetworkAccess: Disabled` and a `sites` private endpoint in the existing
-private-endpoint subnet, linked to the `privatelink.azurewebsites.net` zone. The caller
-must supply that zone in `privateDnsZoneIds`; the network module is expected to add it.
-SCM and FTP basic publishing stay disabled, so there is still no key, publish profile or
-SAS path. **Unverified:** that zone being deployed and linked, DNS from the peer network,
-a VNet-connected runner (none exists, none is assumed) and any successful package
-deployment, since the hosted-runner workflow cannot reach a private SCM endpoint.
+In `networkMode=private` (used by `dev`) the Function app has `publicNetworkAccess: Disabled`
+and a `sites` private endpoint in the private-endpoint subnet, linked to the
+`privatelink.azurewebsites.net` zone that the network module creates. SCM and FTP basic
+publishing stay disabled, so there is no key, publish profile or SAS path: code is published
+with Entra ID from a machine on the peered network ([runbook](../../../docs/runbook.md#4-publish-worker-code)).
 
 ## Preparation boundaries
 
@@ -163,78 +157,20 @@ do not upload locally built Windows dependencies. Unit tests import the packaged
 app in a separate process and check the indexed function bindings.
 They do not start a Functions host or contact Azure.
 
-## Manual package deployment (separate approval required)
+## Package deployment
 
-### Worker-only infrastructure scope
+Worker code is published from a machine on the peered network with Entra ID; the steps, the **Website Contributor** requirement and the function-list check are in the [runbook](../../../docs/runbook.md#4-publish-worker-code). The ZIP is built with `tools/package_worker.py` and always needs a Linux remote build.
 
-`infra/worker.bicep` is a resource-group entry point restricted to public `dev`
-in Sweden Central. It reuses this worker module and references the existing
-worker identity, source storage and monitoring. It does not redeploy their parent
-resources, backend containers, Cosmos DB, Foundry, Search, Document Intelligence,
-Key Vault or backend diagnostics/configuration. Its intentional existing-resource
-child/extension writes are the standard poison queue and its worker grant, and
-the worker Metrics Publisher grant on Application Insights. The poison helper
-is also used by the full platform, preserving queue names and assignment GUIDs.
-The same six runtime grants, runtime, costs and disabled starter apply.
-
-The full platform preview can reconcile unrelated backend defaults (including
-Cosmos failover settings); do not apply that preview under worker-only approval
-or assume those differences harmless. Use the existing manual
-`deploy-dev.yml` workflow with **scope `worker`** for both `operation=plan` and
-`operation=deploy`. `scope=platform` remains its prior/default broader behavior.
-Use issue `9`, the approved cost review, and the same exact main commit.
-Review the new worker-only what-if before passing its run ID as `plan_run`.
-This path does not support private mode; existing public/private module fixtures
-remain offline regression coverage, not authorization to broaden deployment.
-
-Each plan artifact binds commit, issue, cost review, scope and template path.
-Deployment rejects any mismatch, uses that selected template, and publishes a
-`deployment-review` receipt binding the successful deployment to its plan run.
-Old artifacts without scope/template metadata are deliberately rejected: make a
-fresh exact-commit plan. The package workflow requires the same **scope `worker`**,
-plan run and infrastructure run, verifies the deployment receipt against the
-reviewed plan, and cannot substitute a full-platform plan or another scope's
-deployment. Both workflows remain manual, main-only and serialized together.
-
-`.github/workflows/deploy-worker.yml` is `workflow_dispatch` only, main-only in
-`azure-dev`, using the existing OIDC deployment identity, never the runtime
-worker identity. It requires a successful exact-commit reviewed infrastructure
-plan with the same issue/cost review and a successful exact-commit infrastructure
-deployment from `deploy-dev.yml`. It reads `WORKER_APP_NAME` from that ARM
-deployment's outputs, builds the allow-listed ZIP, then uses OIDC/bearer-authenticated
-OneDeploy with remote build. It neither provisions infrastructure nor dispatches
-acceptance tests. Existing deployment Contributor rights cover code publishing;
-no extra deployment grant or human assignment is added.
-
-The workflow fails closed if the target's SCM basic-auth policy is not disabled,
-so configuration drift cannot intentionally select the action's basic-auth path.
-Worker output resolution accepts ARM's mixed-case output keys but requires exactly
-one case-insensitive `WORKER_APP_NAME` match and a strictly validated app name.
-The SCM policy is read through its full nested ARM REST resource URL and must
-contain JSON boolean `false` for `properties.allow`; missing, ambiguous or
-string-valued results fail before upload. This does not relax any reviewed
-plan/deployment receipt or exact-commit gate.
-The Functions action is pinned to commit
-`c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656` (resolved `v1`). Its
-`src/publishers/oneDeployFlex.ts`, `KuduServiceUtility.ts` and Kudu service sources
-use `/api/publish` for Flex. `AzureAppServiceUtility.getKuduService` reads SCM
-metadata and selects a bearer token when basic publishing is disabled; the worker's
-`functionAppConfig.deployment.storage.authentication` independently selects
-the worker UAMI for the package container. See [action documentation](https://github.com/Azure/functions-action/blob/c5060b3b8bb1ebbcb531abd00c822ecbaa8ea656/README.md).
-These are source/configuration checks, not a successful live deployment claim.
+Not used for `dev`: `infra/worker.bicep` (worker-only, public networking), `deploy-dev.yml` `scope=worker` (rejected) and `.github/workflows/deploy-worker.yml`, whose GitHub-hosted runner cannot reach the private SCM endpoint. They are earlier code paths kept until a cleanup issue removes them.
 
 ## Live acceptance (not run by agents or CI)
 
-The starter now expects a real queued preparation Job and package, so the former
-synthetic hello queue procedure no longer applies. Preparation must be validated
-separately by a human against a synthetic package only after explicit deployment
-and acceptance approval; leave the trigger disabled until then. Check returned
-file roles, issues, progress and retries without exposing package contents.
+Preparation and processing are validated by a human against a synthetic package ([runbook section 7](../../../docs/runbook.md#7-end-to-end-acceptance-run-human-run)); the starter stays disabled outside that run. Check returned file roles, issues, progress and retries without exposing package contents.
 
 ### Runnable ORC-03 API acceptance
 
 `tests/integration/test_preparation_live.py` is an opt-in, human-run acceptance
-suite for an approved **public dev** environment. It never deploys code, changes
+suite for the `dev` environment. It never deploys code, changes
 settings or permissions, injects queue messages, or enables the starter. Default
 `pytest` runs deselect it; even `-m integration` skips it unless `ORC03_LIVE=1`.
 It does not accept a package path: it uploads only an in-memory archive assembled
@@ -442,7 +378,7 @@ that fit no form row, and notes about the filled forms are listed in the summary
 ### Runnable ORC-01 acceptance
 
 `tests/integration/test_pipeline_live.py` is an opt-in, human-run acceptance for an approved
-**public dev** environment. It never deploys code, changes settings or permissions, injects queue
+**`dev`** environment. It never deploys code, changes settings or permissions, injects queue
 messages or enables the starter; default `pytest` runs deselect it and it is skipped unless
 `ORC01_LIVE=1` and `ORC01_ENVIRONMENT=dev`. It uploads only an in-memory archive assembled from the
 repository's synthetic fixtures and does not accept a package path. **Agents must not run it.**
@@ -450,8 +386,8 @@ repository's synthetic fixtures and does not accept a package path. **Agents mus
 Before opting in:
 
 1. Review the deployed web and worker revisions (both must contain ORC-01 and WEB-03), endpoints,
-   identities and RBAC. Deployment is a separate, explicitly approved step (the manual main-only
-   workflow); this document is not deployment approval.
+   identities and RBAC. Deployment is a separate, explicitly approved step (infrastructure workflow
+   plus publishing from a peered machine, see the runbook); this document is not deployment approval.
 2. Confirm the worker indexes `package_job_starter`, `preparation_orchestrator`,
    `processing_orchestrator`, `processing_start_activity`, `index_activity`, `summary_activity`,
    `extract_group_activity`, `suggest_activity`, `answer_activity`, `write_template_activity`,
@@ -568,6 +504,68 @@ Functions host during a run and confirm the same Job finishes without duplicates
 - Cleanup of a failed Job is best effort; a failed cleanup is logged and never hides the failure.
 - Nothing here has run against Azure; see the human-run checks above.
 
+## Content-filter rejections (ORC-05)
+
+A model request whose prompt the service content filter rejects (HTTP 400, error code
+`content_filter`; the OpenAI SDK's `BadRequestError`) no longer fails the Job. Every
+model-calling step goes through one shared mechanism, `src/shared/content_filter.py`
+(`call_excluding`):
+
+1. The request is sent with all its passages (retrieved chunks, catalog chunks or summary items).
+2. On a rejection, the instructions alone are checked once with no passages. If they are
+   rejected too, nothing can be excluded and the step fails as before.
+3. Otherwise the passages are halved and each half retried, recursively, until a passage rejected
+   on its own is **excluded**. At most `TRA_CONTENT_FILTER_MAX_CALLS` (default 40) requests are
+   made per step call; beyond that the step fails.
+
+An excluded passage is never sent again in that analysis and no value, quote or citation may come
+from it; a finding that cites it is dropped. Results from the remaining passages keep their normal
+code verification. Exclusions are reported, never silently dropped:
+
+- **Job record:** `Job.issues` gets one `passage_excluded` issue per passage (document, location,
+  and which step lost it); fields that may have depended on it stay `not_specified` with a note.
+  The issues are rebuilt from the stored step records, so a retry keeps them.
+- **Report:** the same sentences appear under *Completeness notes* in the tender summary and
+  risk report.
+- **Scanned pages:** a page whose vision transcription is rejected is excluded from the extracted
+  text (extraction issue `page_excluded`, shown as a package preparation issue).
+- **Logs** carry counts, `error_code` and `http_status` only. The pipeline writes the rejected text
+  nowhere new; it remains only in the package's own files and their derived copies (the extracted
+  text and the search index entries), which retention removes with the package.
+
+The content filter and guardrail policy are not changed.
+
+### Known limitations (ORC-05)
+- The excluded unit is the retrieved passage (an indexed chunk, up to about 2000 characters), so
+  other text in the same chunk is excluded with it. Nothing else in the package is affected.
+- Only prompt rejections (HTTP 400) are handled. A completion cut short by the output filter
+  (`finish_reason == "content_filter"`) is not, and neither is the web app's chat answer (it is not
+  a pipeline step).
+- Field extraction and catalog suggestion run per field group in parallel activities that do not
+  share what they learn, so each group that retrieves an excluded passage repeats the split
+  (bounded by the call budget). The summary shares it across its groups.
+- Splitting can change what the model sees together: a fact stated across a rejected and an
+  accepted passage may be missed (it is then `not_specified`, never guessed). If only a
+  *combination* of passages is rejected while each half is accepted, the halves are analysed
+  separately and nothing is excluded.
+- Exclusion is decided per step: a passage the summary excluded may be accepted by the extraction
+  prompt (a different request) and then used there with its normal quote verification. Within one
+  step nothing derived from an excluded passage is kept.
+- A `not_specified` field that might have depended on an excluded passage can still be filled
+  later by a catalog suggestion or the Manufacturer profile; those keep their own `suggested` /
+  `profile` status and reference, never `extracted`.
+- The vision transcription has no separate check that its fixed instructions are accepted; if they
+  were rejected, every scanned page would be reported as excluded.
+- Exclusions are listed in the Job record and the report; the web UI does not render
+  `Job.issues` yet, and the filled templates' own `Sources & Issues` sheet does not list them.
+- Verified with fakes that raise the SDK's error shape only; not run against Azure.
+
+### Human-run check (ORC-05, `dev`, synthetic data)
+Upload `tests/fixtures/package_a_xlsx_quote` including `general_notes.docx` (paragraph 3 is a
+planted injection line), assign the XLSX template and run processing. Expect the Job to
+`succeed` with all outputs, `GET .../jobs/<job_id>` to list `passage_excluded` issues naming
+`general_notes` and its location, and the same lines under *Completeness notes* in the report.
+Logs show `content_filter.rejected` / `content_filter.passages_excluded` with counts only.
 ## Retention cleanup (RET-01)
 
 `package_cleanup` is a timer-triggered function (`TRA_CLEANUP_SCHEDULE`, NCRONTAB, default
@@ -610,13 +608,7 @@ Backups and soft delete are documented in
 
 ## Remaining deployment gates
 
-No Azure provisioning, provider registration, permissions changes, integration
-tests, deployment or workflow dispatch was performed for this implementation.
-Before any later deployment: review/apply the exact six worker runtime grants
-and opt-in bootstrap delegation separately; register `Microsoft.DurableTask`
-only with authorization; confirm actual Flex regional-memory capacity (traditional
-VM quota is not evidence); review the exact-commit plan, public/private behavior
-and costs. The handoff reports storage 7/250 (8/250 with the new account).
+Before enabling the starter for real use: republish the latest `main` worker code and check the function list; confirm the worker's runtime grants (including the `package-jobs-poison` grant) and actual Flex regional-memory capacity (traditional VM quota is not evidence); review the exact-commit plan and costs; and complete the human-run acceptance in the [runbook](../../../docs/runbook.md#7-end-to-end-acceptance-run-human-run). Register `Microsoft.DurableTask` only with authorization.
 
 Supplied pricing is Flex $0.000026/GB-s and $0.40/M executions; DTS
 **$0.0039/action**, not per thousand. One hundred one-activity/three-action hello

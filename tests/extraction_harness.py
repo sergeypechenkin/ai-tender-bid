@@ -101,7 +101,11 @@ def build_package(
     # line. Only the title names the line item.
     scanned = {
         Path(s["file"]).name: "\n\n".join(
-            ["Datasheet addendum for PSV-103", s["ocr_expected_text"], "Operating temperature: 180 C"]
+            [
+                "Datasheet addendum for PSV-103",
+                s["ocr_expected_text"],
+                "Operating temperature: 180 C",
+            ]
         )
         for s in expected.get("adversarial", {}).get("scanned_pages", [])
     }

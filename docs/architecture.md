@@ -1,6 +1,6 @@
 # Architecture: Tender Response Assistant (demo prototype)
 
-> **Implementation status:** this remains the target design. Foundations/shared contracts and Wave 2 infrastructure exist. The INF-04 worker slice adds an undeployed host whose queue starter is disabled; it runs the ORC-03 preparation pipeline and the ORC-01 processing pipeline (`processing_orchestrator`: parse templates, index, summarise, extract, suggest, answer, write; replay-safe, per-step retries, token and cost accounting). Neither pipeline has been deployed or live-accepted. Retry, cancellation at step boundaries, partial-output cleanup and duplicate-delivery handling (ORC-04) are implemented and tested offline only. See [README](../README.md), [worker runbook](../infra/modules/worker/README.md) and [user guide](user-guide.md) for boundaries and acceptance status.
+> **Implementation status:** the shared `dev` environment is deployed with the full-private backend topology (section 5): private endpoints and disabled public access on all backends and the worker, and a worker whose queue starter is disabled by default. The worker runs the ORC-03 preparation pipeline and the ORC-01 processing pipeline (`processing_orchestrator`: parse templates, index, summarise, extract, suggest, answer, write; replay-safe, per-step retries, token and cost accounting). Retry, cancellation at step boundaries, partial-output cleanup and duplicate-delivery handling (ORC-04) are implemented and tested offline only. The code on `main` has not been republished or live-accepted since ORC-01. The web app (App Service plan B1 plus one web app, INF-07) is deployed in the same environment with public ingress, Entra enforced in the app and VNet-integrated egress; it is published by a human with Entra because SCM basic authentication is off ([web runbook](../infra/modules/web/README.md)). See the [runbook](runbook.md) for operations, the [worker runbook](../infra/modules/worker/README.md) and the [user guide](user-guide.md).
 
 ## 1. Overview
 A user uploads a tender package and marks which files are templates/forms. Background functions analyse the package, fill the templates and Contractor forms, produce a summary and risk report, and keep the package searchable for a chat with citations. The web app only uploads, shows status, serves downloads and hosts the chat.
@@ -17,7 +17,7 @@ A user uploads a tender package and marks which files are templates/forms. Backg
 | Storage | Azure Blob Storage (`packages`, `outputs`, `catalog`); Azure Queue Storage (`package-jobs`); Azure Cosmos DB for NoSQL (`packages`, `jobs`, `results`, with TTL) |
 | Web app | FastAPI + React, App Service with public ingress, Entra ID auth (one security group, one admin role), VNet-integrated private egress to private demo services |
 | File writing | `openpyxl` (XLSX), `python-docx` (DOCX), `pypdf` (backlog) |
-| IaC / CI | Standalone Bicep; manual main-only GitHub Actions with OIDC (no stored secrets); deployment-on-merge remains INF-05 |
+| IaC / CI | Standalone Bicep; manual main-only GitHub Actions with OIDC (no stored secrets) for infrastructure; worker code published from a peered machine; web app published by a human with Entra; deployment-on-merge remains INF-05 |
 | Observability | Application Insights (OpenTelemetry), Foundry tracing, cost per package in the `Job` record |
 
 ## 3. Decoupling: web app vs processing (mandatory)
@@ -42,7 +42,7 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 - Workers never call the web app. Status flows through Cosmos DB.
 - Retry and cancel: see `.github/instructions/pipeline.instructions.md`. The web identity cannot update `Job` items, so Retry creates the next attempt as a new queued Job (carrying the recorded progress) and Cancel is recorded as `processing_cancel_requested_at` on the package; the pipeline (ORC-04) honours it at the next step boundary, deletes the run's partial outputs and sets `cancel_requested`/`cancelled` on the Job.
 - Web app and functions scale independently; functions scale to zero.
-- The INF-04 worker scaffold is disabled by default. Its separate keyless host/deployment storage is not tender storage. The existing
+- The worker's queue starter is disabled by default (a human enables it for acceptance runs). Its separate keyless host/deployment storage is not tender storage. The existing
   `package-jobs` and standard `package-jobs-poison` queues have separate worker
   grants; no source-account-wide permission is required. The worker runs the preparation (ORC-03) and processing (ORC-01) orchestrations; processing steps, replay safety, retry, cancellation and their limits are described in the [worker runbook](../infra/modules/worker/README.md#processing-pipeline-orc-01) and its [ORC-04 section](../infra/modules/worker/README.md#retry-cancellation-and-interruption-orc-04).
 
@@ -50,16 +50,16 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 Microsoft's guidance on Foundry agent types: prompt (declarative) agents fit straightforward tool-use loops that behaviour instructions can express, and a prompt that starts to look like application code (branching, retry logic, state-machine behaviour) is a sign that logic belongs in code. Flows with branching, fan-out/fan-in, deterministic state machines and document validation steps point to code-owned orchestration. This pipeline is exactly that, so orchestration is Durable Functions and models are called directly with structured outputs. Foundry agents, Foundry workflows and Microsoft Agent Framework stay in the backlog; the durable agent extension for Agent Framework is not used because its hosting packages are still pre-release.
 
 ## 5. Environments and networking
-- **Target:** one shared environment for development and demonstrations, using the full-private backend topology described below. An in-place migration of existing `dev` is being prepared; it is not deployed or validated. Do not create a second environment without separate approval. The existing public and mixed configurations are retained for compatibility, not as the target topology.
-- `dev`: public service endpoints for development, Entra ID + RBAC only, no keys, synthetic data by default. With `devPrivateBackends=true`, Key Vault, Storage (application and Functions host accounts; only the endpoints their usage requires), Cosmos DB and AI Search use private endpoints and private DNS with public access disabled and the apps use VNet integration; other backends stay public. Developers reach those data planes through the selected route: private endpoints reached via VNet peering from another network in a VNet with private DNS resolution. This route is selected but not yet provisioned or validated; its setup is a separate approved issue.
-- Full-private topology: the web app has public ingress protected by Entra ID and one allowed security group. The App Service and Functions use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry and Durable Task Scheduler use private endpoints and private DNS; public network access is disabled where supported. An in-place switch requires the reviewed migration and validation described in the infrastructure instructions.
-- Private data-plane bootstrap and smoke tests run from the VNet-integrated application/workers. CI performs Bicep builds but does not run authenticated private-network `what-if` or data-plane tests.
-- Network modules support public and private backend modes without changing the public web ingress. Private endpoint support, DNS, service SKU requirements and Foundry sample compatibility are validated before deployment.
+- **One shared environment** (`dev`, resource group `rg-tender-dev`) serves development and demonstrations. Do not create a second environment without separate approval.
+- **Topology:** the web app has public ingress protected by Entra ID and one allowed security group. The App Service and the worker Function App use VNet integration for private egress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry, Durable Task Scheduler and the worker Function App use private endpoints and private DNS; public network access is disabled. Access is Entra ID and RBAC only; no keys. `deploy-dev.yml` deploys this with `networkMode=private`.
+- **Human and tooling access:** from machines on a peered network whose DNS forwards the `privatelink` zones to Azure; The peering and the DNS-zone links to the DNS server's VNet are a human step, not managed by the pipeline. The remote peering side and DNS forwarding are managed outside this repository. GitHub-hosted runners have no private path, so infrastructure is deployed through the workflow (ARM) and worker code is published from a peered machine ([runbook](runbook.md)).
+- Bootstrap, publishing and smoke tests are run by a human from a peered machine or by the VNet-integrated app/workers. CI performs Bicep builds only.
+- The Bicep templates still support `networkMode=public` and an earlier `devPrivateBackends` mixed option for compatibility; neither is used by `dev`.
 
 ## 6. Repository layout
 ```
 /.github               copilot-instructions.md, instructions/*.instructions.md, workflows, templates
-/infra                 Bicep modules, main.bicep, parameters, azure.yaml (azd)
+/infra                 Bicep modules, main.bicep, platform.bicep, parameters (no azure.yaml; azd is not used)
 /src/shared            pydantic schemas, status enum, colour map, config, logging, clients
 /src/ingestion         normalisation, dedup, classification, content extraction, indexing
 /src/templates         template/form parsing -> dynamic field schema
@@ -85,7 +85,7 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 - `FieldValue`: field_id, line_item_key, value, unit, status, source_document, page, quote, confidence, catalog_reference, candidates[], notes; provenance is status-specific and includes a stable structural locator where page numbers do not apply
 - `TenderSummary`: key dates, validity, guarantees, T&C highlights, LDs, Incoterms, delivery, SDRL items, VTA/VTC list, risks[], conflicts[], manufacturer_decisions[]
 - `DraftDeviation`: kind (`deviation` | `clarification`), title, draft_text, clause_reference, source_document, page/locator, quote; always `draft` and `manufacturer_decision` (COM-01 output, consumed by RSP-01)
-- `Job`: job_id, package_id, status (`queued` | `running` | `succeeded` | `failed` | `cancelled`), current_step, completed_steps[], progress_percent, attempt, cancel_requested, timings, token_usage, cost_estimate, errors[]
+- `Job`: job_id, package_id, status (`queued` | `running` | `succeeded` | `failed` | `cancelled`), current_step, completed_steps[], progress_percent, attempt, cancel_requested, timings, token_usage, cost_estimate, errors[], issues[] (non-fatal findings such as passages excluded after a content-filter rejection, ORC-05)
 - `JobMessage`: job_id, package_id (IDs only)
 - `ManufacturerProfile`: see §8
 
@@ -112,7 +112,6 @@ Implement once, reuse everywhere, never create parallel variants. Every model ha
 
 ## 10. Local development and validation
 - Unit tests use mocks; do not require a storage emulator configured with shared keys.
-- Azure integration tests use developer Entra credentials and are explicitly marked and skipped by default. Private-service access requires a VNet-connected route.
-- Private-service smoke tests run through the VNet-integrated application/workers; no VNet-connected CI runner is assumed.
+- Azure integration tests use developer Entra credentials, are explicitly marked and skipped by default, and are run by a human from a peered machine (private services need that route); no VNet-connected CI runner is assumed. See the [runbook](runbook.md#6-mocked-local-development-vs-azure-integration).
 - Validate model availability, deployment type, structured-output and vision support, content-filter applicability, quota and deployable capacity before provisioning. Embedding deployments do not receive text-model content filters.
 - Evaluation uses labelled synthetic fixtures, reports unsupported formats and unmeasured criteria, and may read a Manufacturer-approved sample package uploaded through the authenticated web app to Blob Storage. Never copy sample documents into the repository.

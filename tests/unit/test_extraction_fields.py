@@ -841,7 +841,9 @@ def test_table_rows_of_the_wrong_item_are_never_credited_by_a_heading() -> None:
     other, rejected = _fluid("V1", table, quote="| V2 | Water |")
     assert other.status is Status.NOT_SPECIFIED and rejected == 1
     # Even a heading naming only V1 does not credit a row of a tag the schema does not know.
-    unknown = "Datasheet addendum for V1\n\n| Tag | Fluid |\n| --- | --- |\n| X9 | Saturated steam |"
+    unknown = (
+        "Datasheet addendum for V1\n\n| Tag | Fluid |\n| --- | --- |\n| X9 | Saturated steam |"
+    )
     foreign, rejected = _fluid("V1", unknown, quote="| X9 | Saturated steam |")
     assert foreign.status is Status.NOT_SPECIFIED and rejected == 1
 
@@ -907,7 +909,10 @@ def test_unit_type_marker_and_item_rejections_have_their_own_codes() -> None:
     )
     assert unit.rejected_reasons == [RejectionReason.UNIT_MISMATCH]
     certified = FieldDef(
-        field_id="cert", label="Is the valve certified?", location="T!5", expected_type="boolean"
+        field_id="cert",
+        label="Is the valve certified?",
+        location="T!5",
+        expected_type=ExpectedType.BOOLEAN,
     )
     polarity, _ = decide(
         certified,
@@ -926,7 +931,11 @@ def test_unit_type_marker_and_item_rejections_have_their_own_codes() -> None:
     )
     assert marker.rejected_reasons == [RejectionReason.MARKER_NOT_IN_QUOTE]
     item = FieldDef(
-        field_id="p", label="Pressure", location="T!6", expected_type="number", per_line_item=True
+        field_id="p",
+        label="Pressure",
+        location="T!6",
+        expected_type=ExpectedType.NUMBER,
+        per_line_item=True,
     )
     unnamed, _ = decide(
         item, ("p", "V1"), [finding("C4", "| V2 | 12 barg |", "12", unit="barg")], chunks, FILES
