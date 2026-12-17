@@ -35,6 +35,7 @@ ALLOWED_KEYS: Final = frozenset(
         "output_tokens",
         "cost_estimate",
         "error_type",
+        "error_code",
         "http_status",
         "environment",
         "request_id",
@@ -42,7 +43,7 @@ ALLOWED_KEYS: Final = frozenset(
 )
 
 REDACTED: Final = "[redacted]"
-_SAFE_TEXT = re.compile(r"^[A-Za-z0-9._:/\-]{1,128}$")
+_SAFE_TEXT = re.compile(r"^[A-Za-z0-9_.:/\-]{1,128}$")
 _EVENT = re.compile(r"^[a-z0-9_.]{1,64}$")
 
 
