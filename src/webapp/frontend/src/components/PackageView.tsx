@@ -59,7 +59,15 @@ export function PackageView({ id, onBack, onDeleteRequested }: Props) {
               </button>
             </p>
           </header>
-          <Stage pkg={pkg} refresh={pkgPoll.refresh} stale={pkgPoll.error !== null} />
+          {pkg.deletion_requested_at ? (
+            <p role="status">
+              Deletion of this package has been requested and runs in the background. It can no
+              longer be changed; active data is removed first, and service backups and soft-delete
+              retention can keep copies for a limited time.
+            </p>
+          ) : (
+            <Stage pkg={pkg} refresh={pkgPoll.refresh} stale={pkgPoll.error !== null} />
+          )}
         </>
       )}
     </div>
@@ -241,10 +249,12 @@ function Prepared({
     setError(null);
     try {
       await action();
-      await job.refresh();
     } catch (e) {
       setError(messageOf(e));
     } finally {
+      // Also after a failure: a retry whose enqueue failed has already moved the package to a
+      // new queued job, and the panel must show it (and its re-send button).
+      await job.refresh();
       setBusy(false);
     }
   }

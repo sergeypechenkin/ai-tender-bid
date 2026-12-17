@@ -6,24 +6,22 @@ import { saveBlob } from "../lib/download";
 const enc = encodeURIComponent;
 
 /**
- * Client for endpoints that WEB-03 (#42) will provide, plus the chat route, which ORC-02 (#31)
- * implements (`POST /api/packages/{id}/chat`, NDJSON of ChatEvent). The WEB-03 routes below are
- * ASSUMED, not implemented anywhere yet; align them with that issue when it lands.
+ * Client for the job and output API (WEB-03, #42) and the chat route (ORC-02, #31). All routes
+ * exist in the backend (src/webapp/README.md):
  *
- *   POST   /api/packages/{id}/start                  -> 202 {job_id}
+ *   POST   /api/packages/{id}/start                  -> 202 {package_id, job_id, status}
  *   GET    /api/packages/{id}/processing             -> latest Job, 404 if none started
- *   POST   /api/packages/{id}/jobs/{job}/retry       -> 202 Job
- *   POST   /api/packages/{id}/jobs/{job}/cancel      -> 202 Job
+ *   POST   /api/packages/{id}/jobs/{job}/retry       -> 202 Job (re-sends a queued job)
+ *   POST   /api/packages/{id}/jobs/{job}/cancel      -> 202 Job (a recorded request)
  *   DELETE /api/packages/{id}                        -> 202 (asynchronous); GET package is 404 when done
- *   GET    /api/packages/{id}/outputs                -> OutputFile[]
- *   GET    /api/packages/{id}/outputs/{output}       -> file download
+ *   GET    /api/packages/{id}/outputs                -> OutputFile[] (succeeded run only)
+ *   GET    /api/packages/{id}/outputs/{kind}/{name}  -> file download
  *   GET    /api/packages/{id}/files/{file}/content   -> source file (citations open it)
  *   POST   /api/packages/{id}/chat {question}        -> NDJSON stream of ChatEvent
  */
 export function livePendingApi(getToken: TokenSource): PendingApi {
   const pkg = (id: string) => `/api/packages/${enc(id)}`;
   return {
-    canOpenSource: false,
     startProcessing: (id) => json(getToken, "POST", `${pkg(id)}/start`),
     async getProcessingJob(id) {
       try {
@@ -49,7 +47,10 @@ export function livePendingApi(getToken: TokenSource): PendingApi {
     },
     listOutputs: (id) => json<OutputFile[]>(getToken, "GET", `${pkg(id)}/outputs`),
     async downloadOutput(id, output) {
-      const response = await authorised(getToken, `${pkg(id)}/outputs/${enc(output.id)}`);
+      const response = await authorised(
+        getToken,
+        `${pkg(id)}/outputs/${enc(output.kind)}/${enc(output.name)}`,
+      );
       saveBlob(await response.blob(), output.name);
     },
     async openSource(id, citation) {

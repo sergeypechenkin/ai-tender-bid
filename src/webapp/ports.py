@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Protocol
 
 from src.shared.schemas import Job, JobMessage
@@ -19,6 +20,22 @@ class PackageGone(Exception):
 
 class AlreadyExists(Exception):
     """An item with this id already exists."""
+
+
+class NotFound(Exception):
+    """The requested blob does not exist."""
+
+
+@dataclass(frozen=True)
+class BlobInfo:
+    name: str
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class BlobContent:
+    size_bytes: int
+    chunks: AsyncIterator[bytes]
 
 
 class PackageRepository(Protocol):
@@ -55,6 +72,12 @@ class BlobStorage(Protocol):
         ...
 
     async def delete(self, container: str, blob_name: str) -> None: ...
+
+    async def list(self, container: str, prefix: str, limit: int) -> list[BlobInfo]: ...
+
+    async def download(self, container: str, blob_name: str) -> BlobContent:
+        """Open a blob for streaming; raise ``NotFound`` if it does not exist."""
+        ...
 
 
 class JobQueue(Protocol):

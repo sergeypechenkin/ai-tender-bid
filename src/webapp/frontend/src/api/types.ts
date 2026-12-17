@@ -45,6 +45,8 @@ export interface PackageDoc {
   preparation_status: PreparationStatus;
   preparation_job_id: string | null;
   preparation_issues: PreparationIssue[];
+  /** Set by a delete request; the background cleanup removes the package later. */
+  deletion_requested_at?: string | null;
 }
 
 export interface JobError {
@@ -79,7 +81,7 @@ export interface CatalogUploadResponse {
   size_bytes: number;
 }
 
-// --- Contracts not served by the backend yet (WEB-03 / ORC-02). Assumed shapes. -------------
+// --- Contracts of the job and output API (WEB-03) and chat (ORC-02). ---------------------------
 
 export type OutputKind = "filled_template" | "summary_report" | "draft_answers";
 

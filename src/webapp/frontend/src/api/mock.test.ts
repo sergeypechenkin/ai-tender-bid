@@ -76,6 +76,13 @@ describe("mock pending API", () => {
     expect(job).toMatchObject({ status: "succeeded", attempt: 2 });
   });
 
+  it("does not restart a job that is still active when it is re-sent", async () => {
+    const store = memoryStore();
+    const api = mockPendingApi(store, () => 0);
+    const { job_id } = await api.startProcessing("p");
+    expect(await api.retryJob("p", job_id)).toMatchObject({ job_id, attempt: 1 });
+  });
+
   it("does not persist the live package name in a mock run", async () => {
     const store = memoryStore();
     const api = mockPendingApi(store, Date.now, async () => ({ name: "Confidential synthetic label", files: [] }));

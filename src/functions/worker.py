@@ -10,7 +10,7 @@ from typing import Protocol
 import azure.durable_functions as df  # type: ignore[import-untyped]
 
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import JobMessage
+from src.shared.schemas import JobMessage, PreparedPackage
 
 log = get_logger("worker")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -39,6 +39,27 @@ class OrchestrationContext(Protocol):
     ) -> object: ...
 
     def task_all(self, tasks: list[object]) -> object: ...
+
+
+class PreparationNotVisible(Exception):
+    """The package does not (yet) name this job; the delivery must be retried, not dropped."""
+
+
+def preparation_delivery(package: PreparedPackage, job_id: str) -> bool:
+    """Decide what the shared ``package-jobs`` queue does with a message for this package.
+
+    True starts preparation. False acknowledges it: a deleting package, or a processing job (there
+    is no consumer until ORC-01; the user re-sends it). Any other mismatch may be a preparation
+    delivery that this worker read before the API's pointer update became visible (Cosmos Session
+    consistency), so it raises and the trigger retries instead of losing the delivery.
+    """
+    if package.deletion_requested_at is not None:
+        return False
+    if package.preparation_job_id == job_id:
+        return True
+    if package.processing_job_id == job_id:
+        return False
+    raise PreparationNotVisible("Package state for this job is not visible yet; retry")
 
 
 def _message(payload: object) -> JobMessage:

@@ -287,6 +287,31 @@
       "title": "Preparation Status",
       "type": "string"
     },
+    "processing_cancel_requested_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Processing Cancel Requested At"
+    },
+    "processing_job_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Processing Job Id"
+    },
     "retention_until": {
       "format": "date-time",
       "title": "Retention Until",

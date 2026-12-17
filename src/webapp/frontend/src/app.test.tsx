@@ -149,6 +149,17 @@ describe("PackageList", () => {
     release({ id: "p1" });
     await waitFor(() => expect(onOpen).toHaveBeenCalledWith("p1"));
   });
+
+  it("shows a deletion requested before a reload as in progress", async () => {
+    const pending = { id: "p9", name: "Old tender", created_at: "2026-01-01T00:00:00Z", retention_until: "2026-02-01T00:00:00Z", preparation_status: "prepared", deletion_requested_at: "2026-01-02T00:00:00Z" };
+    const api = { listPackages: async () => [pending] } as never;
+    render(
+      <ApiContext.Provider value={api}>
+        <PackageList deletions={[]} onDeletionState={vi.fn()} onOpen={vi.fn()} />
+      </ApiContext.Provider>,
+    );
+    expect(await screen.findByText("Deletion in progress")).toBeTruthy();
+  });
 });
 
 describe("helpers", () => {

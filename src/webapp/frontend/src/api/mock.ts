@@ -1,5 +1,6 @@
-// Synthetic stand-in for backend endpoints that do not exist yet (WEB-03, ORC-02), and for the
-// whole backend in `VITE_API_MODE=mock`. State is kept in localStorage so a reload or a closed
+// Synthetic stand-in for the pipeline-dependent behaviour (job run, outputs, chat) while the
+// Durable pipeline (ORC-01) does not exist, and for the whole backend in `VITE_API_MODE=mock`.
+// State is kept in localStorage so a reload or a closed
 // browser behaves like the real, server-side state. No document content is ever involved.
 
 import type { CoreApi, PendingApi } from "./api";
@@ -150,6 +151,8 @@ export function mockPendingApi(
     async retryJob(id, jobId) {
       const run = runs()[id];
       if (!run || run.jobId !== jobId) throw new ApiError(404, "Job not found");
+      // Like the real API: a job that is still active is not restarted.
+      if (["queued", "running"].includes(mockJob(id, run, now()).status)) return jobOf(id) as Job;
       saveRun(id, newRun(run.packageName, run.attempt + 1));
       return jobOf(id) as Job;
     },

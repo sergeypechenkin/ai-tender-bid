@@ -25,7 +25,12 @@ const PREPARATION_TEXT: Record<PackageDoc["preparation_status"], string> = {
 
 export function PackageList({ deletions, onDeletionState, onOpen }: Props) {
   const api = useApi();
-  const list = usePolling<PackageDoc[]>(() => api.listPackages(), () => false, []);
+  const list = usePolling<PackageDoc[]>(
+    () => api.listPackages(),
+    // A deletion requested earlier (before a reload) is still running in the background.
+    (packages) => packages?.some((p) => p.deletion_requested_at) ?? false,
+    [],
+  );
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -83,7 +88,11 @@ export function PackageList({ deletions, onDeletionState, onOpen }: Props) {
                   </button>
                 </td>
                 <td>{formatDate(p.created_at)}</td>
-                <td>{PREPARATION_TEXT[p.preparation_status]}</td>
+                <td>
+                  {p.deletion_requested_at
+                    ? "Deletion in progress"
+                    : PREPARATION_TEXT[p.preparation_status]}
+                </td>
                 <td>{formatDate(p.retention_until)}</td>
               </tr>
             ))}

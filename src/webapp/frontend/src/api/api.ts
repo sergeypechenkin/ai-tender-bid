@@ -24,7 +24,7 @@ export interface CoreApi {
   uploadCatalog(file: File, onProgress: Progress): Promise<CatalogUploadResponse>;
 }
 
-/** Endpoints owned by WEB-03 (job and output API) and ORC-02 (chat). Not implemented yet. */
+/** Endpoints of the job and output API (WEB-03) and the chat route (ORC-02). */
 export interface PendingApi {
   startProcessing(packageId: string): Promise<{ job_id: string }>;
   /** Latest processing job of the package, or null when none was started. */
@@ -36,8 +36,6 @@ export interface PendingApi {
   listOutputs(packageId: string): Promise<OutputFile[]>;
   downloadOutput(packageId: string, output: OutputFile): Promise<void>;
   openSource(packageId: string, citation: Citation): Promise<void>;
-  /** False while the server has no route to open a package file (WEB-03); default true. */
-  canOpenSource?: boolean;
   chat(
     packageId: string,
     question: string,
