@@ -14,16 +14,26 @@ from openpyxl import load_workbook
 from src.commercial.model import ModelResponse
 from src.extraction.fields import ModelOutputError, marker_value
 from src.response.answers import DRAFT_HEADING, FormAnswers, Proposal, Proposals, answer_form
-from src.response.deviations import docx_row_headers
+from src.response.deviations import (
+    docx_row_headers,
+    is_deviation_field,
+    place_drafts,
+    row_segments,
+)
 from src.shared.config import Settings
 from src.shared.profile import parse_profile
 from src.shared.schemas import (
     TBD,
+    Candidate,
     CatalogReference,
+    Conflict,
     DraftDeviation,
+    ExpectedType,
+    FieldDef,
     FieldSchema,
     FieldValue,
     Status,
+    SummaryItem,
     TenderSummary,
 )
 from src.templates.docx_parser import parse_docx_form
@@ -102,12 +112,13 @@ async def _docx_answers(
     *,
     values: list[FieldValue] | None = None,
     profile: Any = PROFILE,
+    summary: TenderSummary | None = None,
 ) -> tuple[Any, FormAnswers]:
     parse = parse_docx_form(template, "bid")
     answers = await answer_form(
         schema=parse.schema,
         values=values if values is not None else _not_specified(parse.schema),
-        summary=_summary(),
+        summary=summary or _summary(),
         drafts=drafts,
         profile=profile,
         model=model,
@@ -154,7 +165,7 @@ async def test_docx_every_item_answered_and_written_in_place() -> None:
             "value": "Yes",
         },
     }
-    drafts = [_draft("deviation", 1), _draft("clarification", 2, clause=None)]
+    drafts = [_draft("deviation", 1), _draft("deviation", 2, clause=None)]
     parse, answers = await _docx_answers(model, template, drafts, values=values)
     got = _by_id(answers)
 
@@ -228,33 +239,55 @@ async def test_drafts_that_do_not_fit_are_reported() -> None:
 
 async def test_summary_value_must_be_in_its_quote() -> None:
     template = (B_DIR / "template" / "bid_form.docx").read_bytes()
+    summary = _summary().model_copy(
+        update={
+            "sdrl_items": [
+                SummaryItem(
+                    label="Drawings",
+                    text="4 weeks after purchase order",
+                    source_document="tender_conditions_rev1.docx",
+                    locator="paragraph:7",
+                    quote="Submission of drawings is required within 4 weeks after purchase order.",
+                )
+            ]
+        }
+    )
     probe = FakeModel()
-    await _docx_answers(probe, template, [])
+    await _docx_answers(probe, template, [], summary=summary)
     ids = {i["label"]: i["id"] for i in probe.payloads[0]["summary_items"]}
     model = FakeModel(
         {
-            # Faithful: the quote states it and the question is not about the Manufacturer.
-            "q_are_material_certificates_to_en_10204_3_1": {
-                "summary_id": ids["Material certificates"],
-                "value": "Yes",
-            },
+            # Faithful: the number and unit are in the quote.
+            "submission_of_drawings": {"summary_id": ids["Drawings"], "value": "4"},
             # Invented number: not in the quote.
-            "submission_of_drawings": {
-                "summary_id": ids["Tender validity"],
-                "value": "6",
-                "unit": "weeks",
+            "delivery_of_goods": {"summary_id": ids["Drawings"], "value": "6", "unit": "weeks"},
+            # Yes/No answers are never derived from a summary item (polarity and subject).
+            "q_are_spare_parts_for_two_years_of_operation": {
+                "summary_id": ids["Drawings"],
+                "value": "Yes",
             },
             # Liquidated damages are context only, never an answer value.
             "valves_in_scope": {"summary_id": ids["Liquidated damages"], "value": "10%"},
+            # A rejected package value is not replaced by the Manufacturer's standard.
+            "inspection_and_testing": {
+                "summary_id": ids["Liquidated damages"],
+                "profile_attribute": "standard_warranty",
+            },
             "contact_name": {"profile_attribute": "not_a_profile_field"},
         }
     )
-    _, answers = await _docx_answers(model, template, [])
+    _, answers = await _docx_answers(model, template, [], summary=summary)
     got = _by_id(answers)
-    ok = got["q_are_material_certificates_to_en_10204_3_1"]
-    assert ok.status is Status.EXTRACTED and ok.value == "Yes" and ok.quote_verified
-    assert ok.locator == "paragraph:9"
-    for rejected in ("submission_of_drawings", "valves_in_scope", "contact_name"):
+    ok = got["submission_of_drawings"]
+    assert (ok.status, ok.value, ok.unit) == (Status.EXTRACTED, "4", "weeks")
+    assert ok.quote_verified and ok.locator == "paragraph:7"
+    for rejected in (
+        "delivery_of_goods",
+        "q_are_spare_parts_for_two_years_of_operation",
+        "valves_in_scope",
+        "inspection_and_testing",
+        "contact_name",
+    ):
         assert got[rejected].status is Status.NOT_SPECIFIED
     assert [i.code for i in answers.issues] == ["proposal_rejected"]
     assert answers.token_usage[0].prompt_version == "1"
@@ -332,7 +365,7 @@ async def test_unknown_or_duplicate_values_are_refused() -> None:
     template = (B_DIR / "template" / "bid_form.docx").read_bytes()
     parse = parse_docx_form(template, "bid")
     unknown = [FieldValue(field_id="nope", status=Status.NOT_SPECIFIED)]
-    with pytest.raises(ValueError, match="unknown slot"):
+    with pytest.raises(ValueError, match="unknown field"):
         await _docx_answers(FakeModel(), template, [], values=unknown)
     twice = [FieldValue(field_id="company_name", status=Status.NOT_SPECIFIED)] * 2
     with pytest.raises(ValueError, match="duplicate"):
@@ -396,7 +429,7 @@ async def test_single_deviation_field_collects_unplaced_drafts() -> None:
         schema=schema,
         values=[],
         summary=TenderSummary(),
-        drafts=[_draft("deviation", 1), _draft("clarification", 2)],
+        drafts=[_draft("deviation", 1), _draft("deviation", 2)],
         profile=PROFILE,
         model=FakeModel(),
         settings=SETTINGS,
@@ -405,3 +438,207 @@ async def test_single_deviation_field_collects_unplaced_drafts() -> None:
     assert value.status is Status.MANUFACTURER_DECISION
     assert (value.value or "").count("[DRAFT - ") == 2
     assert "tender_conditions_rev1.docx, paragraph:1" in (value.value or "")
+
+
+def _choice(fid: str, label: str, location: str = "table2/row2/col2:3") -> FieldDef:
+    return FieldDef(field_id=fid, label=label, location=location, expected_type=ExpectedType.CHOICE)
+
+
+async def _answer(
+    fields: list[FieldDef],
+    model: FakeModel,
+    *,
+    values: list[FieldValue] | None = None,
+    suggestions: list[FieldValue] | None = None,
+    summary: TenderSummary | None = None,
+    profile: Any = PROFILE,
+) -> dict[str, FieldValue]:
+    schema = FieldSchema(template_file_id="t", template_hash="h", fields=fields)
+    answers = await answer_form(
+        schema=schema,
+        values=values or [],
+        summary=summary or TenderSummary(),
+        drafts=[],
+        profile=profile,
+        model=model,
+        settings=SETTINGS,
+        suggestions=suggestions or [],
+    )
+    return _by_id(answers)
+
+
+async def test_certification_yes_needs_the_complete_requirement_in_the_profile() -> None:
+    cert = {"profile_attribute": "quality_certifications"}
+    labels = {
+        "ok": "Does the Manufacturer hold ISO 9001 certification?",
+        "subtype": "Does the Manufacturer hold EN 10204 3.2 certificates?",
+        "second": "Does the Manufacturer hold ISO 9001 and API 6D certification?",
+        "suspended": "Has the Manufacturer's ISO 9001 certification been suspended?",
+        "expiry": "Does the Manufacturer's ISO 9001 certificate expire this year?",
+    }
+    profile = PROFILE.model_copy(
+        update={"quality_certifications": ["ISO 9001:2015", "EN 10204 3.1"]}
+    )
+    got = await _answer(
+        [_choice(k, v) for k, v in labels.items()],
+        FakeModel({k: cert for k in labels}),
+        profile=profile,
+    )
+    assert (got["ok"].status, got["ok"].value) == (Status.PROFILE, "Yes")
+    for k in ("subtype", "second", "suspended", "expiry"):
+        assert got[k].status is Status.NOT_SPECIFIED
+
+
+async def test_offered_fields_are_decisions_never_tender_requirements() -> None:
+    summary = _summary()
+    probe = FakeModel()
+    field = FieldDef(field_id="pay", label="Payment terms offered", location="Quote!B8")
+    await _answer([field], probe, summary=summary)
+    ids = {i["label"]: i["id"] for i in probe.payloads[0]["summary_items"]}
+    got = await _answer(
+        [field],
+        FakeModel({"pay": {"summary_id": ids["Tender validity"], "value": "60 days"}}),
+        summary=summary,
+    )
+    assert got["pay"].status is Status.MANUFACTURER_DECISION
+    assert got["pay"].value is None  # XLSX: the draft stays in the notes
+    assert DRAFT_HEADING in (got["pay"].notes or "")
+
+
+async def test_conflict_is_not_hidden_by_a_suggestion_or_the_profile() -> None:
+    ref = CatalogReference(document="catalog.pdf", page=2)
+    suggestion = FieldValue(
+        field_id="delivery_of_goods", value="20", status=Status.SUGGESTED, catalog_reference=ref
+    )
+    template = (B_DIR / "template" / "bid_form.docx").read_bytes()
+    parse = parse_docx_form(template, "bid")
+    answers = await answer_form(
+        schema=parse.schema,
+        values=_not_specified(parse.schema),
+        summary=_summary(),
+        drafts=[],
+        profile=PROFILE,
+        model=FakeModel(
+            {"delivery_of_goods": {"summary_id": "C1", "profile_attribute": "standard_warranty"}}
+        ),
+        settings=SETTINGS,
+        suggestions=[suggestion],
+    )
+    delivery = _by_id(answers)["delivery_of_goods"]
+    assert delivery.status is Status.CONFLICT
+    assert [c.value for c in delivery.candidates] == ["30", "34"]
+
+
+async def test_conflicting_summary_item_resolves_to_its_conflict() -> None:
+    summary = _summary()
+    item = summary.tc_highlights[0]
+    candidates = [
+        Candidate(
+            value="24 months", source_document=item.source_document, locator="p1", quote=item.quote
+        ),
+        Candidate(value="12 months", source_document="other.docx", locator="p2", quote="x y z w"),
+    ]
+    summary = summary.model_copy(
+        update={"conflicts": [Conflict(label="Warranty", candidates=candidates)]}
+    )
+    probe = FakeModel()
+    field = FieldDef(field_id="w", label="Warranty period", location="Quote!B11")
+    await _answer([field], probe, summary=summary)
+    sid = next(i["id"] for i in probe.payloads[0]["summary_items"] if i["label"] == item.label)
+    got = await _answer([field], FakeModel({"w": {"summary_id": sid}}), summary=summary)
+    assert got["w"].status is Status.CONFLICT and len(got["w"].candidates) == 2
+
+
+async def test_catalog_suggestion_is_used_when_nothing_else_applies() -> None:
+    ref = CatalogReference(document="catalog.pdf", page=2)
+    sug = FieldValue(field_id="f", value="1", status=Status.SUGGESTED, catalog_reference=ref)
+    got = await _answer(
+        [FieldDef(field_id="f", label="Orifice", location="Quote!B3")],
+        FakeModel(),
+        suggestions=[sug],
+    )
+    assert got["f"] == sug
+
+
+async def test_verified_requirement_stays_in_the_draft_without_a_summary_match() -> None:
+    existing = FieldValue(
+        field_id="c",
+        status=Status.MANUFACTURER_DECISION,
+        source_document="tender.docx",
+        locator="paragraph:8",
+        quote="Warranty period is 24 months from commissioning.",
+        quote_verified=True,
+    )
+    field = _choice("c", "Can the Manufacturer comply with the 24-month warranty?")
+    got = await _answer([field], FakeModel(), values=[existing])
+    assert 'Tender requirement: "Warranty period is 24 months from commissioning."' in (
+        got["c"].notes or ""
+    )
+    assert got["c"].quote == existing.quote and got["c"].quote_verified
+
+
+async def test_commitment_choice_draft_goes_to_comments_only_for_docx() -> None:
+    question = "Can the Manufacturer comply with the warranty requirement?"
+    docx = _choice("d", question, "table2/row3/col2:3")
+    xlsx = _choice("x", question, "Quote!B30")
+    got = await _answer([docx, xlsx], FakeModel())
+    assert (got["d"].value or "").startswith(DRAFT_HEADING)
+    assert got["x"].value is None and DRAFT_HEADING in (got["x"].notes or "")
+
+
+async def test_marker_stays_and_carries_the_catalog_suggestion() -> None:
+    marker = marker_value(("f", None), "VTA")
+    ref = CatalogReference(document="catalog.pdf", page=3)
+    sug = FieldValue(field_id="f", value="SV-100", status=Status.SUGGESTED, catalog_reference=ref)
+    field = FieldDef(field_id="f", label="Model", location="Quote!B3")
+    got = await _answer([field], FakeModel(), values=[marker], suggestions=[sug])
+    assert got["f"].status is Status.VTA and got["f"].value is None
+    assert got["f"].catalog_reference == ref
+    assert "SV-100" in (got["f"].notes or "") and "catalog.pdf" in (got["f"].notes or "")
+
+
+def test_deviation_columns_are_recognised_by_header_words() -> None:
+    draft = _draft("deviation", 1)
+    row = row_segments(draft, 4, ["Deviation No.", "Clause", "Description", "Reason"])
+    assert row is not None
+    assert row[0] == "Draft 1" and row[1] == "4.2"
+    assert row[2].startswith("[DRAFT - deviation]") and "paragraph:1" in row[3]
+
+
+def test_deviation_row_needs_identified_columns() -> None:
+    draft = _draft("deviation", 1)
+    assert row_segments(draft, 4, None) is None
+    assert row_segments(draft, 3, ["Item", "Clause", "Reference"]) is None
+    # Only a justification column: the draft and its basis share that cell, clause stays put.
+    only_basis = row_segments(draft, 3, ["Item", "Justification", "Clause"])
+    assert only_basis is not None
+    assert only_basis[2] == "4.2" and "[DRAFT" in only_basis[1] and "Quote:" in only_basis[1]
+    remarks = row_segments(draft, 3, ["Item", "Clause", "Remarks"])
+    assert remarks is not None and "Quote:" in remarks[2] and "[DRAFT" in remarks[2]
+
+
+def test_drafts_only_go_to_rows_of_their_own_kind() -> None:
+    rows = [
+        FieldDef(
+            field_id=f"{kind}_{n}", label=f"{label} row {n}", location=f"table{t}/row{n}/col1:2"
+        )
+        for t, (kind, label) in enumerate([("dev", "Deviations"), ("clar", "Clarifications")], 1)
+        for n in (1, 2)
+    ]
+    headers = {f.field_id: ["Item", "Deviation"] for f in rows}
+    drafts = [_draft("deviation", n) for n in (1, 2, 3)] + [_draft("clarification", 4)]
+    placement = place_drafts(rows, drafts, headers)
+    assert [d.title for d in placement.unplaced] == ["Draft 3"]
+    assert (placement.values["clar_1"].value or "").startswith("Draft 4")
+    assert placement.values["clar_2"].value is None
+    assert "Draft 3" in (placement.values["clar_2"].notes or "")
+
+
+def test_only_text_fields_asking_for_deviations_accept_drafts() -> None:
+    def fd(label: str, kind: ExpectedType = ExpectedType.TEXT) -> FieldDef:
+        return FieldDef(field_id="x", label=label, location="Quote!B1", expected_type=kind)
+
+    assert is_deviation_field(fd("Deviations and alternatives"))
+    assert not is_deviation_field(fd("Clarification due date", ExpectedType.DATE))
+    assert not is_deviation_field(fd("Contact person for clarifications"))
+    assert not is_deviation_field(fd("Any deviations?", ExpectedType.CHOICE))

@@ -65,7 +65,12 @@ BATCH_SIZE: Final = 25
 DRAFT_HEADING: Final = (
     "DRAFT - Manufacturer decision required; nothing is accepted or declined on its behalf."
 )
-_CERT_TOKEN = re.compile(r"\b[A-Z]{2,}[ -]?\d{2,}(?:[.:/-]\d+)*")
+_CERT_TOKEN = re.compile(r"\b[A-Z]{2,}[ -]?\d+[A-Z]?(?:[ .:/-]\d+[A-Za-z]?)*")
+_HOLDS = re.compile(r"\b(?:holds?|possess(?:es)?)\b", re.IGNORECASE)
+_NOT_HOLDING = re.compile(
+    r"\b(?:not|never|without|suspend\w*|withdraw\w*|revok\w*|expir\w*|laps\w*|fail\w*|lost|been)\b",
+    re.IGNORECASE,
+)
 
 log = get_logger("tra.response.answers")
 
@@ -110,6 +115,11 @@ class FormAnswers:
 class _Source:
     item: SummaryItem
     usable_as_value: bool  # guarantees and liquidated damages are only ever context
+    conflict: Conflict | None = None  # the item is one of the candidates of a known conflict
+
+
+def _norm(text: str | None) -> str:
+    return " ".join((text or "").split())
 
 
 def _sources(summary: TenderSummary) -> dict[str, _Source]:
@@ -119,11 +129,30 @@ def _sources(summary: TenderSummary) -> dict[str, _Source]:
             entries.append((single, True))
     entries += [(i, True) for i in (*summary.tc_highlights, *summary.sdrl_items)]
     entries += [(i, False) for i in (*summary.guarantees, *summary.liquidated_damages)]
-    return {f"S{n}": _Source(item, ok) for n, (item, ok) in enumerate(entries, 1)}
+    # COM-01 keeps conflicting list items next to their conflict; such an item is never an answer.
+    conflicted = {
+        (c.source_document, _norm(c.quote)): conflict
+        for conflict in summary.conflicts
+        for c in conflict.candidates
+        if c.quote
+    }
+    return {
+        f"S{n}": _Source(item, ok, conflicted.get((item.source_document, _norm(item.quote))))
+        for n, (item, ok) in enumerate(entries, 1)
+    }
 
 
 def _is_choice(field_def: FieldDef) -> bool:
     return field_def.expected_type in (ExpectedType.CHOICE, ExpectedType.BOOLEAN)
+
+
+_OFFERED = re.compile(r"\b(?:offered|proposed|quoted|bid)\b", re.IGNORECASE)
+_DOCX_LOCATION = re.compile(r"table\d+/row\d+/col")
+
+
+def needs_decision(field_def: FieldDef) -> bool:
+    """A commitment (EXT-01 rule) or a field asking for what the Manufacturer offers."""
+    return is_commitment(field_def) or bool(_OFFERED.search(field_def.label))
 
 
 def _where(page: int | None, locator: str | None) -> str:
@@ -226,7 +255,8 @@ def _from_summary(
     fd: FieldDef, key: FieldKey, proposal: Proposal, source: _Source
 ) -> FieldValue | None:
     item = source.item
-    if not source.usable_as_value or not item.quote:
+    # Yes/No answers are EXT-01's: polarity and subject cannot be verified from a summary item.
+    if _is_choice(fd) or not source.usable_as_value or not item.quote:
         return None
     finding = Finding(
         outcome="extracted",
@@ -257,14 +287,24 @@ def _squash(text: str) -> str:
     return re.sub(r"[\s-]+", "", text).casefold()
 
 
+def _covers(listed: str, wanted: str) -> bool:
+    """The listed designation is the wanted one, optionally followed by a year (ISO 9001:2015)."""
+    if not listed.startswith(wanted):
+        return False
+    rest = listed[len(wanted) :]
+    return not rest or rest[0] == ":"
+
+
 def _certification(profile: ManufacturerProfile, fd: FieldDef, key: FieldKey) -> FieldValue | None:
-    """Yes only when every standard named in the question is listed in the profile."""
+    """Yes only for a question that asks whether the Manufacturer holds every named standard."""
     certs = profile.quality_certifications
     if any(c == TBD for c in certs):
         return profile_field_value(profile, "quality_certifications", fd.field_id, key[1])
+    if not _HOLDS.search(fd.label) or _NOT_HOLDING.search(fd.label):
+        return None
     wanted = [_squash(t) for t in _CERT_TOKEN.findall(fd.label)]
     listed = [_squash(c) for c in certs]
-    if not wanted or not all(any(w in c for c in listed) for w in wanted):
+    if not wanted or not all(any(_covers(c, w) for c in listed) for w in wanted):
         return None
     return FieldValue(
         field_id=key[0],
@@ -301,6 +341,7 @@ def _commitment_draft(
     key: FieldKey,
     existing: FieldValue | None,
     context: SummaryItem | None,
+    conflict: Conflict | None,
     standard: str | None,
 ) -> FieldValue:
     parts = [DRAFT_HEADING]
@@ -309,15 +350,31 @@ def _commitment_draft(
             f"Tender: {context.text} ({context.source_document}, "
             f"{_where(context.page, context.locator)})."
         )
+    elif conflict is not None:
+        found = "; ".join(
+            f"{c.value}{f' {c.unit}' if c.unit else ''} ({c.source_document}, "
+            f"{_where(c.page, c.locator)})"
+            for c in conflict.candidates
+        )
+        parts.append(f"Tender documents disagree: {found}.")
+        if conflict.recommendation:
+            parts.append(conflict.recommendation)
+    elif existing is not None and existing.quote and existing.source_document:
+        parts.append(
+            f'Tender requirement: "{existing.quote}" ({existing.source_document}, '
+            f"{_where(existing.page, existing.locator)})."
+        )
     if standard:
         parts.append(f"Manufacturer standard position: {standard}.")
     draft = " ".join(parts)
-    origin = context or existing
+    origin = context or (existing if conflict is None else None)
+    # A choice cell never gets a Yes/No. Only DOCX routes the value to a comments column; an
+    # XLSX writer would put it in the answer cell, so there the draft stays in the notes.
+    in_comments = _is_choice(fd) and bool(_DOCX_LOCATION.match(fd.location))
     return FieldValue(
         field_id=key[0],
         line_item_key=key[1],
-        # A choice cell never gets a Yes/No; the draft goes where the writer puts comments.
-        value=draft if _is_choice(fd) else None,
+        value=draft if in_comments else None,
         status=Status.MANUFACTURER_DECISION,
         source_document=origin.source_document if origin else None,
         page=origin.page if origin else None,
@@ -328,15 +385,33 @@ def _commitment_draft(
     )
 
 
+def _marker_with_suggestion(marker: FieldValue, suggestion: FieldValue) -> FieldValue:
+    """Keep the VTA/VTC status; show the catalog suggestion and its reference beside it."""
+    ref = suggestion.catalog_reference
+    assert ref is not None
+    note = (
+        f"Catalog suggestion, not applied because the marker stands: {suggestion.value} "
+        f"({ref.document}, {_where(ref.page, ref.locator)})."
+    )
+    return marker.model_copy(
+        update={
+            "catalog_reference": ref,
+            "notes": f"{marker.notes} {note}" if marker.notes else note,
+        }
+    )
+
+
 # --- entry point -------------------------------------------------------------------------------
 
 
 def _index(
-    values: Sequence[FieldValue], keys: set[FieldKey], what: str
+    values: Sequence[FieldValue], defs: Mapping[str, FieldDef], keys: set[FieldKey], what: str
 ) -> dict[FieldKey, FieldValue]:
     indexed: dict[FieldKey, FieldValue] = {}
     for v in values:
         key = (v.field_id, v.line_item_key)
+        if v.field_id not in defs:
+            raise ValueError(f"{what} value for unknown field: {v.field_id}")
         if key not in keys:
             raise ValueError(f"{what} value for unknown slot: {key}")
         if key in indexed:
@@ -372,11 +447,11 @@ async def answer_form(
     slots = schema_keys(schema)
     keys = set(slots)
     defs = {f.field_id: f for f in schema.fields}
-    existing = _index(values, keys, "extracted")
+    existing = _index(values, defs, keys, "extracted")
     suggested = {
         k: v
-        for k, v in _index(suggestions, keys, "suggestion").items()
-        if v.status is Status.SUGGESTED
+        for k, v in _index(suggestions, defs, keys, "suggestion").items()
+        if v.status is Status.SUGGESTED and v.catalog_reference is not None
     }
     sources = _sources(summary)
     conflicts = {f"C{n}": c for n, c in enumerate(summary.conflicts, 1)}
@@ -400,7 +475,8 @@ async def answer_form(
         result.issues.append(
             AnswerIssue(
                 "drafts_not_placed",
-                f"{len(unplaced)} draft deviation(s) have no place in this form; "
+                f"{len(unplaced)} draft deviation(s) have no suitable place in this form "
+                "(no matching table or field, or unidentified table columns); "
                 "they remain in the tender summary for the Manufacturer.",
             )
         )
@@ -413,42 +489,44 @@ async def answer_form(
         current = existing.get(key)
         if not _open(current):
             assert current is not None
+            marker_kept = current.status in (Status.VTA, Status.VTC)
+            if marker_kept and key in suggested and not needs_decision(fd):
+                current = _marker_with_suggestion(current, suggested[key])
             resolved[key] = current
         elif (
             current is not None
             and current.status is Status.MANUFACTURER_DECISION
-            and not is_commitment(fd)
+            and not needs_decision(fd)
         ):
             resolved[key] = current
-        elif not is_commitment(fd) and key in suggested:
-            resolved[key] = suggested[key]
         else:
             pending.append(key)
 
-    to_ask = [(defs[k[0]], is_commitment(defs[k[0]])) for k in pending if k[1] is None]
+    to_ask = [(defs[k[0]], needs_decision(defs[k[0]])) for k in pending if k[1] is None]
     proposals, usage = await _propose(model, settings, to_ask, sources, conflicts)
     result.token_usage = usage
 
     rejected = 0
     for key in pending:
         fd, current, proposal = defs[key[0]], existing.get(key), proposals.get(key)
-        if is_commitment(fd):
-            source = sources.get(proposal.summary_id or "") if proposal else None
+        selected = proposal.summary_id if proposal and proposal.summary_id else None
+        source = sources.get(selected or "")
+        conflict = conflicts.get(selected or "") or (source.conflict if source else None)
+        if needs_decision(fd):
             standard = _standard_position(profile, proposal.profile_attribute) if proposal else None
-            resolved[key] = _commitment_draft(
-                fd, key, current, source.item if source else None, standard
-            )
+            context = source.item if source and source.conflict is None else None
+            resolved[key] = _commitment_draft(fd, key, current, context, conflict, standard)
             continue
         answer: FieldValue | None = None
-        if proposal is not None:
-            conflict = conflicts.get(proposal.summary_id or "")
-            source = sources.get(proposal.summary_id or "")
-            if conflict is not None:
-                answer = _from_conflict(key, conflict)
-            elif source is not None:
-                answer = _from_summary(fd, key, proposal, source)
-                rejected += answer is None
-            if answer is None:
+        if conflict is not None:
+            answer = _from_conflict(key, conflict)  # a reported conflict is never hidden
+        elif selected is not None:
+            # A rejected package value is never replaced by a suggestion or profile value.
+            answer = _from_summary(fd, key, proposal, source) if proposal and source else None
+            rejected += answer is None
+        else:
+            answer = suggested.get(key)
+            if answer is None and proposal is not None:
                 answer = _from_profile(profile, fd, key, proposal.profile_attribute)
         resolved[key] = answer or _not_specified(key, current.notes if current else None)
 
