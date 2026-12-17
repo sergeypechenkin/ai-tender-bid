@@ -90,7 +90,10 @@ class FixturePackage:
     field_ids: dict[str, list[str]] = field(default_factory=dict)
 
 
-def build_package(name: str) -> FixturePackage:
+def build_package(
+    name: str, package_id: str = PACKAGE_ID, index: OverlapIndex | None = None
+) -> FixturePackage:
+    """``package_id`` and a shared ``index`` let several packages live in one index."""
     root = FIXTURES / name
     expected: dict[str, Any] = json.loads((root / "expected.json").read_text("utf-8"))
     # The OCR text of the scanned page: its printed title (tools/build_fixtures.py) plus the label.
@@ -99,7 +102,7 @@ def build_package(name: str) -> FixturePackage:
         for s in expected.get("adversarial", {}).get("scanned_pages", [])
     }
     files: list[PackageFile] = []
-    index = OverlapIndex()
+    index = index if index is not None else OverlapIndex()
     for n, entry in enumerate(e for e in expected["files"] if e["role"] == "source"):
         path = root / entry["path"]
         data = path.read_bytes()
@@ -116,7 +119,7 @@ def build_package(name: str) -> FixturePackage:
         files.append(file)
         if file.duplicate_of:  # duplicates are not indexed (ING-03)
             continue
-        for chunk in chunk_blocks(PACKAGE_ID, file.id, _blocks(path, scanned), 2000):
+        for chunk in chunk_blocks(package_id, file.id, _blocks(path, scanned), 2000):
             index.docs[chunk.id] = to_document(chunk, file, [0.0] * DIMS)
 
     template = root / expected["template"]
