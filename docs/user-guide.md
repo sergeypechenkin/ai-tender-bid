@@ -47,4 +47,4 @@ Covers commercial terms, prices, acceptance questions, deviations and unknown pr
 Ask questions about the uploaded package and the product catalog. Answers cite files and pages (numbered `[1]`, `[2]`, ...); click a package citation to open the source file (catalog citations name the catalog document). Questions outside the package and catalog are declined, as is any answer that cannot be backed by a retrieved passage. Each question is answered on its own: earlier questions are not remembered. Document text is treated as data, not instructions.
 
 ## 10. Catalog page (administrators)
-Upload Manufacturer catalog documents (PDF, DOCX, XLSX). Uploads do not take effect until the catalog is ingested by an operator ([runbook](runbook.md#9-catalog-refresh)); catalog values then appear only as `suggested`.
+Upload Manufacturer catalog documents (PDF, DOCX, XLSX). Uploads take effect after the next scheduled catalog refresh (by default within 30 minutes; [runbook](runbook.md#9-catalog-refresh)); catalog values then appear only as `suggested`.

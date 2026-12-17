@@ -70,9 +70,12 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   the template). The Entra app registrations, security group and `Catalog.Admin` role and the code publish are
   human steps: see the [INF-07 runbook](../../infra/modules/web/README.md).
 - The worker's queue starter is disabled by default and its latest code is not republished or live-accepted.
-  Catalog re-indexing exists as a background run (`python -m src.suggestions.catalog`, see
-  [runbook](../../docs/runbook.md#9-catalog-refresh)) but has no trigger, so catalog uploads and removals
-  reach `catalog-chunks` only when an operator starts it.
+  The `catalog_refresh` timer function in the worker re-indexes the catalog on a schedule
+  (`docs/ingestion.md`), but it has not run in a deployed worker yet.
+- A catalog upload becomes searchable only after the next scheduled refresh (default every 30
+  minutes, `TRA_CATALOG_REFRESH_SCHEDULE`); the Catalog page does not show indexing progress. To
+  force one sooner, lower the schedule setting (see the
+  [runbook](../../docs/runbook.md#9-catalog-refresh)).
 
 ## Known limitations (WEB-03)
 - **Pipeline implemented, not live-accepted.** The Durable pipeline (ORC-01, #37) writes outputs and

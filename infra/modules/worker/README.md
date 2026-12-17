@@ -393,8 +393,9 @@ Before opting in:
    `extract_group_activity`, `suggest_activity`, `answer_activity`, `write_template_activity`,
    `write_report_activity`, `processing_record_activity`, `processing_complete_activity` and
    `processing_failure_activity`.
-3. The `catalog-chunks` index must exist (catalog ingestion, `python -m src.suggestions.catalog`, with
-   synthetic catalog files); an empty catalog is fine. The model deployments must be reachable by the
+3. The `catalog-chunks` index must exist and be filled (upload synthetic catalog files on the Catalog
+   page and wait for the `catalog_refresh` run, or run `python -m src.suggestions.catalog` while it is
+   paused); an empty catalog is fine. The model deployments must be reachable by the
    worker identity (INF-06 smoke tests). Optionally place a synthetic Manufacturer profile in the
    `config` container and set `TRA_PROFILE_BLOB`.
 4. An authorised human reviews pending `package-jobs` messages, then enables the starter
@@ -504,6 +505,22 @@ Functions host during a run and confirm the same Job finishes without duplicates
 - Cleanup of a failed Job is best effort; a failed cleanup is logged and never hides the failure.
 - Nothing here has run against Azure; see the human-run checks above.
 
+## Catalog refresh (SUG-03)
+
+`catalog_refresh` is a timer-triggered function (`TRA_CATALOG_REFRESH_SCHEDULE`, NCRONTAB, default
+`0 */30 * * * *`, set by the `catalogRefreshSchedule` parameter of `main.bicep` (and `platform.bicep`,
+`worker.bicep`, which forward it) that runs the catalog ingestion (`src/suggestions/catalog.py`) with the worker's
+managed identity. It is **enabled by default**, does not run at startup, and can be paused with
+`AzureWebJobs.catalog_refresh.Disabled=true`. A catalog upload is searchable after at most one
+interval; to force a refresh, lower the schedule setting (no re-publish needed). Runs are serialised
+by a 60-second blob lease on `outputs/locks/catalog-refresh`, renewed while a run is active, so a
+scaled-out worker never runs two refreshes at once. Access uses existing worker grants only (Blob
+Data Contributor on `catalog` and `outputs`, Search Index Data Contributor, Document Intelligence and
+Foundry user roles); no new RBAC or app setting besides the schedule. Details, limits and the human
+check: [ingestion.md](../../../docs/ingestion.md#scheduled-catalog-refresh-sug-03) and the
+[runbook](../../../docs/runbook.md#9-catalog-refresh).
+
+
 ## Content-filter rejections (ORC-05)
 
 A model request whose prompt the service content filter rejects (HTTP 400, error code
@@ -566,6 +583,7 @@ planted injection line), assign the XLSX template and run processing. Expect the
 `succeed` with all outputs, `GET .../jobs/<job_id>` to list `passage_excluded` issues naming
 `general_notes` and its location, and the same lines under *Completeness notes* in the report.
 Logs show `content_filter.rejected` / `content_filter.passages_excluded` with counts only.
+
 ## Retention cleanup (RET-01)
 
 `package_cleanup` is a timer-triggered function (`TRA_CLEANUP_SCHEDULE`, NCRONTAB, default

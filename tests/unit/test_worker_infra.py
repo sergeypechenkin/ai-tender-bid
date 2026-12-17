@@ -85,6 +85,8 @@ def test_host_is_flex_with_existing_worker_only_and_keyless_configuration() -> N
         assert settings[setting] == f"[parameters('{parameter}')]"
     assert settings["AzureWebJobs.package_job_starter.Disabled"] == "true"
     assert settings["TRA_RETENTION_DAYS"] == "[string(parameters('retentionDays'))]"
+    assert settings["TRA_CATALOG_REFRESH_SCHEDULE"] == "[parameters('catalogRefreshSchedule')]"
+    assert template["parameters"]["catalogRefreshSchedule"]["defaultValue"] == "0 */30 * * * *"
     assert (
         "Authentication=ManagedIdentity;ClientID="
         in settings["DURABLE_TASK_SCHEDULER_CONNECTION_STRING"]
@@ -192,6 +194,7 @@ def test_root_wires_existing_identities_monitoring_and_returned_endpoints() -> N
     assert "embeddingDeployment" in parameters["embeddingsDeployment"]["value"]
     assert "workerEgressSubnetId" in str(parameters["workerEgressSubnetId"])
     assert "schedulerEndpoint" in template["outputs"]["DURABLE_TASK_SCHEDULER_ENDPOINT"]["value"]
+    assert "catalogRefreshSchedule" in parameters["catalogRefreshSchedule"]["value"]
 
 
 def test_poison_queue_has_its_own_worker_grant_not_account_access() -> None:

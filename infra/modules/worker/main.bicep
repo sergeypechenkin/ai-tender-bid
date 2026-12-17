@@ -21,6 +21,8 @@ param reasoningDeployment string
 param embeddingsDeployment string
 @description('Same value as the data module retentionDays; the web app must use it too (TRA_RETENTION_DAYS).')
 param retentionDays int = 30
+@description('NCRONTAB schedule of the catalog refresh (TRA_CATALOG_REFRESH_SCHEDULE). A catalog upload becomes searchable at the next run; lower it to force a refresh sooner.')
+param catalogRefreshSchedule string = '0 */30 * * * *'
 param workerEgressSubnetId string = ''
 param privateEndpointSubnetId string = ''
 param privateDnsZoneIds object = {}
@@ -100,6 +102,7 @@ var appSettings = [
   { name: 'TRA_REASONING_DEPLOYMENT', value: reasoningDeployment }
   { name: 'TRA_EMBEDDINGS_DEPLOYMENT', value: embeddingsDeployment }
   { name: 'TRA_RETENTION_DAYS', value: string(retentionDays) }
+  { name: 'TRA_CATALOG_REFRESH_SCHEDULE', value: catalogRefreshSchedule }
   { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
   { name: 'APPLICATIONINSIGHTS_AUTHENTICATION_STRING', value: 'ClientId=${workerClientId};Authorization=AAD' }
   {
