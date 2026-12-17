@@ -35,10 +35,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from src.commercial.model import StructuredModel, load_prompt
 from src.extraction.fields import (
     FieldKey,
-    Finding,
     ModelOutputError,
+    asks_for_commitment,
     grounded_value,
-    is_commitment,
     schema_keys,
 )
 from src.response.deviations import is_deviation_field, place_drafts
@@ -152,7 +151,7 @@ _DOCX_LOCATION = re.compile(r"table\d+/row\d+/col")
 
 def needs_decision(field_def: FieldDef) -> bool:
     """A commitment (EXT-01 rule) or a field asking for what the Manufacturer offers."""
-    return is_commitment(field_def) or bool(_OFFERED.search(field_def.label))
+    return asks_for_commitment(field_def) or bool(_OFFERED.search(field_def.label))
 
 
 def _where(page: int | None, locator: str | None) -> str:
@@ -258,14 +257,7 @@ def _from_summary(
     # Yes/No answers are EXT-01's: polarity and subject cannot be verified from a summary item.
     if _is_choice(fd) or not source.usable_as_value or not item.quote:
         return None
-    finding = Finding(
-        outcome="extracted",
-        value=proposal.value,
-        unit=proposal.unit,
-        source_ref=proposal.summary_id or "",
-        quote=item.quote,
-    )
-    grounded = grounded_value(fd, finding, item.quote)
+    grounded = grounded_value(fd, proposal.value, proposal.unit, item.quote)
     if grounded is None:
         return None
     return FieldValue(
