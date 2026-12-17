@@ -47,10 +47,14 @@ id and leaves a visible `queued` Job; the UI offers "Re-send to queue", which ca
 `queued` job. A package that points at a missing Job (crash between the first two steps) reads as
 "not started" and Start completes it. Retry creates the next Job before moving the package pointer;
 a Job that is never claimed is inert (nothing is enqueued) and is removed with the package.
-The worker's queue starter only starts preparation for the package's `preparation_job_id`; any other
-message (a processing job) is acknowledged and dropped, because there is no consumer for it until
-ORC-01. The Job stays `queued` and "Re-send to queue" (or a repeated Start) sends it again once a
-consumer exists, so a dropped delivery is recoverable. A Job created just as deletion completes can
+The worker's queue starter (`preparation_delivery` in `src/functions/worker.py`) starts preparation
+only when the package's `preparation_job_id` is the message's job; a deleting package or a message
+for the package's `processing_job_id` is acknowledged and dropped, because there is no consumer for
+processing jobs until ORC-01. Any other mismatch may be a preparation delivery read before the API's
+pointer update became visible (Cosmos Session consistency), so the function fails and the queue
+retries it (ending in the poison queue) instead of losing it. A dropped processing delivery is
+recoverable: the Job stays `queued` and "Re-send to queue" (or a repeated Start) sends it again once
+a consumer exists. A Job created just as deletion completes can
 be left behind; it is inert (its message is skipped for a missing package) and Cosmos TTL removes it.
 
 ## Infrastructure grants (in IaC, not yet deployed)
@@ -81,6 +85,10 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   be started. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
 - The 2-second target is covered by an offline test against in-memory ports; the human-run check
   below measures it against a deployed API.
+- The live check pools timings of three GET routes into one p95 (a smoke check, not a per-route
+  SLO): read a pass as "no tail above 2 s across those routes"; Start, queued Retry, Cancel and
+  catalog listing are only checked for status, not timed, and the succeeded-output listing needs a
+  live pipeline.
 - Lists (outputs, catalog files) return at most 500 blobs without pagination; a demo package has a
   handful of outputs and the catalog is small.
 - Admin catalog operations are API-only (list, remove); the UI still only uploads.

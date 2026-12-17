@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import runpy
 import subprocess
@@ -286,3 +287,123 @@ def test_host_has_dts_without_content_tracing_or_legacy_provider() -> None:
     assert host["extensionBundle"]["version"] == "[4.32.0, 5.0.0)"
     assert host["logging"]["logLevel"]["Function"] == "None"
     assert host["logging"]["logLevel"]["DurableTask"] == "None"
+
+
+def _package(**over: Any) -> Any:
+    from datetime import UTC, datetime
+
+    from src.shared.schemas import PreparedPackage
+
+    return PreparedPackage(
+        **{"id": IDS["package_id"], **over},
+        name="Synthetic",
+        uploaded_by="u",
+        created_at=datetime.now(UTC),
+        retention_until=datetime.now(UTC),
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({"preparation_job_id": "job-1"}, True),
+        ({"preparation_job_id": "job-1", "deletion_requested_at": "2026-01-01T00:00:00Z"}, False),
+        ({"preparation_job_id": "job-0", "processing_job_id": "job-1"}, False),
+        ({"processing_job_id": "job-1"}, False),
+    ],
+)
+def test_preparation_delivery_routes_known_jobs(fields: dict[str, Any], expected: bool) -> None:
+    from src.functions.worker import preparation_delivery
+
+    assert preparation_delivery(_package(**fields), "job-1") is expected
+
+
+@pytest.mark.parametrize("fields", [{}, {"preparation_job_id": "job-0"}])
+def test_preparation_delivery_retries_when_the_pointer_is_not_visible(
+    fields: dict[str, Any],
+) -> None:
+    from src.functions.worker import PreparationNotVisible, preparation_delivery
+
+    with pytest.raises(PreparationNotVisible):
+        preparation_delivery(_package(**fields), "job-1")
+
+
+async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.MonkeyPatch) -> None:
+    from azure.cosmos.exceptions import CosmosResourceNotFoundError
+
+    from src.functions.worker import PreparationNotVisible
+
+    settings = Settings(managed_identity_client_id="synthetic-worker-client-id")
+    monkeypatch.setattr("src.shared.config.get_settings", lambda: settings)
+    monkeypatch.setattr("src.shared.safe_logging.configure_logging", Mock())
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", Mock())
+    monkeypatch.setattr("src.shared.telemetry.configure_telemetry", Mock())
+    import src.functions.preparation_backends as preparation_backends
+
+    stored: dict[str, Any] = {}
+
+    class Backend:
+        def __init__(self, _: Settings) -> None:
+            pass
+
+        async def __aenter__(self) -> Backend:
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        async def get_package(self, package_id: str) -> Any:
+            if package_id not in stored:
+                raise CosmosResourceNotFoundError(message="missing")  # type: ignore[no-untyped-call]
+            return stored[package_id]
+
+    monkeypatch.setattr(preparation_backends, "PreparationBackends", Backend)
+    # Unwrap the Durable client middleware, which would build a real client from a JSON string.
+    registered = runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+    function = next(
+        f
+        for f in registered["app"].get_functions()
+        if f.get_function_name() == "package_job_starter"
+    )
+    starter = inspect.unwrap(function.get_user_function())
+
+    def message(job_id: str, package_id: str = IDS["package_id"]) -> Mock:
+        body = json.dumps({"package_id": package_id, "job_id": job_id}).encode()
+        return Mock(get_body=Mock(return_value=body))
+
+    def client() -> Mock:
+        return Mock(
+            get_status=AsyncMock(return_value=DurableOrchestrationStatus.from_json({})),
+            start_new=AsyncMock(),
+        )
+
+    stored[IDS["package_id"]] = _package(preparation_job_id="prep-1", processing_job_id="proc-1")
+
+    started = client()
+    await starter(message("prep-1"), started)
+    started.start_new.assert_awaited_once_with(
+        "preparation_orchestrator", "prep-1", {**IDS, "job_id": "prep-1"}
+    )
+
+    for ignored_message in (message("proc-1"), message("prep-1", "gone-package")):
+        ignored = client()
+        await starter(ignored_message, ignored)
+        ignored.start_new.assert_not_awaited()
+
+    stored["deleting"] = _package(
+        id="deleting", preparation_job_id="prep-1", deletion_requested_at="2026-01-01T00:00:00Z"
+    )
+    deleting = client()
+    await starter(message("prep-1", "deleting"), deleting)
+    deleting.start_new.assert_not_awaited()
+
+    stored["lagging"] = _package(id="lagging")  # pointer update not visible to this read yet
+    lagging = client()
+    with pytest.raises(PreparationNotVisible):
+        await starter(message("prep-2", "lagging"), lagging)
+    lagging.start_new.assert_not_awaited()
+
+    malformed = client()
+    with pytest.raises(ValueError):
+        await starter(Mock(get_body=Mock(return_value=b"not-json")), malformed)
+    malformed.start_new.assert_not_awaited()

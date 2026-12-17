@@ -6,6 +6,7 @@ exist yet, so tests drive Job state the way a worker would, by writing to the fa
 
 from __future__ import annotations
 
+import asyncio
 import statistics
 import time
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ import httpx
 import pytest
 
 from src.shared.schemas import Job, JobError, JobMessage, JobStatus, PackageFile
+from src.webapp.models import PackageDocument
 from tests.unit.test_webapp_api import Env, _package, auth
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -128,9 +130,25 @@ async def test_repeated_start_does_not_duplicate_a_running_job(env: Env) -> None
 async def test_concurrent_starts_share_one_job(env: Env) -> None:
     async with env.client() as c:
         pid = await _prepared_package(env, c)
-        env.packages.fail_next_replace = 1  # another request changed the package first
-        r = await _start(c, pid)
-        assert r.status_code == 202 and len(env.jobs.items) == 1
+        replace = env.packages.replace
+        arrived = asyncio.Barrier(2)
+        calls = 0
+
+        async def synchronised(package: PackageDocument, etag: str) -> None:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:  # both requests have read the unclaimed package before either writes
+                await arrived.wait()
+            await replace(package, etag)
+
+        env.packages.replace = synchronised  # type: ignore[method-assign]
+        first, second = await asyncio.gather(_start(c, pid), _start(c, pid))
+
+    assert first.status_code == second.status_code == 202
+    assert first.json()["job_id"] == second.json()["job_id"]
+    assert len(env.jobs.items) == 1
+    assert {m.job_id for m in env.queue.messages} == {first.json()["job_id"]}
+    assert env.packages.items[pid][0].processing_job_id == first.json()["job_id"]
 
 
 async def test_roles_are_locked_once_processing_started(env: Env) -> None:
