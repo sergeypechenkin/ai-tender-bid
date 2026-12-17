@@ -734,6 +734,77 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
 
 
+async def test_a_cancel_during_template_parsing_is_honoured_before_any_other_work(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    real = world.read_prepared
+
+    async def read_and_cancel(package_id: str, file_id: str) -> bytes:
+        data = await real(package_id, file_id)
+        request_cancel(world)  # arrives while the templates are being read
+        return data
+
+    world.read_prepared = read_and_cancel  # type: ignore[method-assign]
+    run = await world_run(world)
+    assert run.calls == ["processing_start_activity"]
+    assert world.job.status is JobStatus.CANCELLED and world.job.completed_steps == [
+        "template_parsing"
+    ]
+    assert not world.index.docs and not world.structured_model.calls
+
+
+async def test_a_cancel_accepted_just_before_completion_is_not_lost(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    real = world.get_package
+    armed = {"on": False, "reads": 0}
+
+    async def get_package(package_id: str) -> PreparedPackage:
+        package = await real(package_id)
+        if armed["on"]:
+            armed["reads"] += 1
+            if armed["reads"] == 1:  # the activity's first read; the request lands right after
+                request_cancel(world)
+        return package
+
+    def arm(name: str, w: World) -> None:
+        if (
+            name == "processing_record_activity"
+            and step_path(PACKAGE_ID, "writing") in w.outputs.blobs
+        ):
+            armed["on"] = True
+
+    world.get_package = get_package  # type: ignore[method-assign]
+    await world_run(world, after=arm)
+    assert world.job.status is JobStatus.CANCELLED and not world.output_paths()
+
+
+async def test_a_retry_cannot_start_while_a_failing_job_cleans_up(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    world.jobs[JOB_ID] = world.job.model_copy(update={"status": JobStatus.RUNNING})
+    world.outputs.blobs[f"draft_answers/{PACKAGE_ID}/x - draft answers.docx"] = b"half written"
+    seen: list[JobStatus] = []
+    real = world.outputs.delete_prefix
+
+    async def spy(prefix: str) -> None:
+        seen.append(world.job.status)  # the API accepts Retry only for a finished Job
+        await real(prefix)
+
+    world.outputs.delete_prefix = spy  # type: ignore[method-assign]
+    await functions["processing_failure_activity"](
+        {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "writing"}
+    )
+    assert seen and all(status is JobStatus.RUNNING for status in seen)
+    assert world.job.status is JobStatus.FAILED and not world.output_paths()
+
+
 INTERRUPTION_POINTS = [
     "processing_start_activity",
     "index_activity",

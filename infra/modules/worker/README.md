@@ -524,7 +524,8 @@ request, so an old request never stops a new attempt.
 
 **Partial outputs.** Only the downloadable files (`filled_template`, `draft_answers`,
 `summary_report` under `<kind>/<package_id>/`) are deleted, on cancellation and, best effort, when
-a Job is marked `failed` by the package's current run. Stored step results under
+a Job is marked `failed` by the package's current run. Both cleanups run while the Job is still
+active, before it is saved as finished, because the API accepts Retry only for a finished Job. Stored step results under
 `outputs/processing/<package_id>/` and index entries are kept so a retry resumes; retention
 removes them with the package. The API serves outputs only for a `succeeded` latest Job anyway.
 

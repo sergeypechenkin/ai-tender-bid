@@ -579,6 +579,10 @@ async def start_processing(
         _sync(job, records, settings)
         job.timings["template_parsing"] = time.monotonic() - started
         _advance(job, "template_parsing")
+        # A cancel that arrived while the templates were read is honoured at this boundary.
+        if _cancel_requested(await backend.get_package(message.package_id), message.job_id):
+            await _cancel(backend, job)
+            return Plan(stop=True)
         await backend.save_job(job)
         log.info(
             "processing.started",
@@ -901,7 +905,9 @@ async def complete_processing(
         _sync(job, await _records(backend.outputs, package.id), settings)
         if any(step not in job.completed_steps for step in STEPS):
             raise ValueError("Processing steps are incomplete")
-        if _cancel_requested(package, message.job_id):
+        # Read the request as late as possible: it narrows (not closes) the window in which a
+        # Cancel accepted by the API could be missed by the success save.
+        if _cancel_requested(await backend.get_package(message.package_id), message.job_id):
             await _cancel(backend, job)
             return
         job.status, job.progress_percent, job.current_step = JobStatus.SUCCEEDED, 100, None
@@ -941,14 +947,16 @@ async def fail_processing(
         log.warning(
             "processing.records_unreadable", job_id=message.job_id, error_type=type(exc).__name__
         )
-    await backend.save_job(job)
-    log.error("processing.failed", package_id=message.package_id, job_id=message.job_id, step=known)
+    # Clean up while the Job is still active: a Retry is only accepted for a finished Job, so it
+    # cannot have started writing outputs that this cleanup would then delete.
     try:
         # Only the package's current run owns the outputs; a superseded Job must not delete them.
         if (await backend.get_package(message.package_id)).processing_job_id == message.job_id:
             await _remove_outputs(backend, message.package_id)
     except Exception as exc:
-        # The Job is already failed and the API serves no outputs for it; a retry overwrites them.
+        # The API serves no outputs for a failed Job and a retry overwrites them.
         log.warning(
             "processing.cleanup_failed", job_id=message.job_id, error_type=type(exc).__name__
         )
+    await backend.save_job(job)
+    log.error("processing.failed", package_id=message.package_id, job_id=message.job_id, step=known)
