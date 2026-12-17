@@ -264,6 +264,10 @@ async def test_a_page_excluded_by_the_content_filter_is_reported_on_the_package(
         )
         job = (await client.get(f"/api/packages/{pid}/jobs/{message.job_id}")).json()
         assert [i["code"] for i in job["issues"]] == ["page_excluded"]
+        # Publishing succeeded but the Job save was lost: the retry restores the issues.
+        env.jobs.items[message.job_id].issues = []
+        await classify(message, Backend(env, blobs), store, env.settings, 0, 0)
+        assert [i.code for i in env.jobs.items[message.job_id].issues] == ["page_excluded"]
 
 
 def test_orchestration_retries_and_records_exhausted_failure() -> None:

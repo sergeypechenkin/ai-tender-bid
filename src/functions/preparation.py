@@ -229,6 +229,8 @@ async def classify(
         await backend.publish(
             message, classify_prepared_files(manifest.files, texts), [*issues, *excluded_pages]
         )
+    else:  # a retry after publishing: the Job gets the same issues again
+        job.issues = [i for i in package.preparation_issues if i.code == "page_excluded"]
     for step in ("normalisation", "extraction", "classification"):
         if step not in job.completed_steps:
             job.completed_steps.append(step)
