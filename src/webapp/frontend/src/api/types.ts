@@ -79,7 +79,7 @@ export interface CatalogUploadResponse {
   size_bytes: number;
 }
 
-// --- Contracts not served by the backend yet (WEB-03 / ORC-02). Assumed shapes. -------------
+// --- Contracts of the job and output API (WEB-03) and chat (ORC-02). ---------------------------
 
 export type OutputKind = "filled_template" | "summary_report" | "draft_answers";
 

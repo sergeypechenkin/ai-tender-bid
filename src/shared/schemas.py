@@ -124,6 +124,10 @@ class PreparedPackage(Package):
     preparation_issues: list[PreparationIssue] = Field(default_factory=list)
     # Manual deletion request: the web app only records it; the retention cleanup removes the data.
     deletion_requested_at: datetime | None = None
+    # Latest processing Job (web app sets it when it hands a run off). The web identity cannot
+    # update Job items, so a user's cancel request is recorded here for the pipeline to honour.
+    processing_job_id: str | None = None
+    processing_cancel_requested_at: datetime | None = None
 
 
 # --- Template field schema -----------------------------------------------------------------

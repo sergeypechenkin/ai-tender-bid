@@ -82,8 +82,8 @@ function Shell({ config, session }: { config: ReturnType<typeof loadConfig>; ses
       )}
       {config.mode === "live" && config.mockPending && (
         <p className="banner">
-          Start processing, progress, outputs, deletion and chat are simulated with synthetic data
-          until the job, output and chat APIs are available.
+          Processing runs, their outputs and chat are simulated with synthetic data until the
+          processing pipeline is available. Package deletion and source files use the real API.
         </p>
       )}
       <main>

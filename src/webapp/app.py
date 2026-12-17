@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path as FsPath
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
@@ -22,26 +23,32 @@ from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import FileRole, Job, JobMessage
+from src.shared.schemas import FileRole, Job, JobMessage, JobStatus
 from src.webapp.auth import Principal, TokenVerifier, current_principal, require_admin
 from src.webapp.chat import ChatEvent, ChatService, ChatUnavailable
 from src.webapp.models import (
+    CatalogFile,
     CatalogUploadResponse,
     ChatRequest,
     CreatePackageRequest,
     DeleteResponse,
+    OutputFile,
+    OutputKind,
     PackageDocument,
     PrepareResponse,
+    ProcessingResponse,
     SetRoleRequest,
     UploadRecord,
     UploadResponse,
 )
 from src.webapp.ports import (
     AlreadyExists,
+    BlobContent,
     BlobStorage,
     EtagConflict,
     JobQueue,
     JobRepository,
+    NotFound,
     PackageGone,
     PackageRepository,
 )
@@ -51,8 +58,23 @@ log = get_logger("webapp")
 FILLABLE_EXTENSIONS = (".xlsx", ".docx")
 FRONTEND_DIST = FsPath(__file__).parent / "frontend" / "dist"
 LIST_LIMIT = 100
+BLOB_LIST_LIMIT = 500
 _MAX_RETRIES = 5
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$"
+_CATALOG_BLOB = r"^[0-9a-f]{32}/[^/\\\x00-\x1f\x7f]{1,255}$"
+ACTIVE_JOB = (JobStatus.QUEUED, JobStatus.RUNNING)
+# Served types come from this allowlist (by file extension), never from stored metadata, so a
+# package-supplied type cannot make a browser render uploaded content.
+_DOWNLOAD_TYPES = {
+    ".pdf": "application/pdf",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
 PackageId = Annotated[str, Path(pattern=_ID)]
 FileId = Annotated[str, Path(min_length=1, max_length=200)]
 User = Annotated[Principal, Depends(current_principal)]
@@ -157,6 +179,66 @@ async def _mutate(
             raise HTTPException(404, "Package not found") from None
         return package
     raise HTTPException(409, "Package is being updated; retry")
+
+
+def _with_cancel_flag(package: PackageDocument, job: Job) -> Job:
+    """Show a recorded cancel request on the Job the user is looking at (workers own the Job)."""
+    if (
+        job.job_id == package.processing_job_id
+        and package.processing_cancel_requested_at is not None
+        and job.status in ACTIVE_JOB
+    ):
+        return job.model_copy(update={"cancel_requested": True})
+    return job
+
+
+async def _create_job(request: Request, job: Job) -> None:
+    try:
+        await _deps(request).jobs.create(job)
+    except AlreadyExists:
+        pass  # a repeated request after a partial handoff reuses the recorded Job
+
+
+async def _enqueue(request: Request, package_id: str, job_id: str) -> None:
+    """Re-sending is safe: the starter de-duplicates on the job id."""
+    try:
+        await _deps(request).queue.send(JobMessage(job_id=job_id, package_id=package_id))
+    except Exception:
+        log.error("api.enqueue_failed", package_id=package_id, job_id=job_id)
+        raise HTTPException(
+            503, f"Processing is recorded but could not be queued; retry (job {job_id})"
+        ) from None
+
+
+async def _succeeded_run(request: Request, package: PackageDocument) -> bool:
+    """Outputs are only served for a finished run, so a retry never exposes partial files."""
+    if package.processing_job_id is None:
+        return False
+    job = await _deps(request).jobs.get(package.id, package.processing_job_id)
+    return job is not None and job.status is JobStatus.SUCCEEDED
+
+
+def _download(content: BlobContent, name: str) -> StreamingResponse:
+    extension = name[name.rfind(".") :].lower() if "." in name else ""
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    return StreamingResponse(
+        content.chunks,
+        media_type=_DOWNLOAD_TYPES.get(extension, "application/octet-stream"),
+        headers={
+            "Content-Length": str(content.size_bytes),
+            "Content-Disposition": f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(name, safe='')}",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _output_name(name: str) -> str:
+    if not name or name in {".", ".."} or len(name) > 255 or re.search(r"[\\/\x00-\x1f\x7f]", name):
+        raise HTTPException(404, "Output not found")
+    return name
 
 
 def create_app(
@@ -319,10 +401,204 @@ def create_app(
 
     @app.get("/api/packages/{package_id}/jobs/{job_id}")
     async def get_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
+        package, _etag = await _load(request, package_id)
         job = await _deps(request).jobs.get(package_id, job_id)
         if job is None:
             raise HTTPException(404, "Job not found")
-        return job
+        return _with_cancel_flag(package, job)
+
+    @app.post("/api/packages/{package_id}/start", status_code=202)
+    async def start_processing(
+        package_id: PackageId, request: Request, _: User
+    ) -> ProcessingResponse:
+        """Hand a processing run to the background: record it, create ``Job(queued)``, enqueue.
+
+        Each step is recorded before the next, so repeating the request after a failure picks the
+        handoff up where it stopped; the same job id is re-sent and never duplicated.
+        """
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        if package.preparation_status != "prepared":
+            raise HTTPException(409, "Prepare the package before starting processing")
+        if package.processing_job_id is None:
+            new_id = uuid.uuid4().hex
+
+            def claim(doc: PackageDocument) -> None:
+                _reject_if_deleting(doc)
+                if doc.preparation_status != "prepared":
+                    raise HTTPException(409, "Prepare the package before starting processing")
+                if doc.processing_job_id is None:
+                    doc.processing_job_id = new_id
+
+            package = await _mutate(request, package_id, claim)
+        job_id = package.processing_job_id
+        if job_id is None:
+            raise HTTPException(409, "Package is being updated; retry")
+        job = await _deps(request).jobs.get(package_id, job_id)
+        if job is not None and job.status not in ACTIVE_JOB:
+            raise HTTPException(
+                409, "Processing has already run for this package; use Retry for a failed run"
+            )
+        if job is None:
+            job = Job(job_id=job_id, package_id=package_id)
+            await _create_job(request, job)
+        if job.status is JobStatus.QUEUED:
+            await _enqueue(request, package_id, job_id)
+        log.info("api.processing_queued", package_id=package_id, job_id=job_id)
+        return ProcessingResponse(package_id=package_id, job_id=job_id, status=job.status)
+
+    @app.get("/api/packages/{package_id}/processing")
+    async def get_processing_job(package_id: PackageId, request: Request, _: User) -> Job:
+        """The latest processing Job; 404 until processing has been started."""
+        package, _etag = await _load(request, package_id)
+        job = (
+            await _deps(request).jobs.get(package_id, package.processing_job_id)
+            if package.processing_job_id
+            else None
+        )
+        if job is None:
+            raise HTTPException(404, "Processing has not been started")
+        return _with_cancel_flag(package, job)
+
+    async def _current_job(
+        request: Request, package_id: str, job_id: str
+    ) -> tuple[PackageDocument, Job]:
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        job = await _deps(request).jobs.get(package_id, job_id)
+        if job is None:
+            raise HTTPException(404, "Job not found")
+        if package.processing_job_id != job_id:
+            raise HTTPException(409, "This is not the latest processing job; refresh and retry")
+        return package, job
+
+    @app.post("/api/packages/{package_id}/jobs/{job_id}/retry", status_code=202)
+    async def retry_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
+        """Create the next attempt from a failed or cancelled Job, or re-send a queued one.
+
+        The new Job carries over the recorded progress (completed steps, timings, tokens and
+        cost) so the pipeline can skip finished steps; its errors start empty.
+        """
+        package, job = await _current_job(request, package_id, job_id)
+        if job.status is JobStatus.QUEUED:
+            await _enqueue(request, package_id, job_id)
+            return _with_cancel_flag(package, job)
+        if job.status not in (JobStatus.FAILED, JobStatus.CANCELLED):
+            raise HTTPException(409, "Only a failed or cancelled job can be retried")
+        retry = job.model_copy(
+            update={
+                "job_id": uuid.uuid4().hex,
+                "status": JobStatus.QUEUED,
+                "current_step": None,
+                "attempt": job.attempt + 1,
+                "cancel_requested": False,
+                "errors": [],
+            },
+            deep=True,
+        )
+        # The Job exists before the package points at it; one that is never claimed is inert
+        # (nothing is enqueued for it) and is removed with the package.
+        await _create_job(request, retry)
+
+        def move(doc: PackageDocument) -> None:
+            _reject_if_deleting(doc)
+            if doc.processing_job_id != job_id:
+                raise HTTPException(409, "This job was already retried; refresh")
+            doc.processing_job_id = retry.job_id
+            doc.processing_cancel_requested_at = None
+
+        await _mutate(request, package_id, move)
+        await _enqueue(request, package_id, retry.job_id)
+        log.info("api.retry_queued", package_id=package_id, job_id=retry.job_id)
+        return retry
+
+    @app.post("/api/packages/{package_id}/jobs/{job_id}/cancel", status_code=202)
+    async def cancel_job(
+        package_id: PackageId, job_id: PackageId, request: Request, _: User
+    ) -> Job:
+        """Record a cancel request on the package; the pipeline honours it (ORC-04).
+
+        The web identity cannot update Job items, so the Job itself changes only when the
+        pipeline acts on the request. Repeating the request keeps the first request time.
+        """
+        package, job = await _current_job(request, package_id, job_id)
+        if job.status not in ACTIVE_JOB:
+            raise HTTPException(409, "The job has already finished")
+
+        def mark(doc: PackageDocument) -> None:
+            _reject_if_deleting(doc)
+            if doc.processing_job_id != job_id:
+                raise HTTPException(409, "This is not the latest processing job; refresh")
+            if doc.processing_cancel_requested_at is None:
+                doc.processing_cancel_requested_at = datetime.now(UTC)
+
+        package = await _mutate(request, package_id, mark)
+        log.info("api.cancel_requested", package_id=package_id, job_id=job_id)
+        return _with_cancel_flag(package, job)
+
+    @app.get("/api/packages/{package_id}/outputs")
+    async def list_outputs(package_id: PackageId, request: Request, _: User) -> list[OutputFile]:
+        """Files written by the latest run, only once that run has succeeded."""
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        if not await _succeeded_run(request, package):
+            return []
+        outputs: list[OutputFile] = []
+        for kind in OutputKind:
+            prefix = f"{kind.value}/{package_id}/"
+            for blob in await _deps(request).blobs.list(
+                settings.outputs_container, prefix, BLOB_LIST_LIMIT
+            ):
+                name = blob.name.removeprefix(prefix)
+                if name and "/" not in name:
+                    outputs.append(
+                        OutputFile(
+                            id=f"{kind.value}/{name}",
+                            name=name,
+                            kind=kind,
+                            size_bytes=blob.size_bytes,
+                        )
+                    )
+        return outputs
+
+    @app.get("/api/packages/{package_id}/outputs/{kind}/{name}")
+    async def download_output(
+        package_id: PackageId, kind: str, name: str, request: Request, _: User
+    ) -> StreamingResponse:
+        if kind not in {k.value for k in OutputKind}:
+            raise HTTPException(404, "Output not found")
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        if not await _succeeded_run(request, package):
+            raise HTTPException(404, "Output not found")
+        name = _output_name(name)
+        try:
+            content = await _deps(request).blobs.download(
+                settings.outputs_container, f"{kind}/{package_id}/{name}"
+            )
+        except NotFound:
+            raise HTTPException(404, "Output not found") from None
+        log.info("api.output_download", package_id=package_id, kind=kind)
+        return _download(content, name)
+
+    @app.get("/api/packages/{package_id}/files/{file_id}/content")
+    async def get_file_content(
+        package_id: PackageId, file_id: FileId, request: Request, _: User
+    ) -> StreamingResponse:
+        """A prepared package file, for opening a chat citation. Always sent as an attachment."""
+        package, _etag = await _load(request, package_id)
+        _reject_if_deleting(package)
+        target = next((f for f in package.files if f.id == file_id), None)
+        if target is None:
+            raise HTTPException(404, "File not found in the prepared package")
+        try:
+            content = await _deps(request).blobs.download(
+                settings.packages_container, f"{package_id}/prepared/{target.id}"
+            )
+        except NotFound:
+            raise HTTPException(404, "File content not found") from None
+        log.info("api.file_download", package_id=package_id, file_id=target.id)
+        return _download(content, target.name)
 
     @app.put("/api/packages/{package_id}/files/{file_id}/role")
     async def set_role(
@@ -336,6 +612,8 @@ def create_app(
             _reject_if_deleting(doc)
             if doc.preparation_status != "prepared":
                 raise HTTPException(409, "Roles can only be set after preparation has finished")
+            if doc.processing_job_id is not None:
+                raise HTTPException(409, "Roles are locked once processing has started")
             target = next((f for f in doc.files if f.id == file_id), None)
             if target is None:
                 raise HTTPException(404, "File not found in the prepared package")
@@ -379,6 +657,24 @@ def create_app(
         )
         log.info("api.catalog_uploaded", file_id=blob_name.split("/")[0])
         return CatalogUploadResponse(blob_name=blob_name, filename=name, size_bytes=size)
+
+    @app.get("/api/catalog/files")
+    async def list_catalog(request: Request, _: Admin) -> list[CatalogFile]:
+        blobs = await _deps(request).blobs.list(settings.catalog_container, "", BLOB_LIST_LIMIT)
+        return [
+            CatalogFile(
+                blob_name=b.name, filename=b.name.rsplit("/", 1)[-1], size_bytes=b.size_bytes
+            )
+            for b in blobs
+        ]
+
+    @app.delete("/api/catalog/files/{blob_name:path}", status_code=204)
+    async def delete_catalog_file(
+        blob_name: Annotated[str, Path(pattern=_CATALOG_BLOB)], request: Request, _: Admin
+    ) -> None:
+        """Remove an uploaded catalog file; ``catalog-chunks`` follows on the next ingestion run."""
+        await _deps(request).blobs.delete(settings.catalog_container, blob_name)
+        log.info("api.catalog_deleted", file_id=blob_name.split("/")[0])
 
     # Serve the built single-page frontend (static files only; mounted last so /api wins).
     if frontend_dir is not None and frontend_dir.is_dir():

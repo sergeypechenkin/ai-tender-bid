@@ -2,7 +2,7 @@ export type ApiMode = "live" | "mock";
 
 export interface AppConfig {
   mode: ApiMode;
-  /** In live mode, mock the endpoints WEB-03 and ORC-02 have not delivered yet. */
+  /** In live mode, simulate the pipeline-dependent run, outputs and chat (ORC-01 is missing). */
   mockPending: boolean;
   tenantId: string;
   clientId: string;

@@ -37,7 +37,14 @@ from src.webapp.chat_backends import (
     RestChunkSearch,
 )
 from src.webapp.models import PackageDocument
-from src.webapp.ports import AlreadyExists, EtagConflict, PackageGone
+from src.webapp.ports import (
+    AlreadyExists,
+    BlobContent,
+    BlobInfo,
+    EtagConflict,
+    NotFound,
+    PackageGone,
+)
 
 
 def _require(value: str | None, name: str) -> str:
@@ -127,6 +134,22 @@ class AzureBlobStorage:
             await self._service.get_blob_client(container, blob_name).delete_blob()
         except ResourceNotFoundError:
             pass
+
+    async def list(self, container: str, prefix: str, limit: int) -> list[BlobInfo]:
+        found: list[BlobInfo] = []
+        blobs = self._service.get_container_client(container).list_blobs(name_starts_with=prefix)
+        async for blob in blobs:
+            found.append(BlobInfo(blob.name, blob.size or 0))
+            if len(found) >= limit:
+                break
+        return found
+
+    async def download(self, container: str, blob_name: str) -> BlobContent:
+        try:
+            stream = await self._service.get_blob_client(container, blob_name).download_blob()
+        except ResourceNotFoundError:
+            raise NotFound from None
+        return BlobContent(stream.size, stream.chunks())
 
 
 class AzureJobQueue:

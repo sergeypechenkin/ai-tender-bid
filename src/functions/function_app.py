@@ -18,6 +18,7 @@ from src.functions.worker import (
 )
 from src.shared.config import get_settings
 from src.shared.safe_logging import configure_logging
+from src.shared.schemas import JobMessage
 from src.shared.telemetry import configure_telemetry
 
 configure_logging()
@@ -38,12 +39,19 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
     from src.functions.preparation_backends import PreparationBackends
 
     async with PreparationBackends(settings) as backend:
+        try:
+            job_id = JobMessage.model_validate_json(message.get_body()).job_id
+        except ValueError:
+            job_id = None  # start_preparation rejects the malformed message
 
         async def package_available(package_id: str) -> bool:
             try:
-                return (await backend.get_package(package_id)).deletion_requested_at is None
+                package = await backend.get_package(package_id)
             except CosmosResourceNotFoundError:
                 return False
+            # Processing jobs share this queue and are not preparation runs: leave them queued
+            # for the pipeline (ORC-01) instead of failing them as a preparation attempt.
+            return package.deletion_requested_at is None and package.preparation_job_id == job_id
 
         await start_preparation(message.get_body(), client, package_available)
 
