@@ -89,13 +89,20 @@ def _error_code(exc: BaseException) -> str | None:
     return code if isinstance(code, str) else None
 
 
-async def _keep_alive(lease: Lease, renew_seconds: float, lease_seconds: float) -> None:
-    """Renew until cancelled; return only once the lease can no longer be assumed held."""
-    last_renewed = time.monotonic()
+async def _keep_alive(
+    lease: Lease, renew_seconds: float, lease_seconds: float, held_since: float
+) -> None:
+    """Renew until cancelled; return only once the lease can no longer be assumed held.
+
+    ``held_since`` is when the lease was requested, so the expiry estimate is conservative. A
+    failed renewal is retried after a quarter interval, never past one interval before expiry.
+    """
+    last_renewed = held_since
+    delay = max(0.0, held_since + renew_seconds - time.monotonic())
     while True:
-        await asyncio.sleep(renew_seconds)
-        # A stalled renewal must not outlive the lease: stop one interval before it expires.
-        budget = lease_seconds - renew_seconds - (time.monotonic() - last_renewed)
+        await asyncio.sleep(delay)
+        attempt = time.monotonic()
+        budget = lease_seconds - renew_seconds - (attempt - last_renewed)
         if budget <= 0:
             return
         try:
@@ -110,11 +117,12 @@ async def _keep_alive(lease: Lease, renew_seconds: float, lease_seconds: float) 
                 http_status=_http_status(exc),
                 error_code=_error_code(exc),
             )
-            lost = _http_status(exc) in (409, 412)
-            if lost or time.monotonic() - last_renewed + renew_seconds >= lease_seconds:
+            if _http_status(exc) in (409, 412):
                 return
+            delay = renew_seconds / 4
         else:
-            last_renewed = time.monotonic()
+            last_renewed = attempt
+            delay = renew_seconds
 
 
 async def _run_while_held(
@@ -122,9 +130,10 @@ async def _run_while_held(
     ingest: Callable[[], Awaitable[CatalogResult]],
     renew_seconds: float,
     lease_seconds: float,
+    held_since: float,
 ) -> CatalogResult:
     ingestion = asyncio.ensure_future(ingest())
-    keeper = asyncio.ensure_future(_keep_alive(lease, renew_seconds, lease_seconds))
+    keeper = asyncio.ensure_future(_keep_alive(lease, renew_seconds, lease_seconds, held_since))
     try:
         await asyncio.wait({ingestion, keeper}, return_when=asyncio.FIRST_COMPLETED)
         if not ingestion.done():
@@ -175,7 +184,8 @@ async def run_refresh(
     """
     started = time.monotonic()
     try:
-        lease = await lock.acquire()
+        # The lease starts when the service grants it, so a slow acquisition must not outlive it.
+        lease = await asyncio.wait_for(lock.acquire(), timeout=lease_seconds - renew_seconds)
     except Exception as exc:
         _log_failure(exc, started)
         raise RefreshFailed("Catalog refresh failed") from None
@@ -183,7 +193,7 @@ async def run_refresh(
         log.info("catalog.refresh_skipped", status="lock_held")
         return None
     try:
-        result = await _run_while_held(lease, ingest, renew_seconds, lease_seconds)
+        result = await _run_while_held(lease, ingest, renew_seconds, lease_seconds, started)
     except Exception as exc:
         _log_failure(exc, started)
         raise RefreshFailed("Catalog refresh failed") from None

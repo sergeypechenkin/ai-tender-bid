@@ -262,7 +262,7 @@ async def test_a_transient_renewal_failure_does_not_abort_a_healthy_run() -> Non
     catalog = Catalog()
 
     async def ingest() -> CatalogResult:
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(1.0)  # several renewal intervals at the production 1:3 ratio
         return CatalogResult()
 
     original = catalog.lock.acquire
@@ -275,7 +275,23 @@ async def test_a_transient_renewal_failure_does_not_abort_a_healthy_run() -> Non
 
     catalog.lock.acquire = acquire  # type: ignore[method-assign]
 
-    assert await run_refresh(catalog.lock, ingest, renew_seconds=0.01, lease_seconds=1) is not None
+    result = await run_refresh(catalog.lock, ingest, renew_seconds=0.2, lease_seconds=0.6)
+
+    assert result is not None and catalog.lock.leases[0].renewals >= 3
+
+
+async def test_an_acquisition_that_outlives_the_lease_never_starts_the_ingestion() -> None:
+    catalog = Catalog()
+
+    class SlowLock:
+        async def acquire(self) -> FakeLease | None:
+            await asyncio.sleep(10)
+            return await catalog.lock.acquire()
+
+    with pytest.raises(RefreshFailed):
+        await run_refresh(SlowLock(), catalog.ingest, renew_seconds=0.01, lease_seconds=0.05)
+
+    assert catalog.runs == 0
 
 
 async def test_failed_release_never_turns_a_successful_refresh_into_a_failure() -> None:
