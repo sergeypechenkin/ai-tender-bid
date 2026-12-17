@@ -35,8 +35,8 @@
       {
         "name": "default",
         "prioritizedFields": {
-          "contentFields": [{ "fieldName": "content" }],
-          "keywordsFields": [{ "fieldName": "document_number" }]
+          "prioritizedContentFields": [{ "fieldName": "content" }],
+          "prioritizedKeywordsFields": [{ "fieldName": "document_number" }]
         }
       }
     ]

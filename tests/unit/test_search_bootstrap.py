@@ -59,6 +59,18 @@ def test_indexes_have_semantic_config_and_vector_profile(name: str) -> None:
     assert _fields(name)["vector"]["vectorSearchProfile"] in profiles
 
 
+@pytest.mark.parametrize("name", bootstrap.INDEX_NAMES)
+def test_semantic_fields_use_the_api_2024_07_01_property_names(name: str) -> None:
+    # The service rejects `contentFields`/`keywordsFields` with "Cannot find nested property".
+    prioritized = bootstrap.load_index(name)["semantic"]["configurations"][0]["prioritizedFields"]
+    assert set(prioritized) <= {
+        "titleField",
+        "prioritizedContentFields",
+        "prioritizedKeywordsFields",
+    }
+    assert prioritized["prioritizedContentFields"] == [{"fieldName": "content"}]
+
+
 def test_vector_dimensions_override_does_not_mutate_defaults() -> None:
     assert _fields("package-chunks")["vector"]["dimensions"] == 1536
     assert bootstrap.load_index("package-chunks", 3072)["fields"][-1]["dimensions"] == 3072
