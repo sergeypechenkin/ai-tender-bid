@@ -1,6 +1,6 @@
 # Catalog suggestions (SUG-02)
 
-`src/suggestions/suggest.py` proposes values from the Manufacturer catalog for template fields the tender package left open. It is a library of activity bodies (`suggest_group`, `suggest_fields`, `apply_suggestions`); it is not yet wired into the orchestrator and has not been run against Azure.
+`src/suggestions/suggest.py` proposes values from the Manufacturer catalog for template fields the tender package left open. It is a library of activity bodies (`suggest_group`, `suggest_fields`, `apply_suggestions`) that runs as the `catalog_suggestions` step of the ORC-01 processing orchestration; it has not been run against Azure.
 
 ## How a suggestion is decided
 

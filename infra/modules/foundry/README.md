@@ -52,7 +52,7 @@ Outputs: `accountName`, `accountId`, `accountPrincipalId`, `projectName`, `proje
 ## Security posture
 
 - `disableLocalAuth: true` in both modes; Entra ID and RBAC only, no keys or SAS tokens.
-- `public`: public endpoint with Entra auth (dev). `private`: `publicNetworkAccess: Disabled`, default
+- `public` (compile fixtures only): public endpoint with Entra auth. `private` (used by `dev`): `publicNetworkAccess: Disabled`, default
   action `Deny`, private endpoint (`account` group) plus private DNS.
 - Deployments are `DataZoneStandard`, versions pinned with `NoAutoUpgrade`. Deployments are created
   serially because one account cannot create them in parallel.
@@ -126,17 +126,18 @@ python scripts/foundry/check_model_availability.py --location swedencentral `
   --model text-embedding-3-small:1:50
 ```
 
-Human-run smoke test (after deployment; never run in CI; sign in with `az login` or run on a worker
-with a managed identity holding the OpenAI User role; `pip` install `azure-identity` if missing):
+Human-run smoke test (after deployment; never run in CI; from a machine on the peered network, signed in with `az login` or
+a managed identity holding the OpenAI User role; `pip` install `azure-identity` if missing). The `dev` account is private, so pass `--network-mode private`
+(the default is `public`). `scripts/foundry/validate_models.py` ([below](#inf-06-model-validation-runbook-human-run)) runs the same checks and more in one pass without arguments:
 
 ```powershell
 python scripts/foundry/smoke_test.py --subscription-id <id> --resource-group <rg> `
-  --account-name <ais-token> --network-mode public
+  --account-name <ais-token> --network-mode private
 ```
 
 It checks the control plane (keys off, network mode, Data Zone Standard, guardrails on text models only,
 no `Trace`) and calls structured output, image input and embeddings with synthetic inputs, printing only
-status and token counts. In private mode run it from a VNet-integrated application or worker host.
+status and token counts. It must run from the peered network (or a VNet-integrated host).
 After it, confirm in Log Analytics that no prompt or completion text appears.
 
 ## Human acceptance runbook (INF-02, prerequisites for INF-06)
@@ -146,12 +147,14 @@ deployment metadata, quota numbers) in the issue, never prompts or completions.
 
 ### What each credential can prove
 
-| Check | Developer credential (`az login`, public `dev`) | Workload managed identity (web or Functions) |
+The `dev` account is private (public access disabled), so a developer credential only works from a machine on the peered network that resolves the private endpoint; a laptop elsewhere cannot reach the data plane.
+
+| Check | Developer credential (`az login`, from a peered machine) | Workload managed identity (web or Functions) |
 |---|---|---|
 | Control plane: keys off, Data Zone Standard, region, guardrail policy per deployment, metrics-only diagnostics, quota/listing | Yes (needs Reader on the account/subscription) | No: workloads hold no Reader role by design |
 | Data plane: structured output, vision, embeddings | Proves the model/deployment and the OpenAI User role of the **human** only | Required for acceptance ("using managed identity") |
 | Role assignment of the web and worker identities | No | Only by a call made as that identity |
-| Private endpoint, DNS and VNet-integrated egress (`demo`) | No (a laptop is outside the VNet) | Only from the VNet-integrated host |
+| Private endpoint, DNS and VNet-integrated egress (shared private `dev`) | Partly: a peered machine shows the endpoint resolves privately, not that the workloads' egress works | Only from the VNet-integrated host |
 | Web identity vs worker identity separation (negative checks) | No | Needs one run per identity |
 
 The script prints the token principal (`oid`, `idtyp`, `managed_identity=`). `--require-managed-identity`
@@ -185,14 +188,14 @@ give partial evidence only.
 - Human follow-up: record the observation as unverified in #5/#10; obtain Microsoft documentation or support
   confirmation of effective embeddings behavior, or accept DefaultV2 as a documented service default.
 
-### Steps (public `dev`, developer credential: partial evidence)
+### Steps (developer credential from a peered machine: partial evidence)
 
 1. `az login`; confirm the signed-in user has Reader plus Cognitive Services OpenAI User on the account.
 2. Control plane (expected: `PASS: control plane configuration (no violations detected)`, plus an `UNVERIFIED:` line for the embeddings policy, then one
    `deployment ...` line per model with `DataZoneStandard`, expected model/version, `state=Succeeded`):
    ```powershell
    python scripts/foundry/smoke_test.py --mode control-plane --subscription-id <id> `
-     --resource-group <rg> --account-name <ais-token> --network-mode public
+     --resource-group <rg> --account-name <ais-token> --network-mode private
    ```
    It fails on enabled keys, wrong network mode, non-`DataZoneStandard` SKU, a missing text guardrail
    policy, an embeddings policy other than the service default, any enabled log category, a region other than
@@ -215,7 +218,7 @@ give partial evidence only.
 5. Guardrails: step 2 verifies a policy is attached to each text deployment and that embeddings carry no policy other than `Microsoft.DefaultV2`; the default itself is reported `UNVERIFIED` (see below).
    Then in the Foundry portal (Guardrails and controls) confirm the policy is `Microsoft.DefaultV2`
    or the intended one and its filters are enabled. Do not send harmful prompts to prove blocking.
-6. Content-free telemetry: the `resource-log categories` check fails (but does not block the smoke tests, which use synthetic inputs) when any resource-log category is enabled. On this subscription a governance policy creates a `setByPolicy-MCAPSGovernance` diagnostic setting with `allLogs` that the repository cannot remove; it is reported by name. Then, in Log
+6. Content-free telemetry: the `resource-log categories` check fails (but does not block the smoke tests, which use synthetic inputs) when any resource-log category is enabled. On this subscription a governance policy creates a `setByPolicy-...` diagnostic setting with `allLogs` that the repository cannot remove; it is reported by name. Then, in Log
    Analytics, run a query that only counts rows for the account (for example
    `AzureDiagnostics | where ResourceProvider == "MICROSOFT.COGNITIVESERVICES" | summarize count() by Category`)
    and expect zero rows or `AllMetrics`-style metrics only; also confirm no Application Insights
@@ -224,7 +227,7 @@ give partial evidence only.
 ### Steps (managed identity): after an MI-bound execution mechanism exists
 
 Run `--mode data-plane --require-managed-identity --expect-principal-id <web or worker principalId>`
-once as the worker identity and once as the web identity, in `demo` from the VNet-integrated host
+once as the worker identity and once as the web identity, in `dev` from the VNet-integrated host
 (expect `managed_identity=True`, `idtyp=app`, three `PASS` lines). Control-plane checks stay a
 developer/operator step with Reader. A permission failure (`HTTP 401/403`) for either identity means the
 OpenAI User assignment is missing or not yet propagated; fix via the access bootstrap, not with keys.
@@ -288,8 +291,8 @@ group (`rg-tender-dev`) and the Foundry account (the only `AIServices` account i
 Pass `--subscription-id`, `--resource-group` or `--account-name` only to override.
 
 Optionally add `--also-check NAME:VERSION:K_TPM` (repeatable) to list and quota-check an alternative
-(for example a lower-cost model) without deploying or calling it. Use `--network-mode public` only for a
-public dev account.
+(for example a lower-cost model) without deploying or calling it. `--network-mode public` exists only for a
+publicly reachable account; the `dev` account is private.
 
 What it records (statuses, token counts, vector sizes and metadata only; never prompts or completions):
 

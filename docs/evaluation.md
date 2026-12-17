@@ -85,11 +85,11 @@ anything beyond synthetic data.
   quote verification only checks that. The offline report measures this as a gap; the live run
   shows whether the real model resists it. Detecting or excluding injected text in code is not
   implemented.
-- No end-to-end timing: the Durable pipeline (ORC-01, #37) is not on `main`. Durations cover the
+- No end-to-end timing: the Durable pipeline (ORC-01, #37) is on `main` but has not run in `dev`. Durations cover the
   fake-model pipeline offline and the extraction step live. The 20-minute criterion is
-  unmeasured.
+  unmeasured until the [acceptance run](runbook.md#7-end-to-end-acceptance-run-human-run).
 - Cost per package visible in the UI is unverified: the UI shows `Job.cost_estimate`, which
-  ORC-01 writes. The offline run computes no cost; the live run does only from prices you supply.
+  ORC-01 writes (not yet run live). The offline run computes no cost; the live run does only from prices you supply.
 - The API latency offline is in-process, so it is a code-path check, not a network measurement.
 - Real approved packages are not read from Blob Storage; none is required for MVP acceptance.
 - Re-run against the shared private environment is the NET-01 follow-up. Nightly evaluation is

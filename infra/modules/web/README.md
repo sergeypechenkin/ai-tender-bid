@@ -1,8 +1,8 @@
 # INF-07 web app hosting
 
 One Linux App Service serves the FastAPI API and the built React frontend (`src/webapp`). Ingress
-is public; Entra ID is enforced **in the app** (`src/webapp/auth.py`), not by Easy Auth. Code only:
-nothing here is deployed by the pull request that introduced it.
+is public; Entra ID is enforced **in the app** (`src/webapp/auth.py`), not by Easy Auth. Deployed to the shared `dev` environment through `deploy-dev.yml`; publishing and Entra
+setup are human steps described below.
 
 ## Resources (`infra/modules/web/main.bicep`)
 | Resource | Notes |
@@ -181,7 +181,7 @@ After the infrastructure deployment, the publish and the Entra setup:
    HTTP/console log category is exported.
 
 ## Known limitations
-- **Not deployed or live-accepted.** Offline checks compile the Bicep, inspect the compiled
+- **Not live-accepted.** Offline checks compile the Bicep, inspect the compiled
   properties, build the package and import the app and its Azure backends from the extracted files.
   Installing `requirements.txt` in a clean environment was a one-off manual check, not part of
   CI (`pip install -r requirements.txt` from the extracted ZIP, then import `src.webapp.main` and
