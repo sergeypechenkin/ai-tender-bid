@@ -393,7 +393,7 @@ def is_commitment(field_def: FieldDef) -> bool:
     return _is_choice(field_def) and bool(_COMMITMENT.search(_field_text(field_def)))
 
 
-def _grounded_value(
+def grounded_value(
     field_def: FieldDef, finding: Finding, quote: str
 ) -> tuple[str, str | None] | None:
     """The value and unit as the quote supports them, or None when it does not."""
@@ -436,7 +436,7 @@ def _verify(
     if outcome == "extracted" and is_commitment(field_def):
         outcome = "manufacturer_decision"
     if outcome == "extracted":
-        grounded = _grounded_value(field_def, finding, quote)
+        grounded = grounded_value(field_def, finding, quote)
         if grounded is None:
             return None
         return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])

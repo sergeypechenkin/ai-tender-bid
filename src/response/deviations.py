@@ -1,0 +1,210 @@
+"""Deviation and alternative rows of a Contractor form, filled from COM-01 drafts.
+
+Only drafts produced by COM-01 are used: each cites its clause (when the tender gives one), its
+document and its location, is marked as a draft and is a ``manufacturer_decision``. Nothing is
+declared on the Manufacturer's behalf and rows are never added: drafts that do not fit the
+template's blank rows (or its single free-text field) are reported, not dropped silently.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final
+
+from docx import Document
+
+from src.shared.schemas import (
+    DraftDeviation,
+    ExpectedType,
+    FieldDef,
+    FieldSchema,
+    FieldValue,
+    Status,
+)
+from src.templates.docx_parser import DocxFormError, resolve_location
+from src.writers.docx_writer import ROW_SEPARATOR
+
+DEVIATION_LABEL: Final = re.compile(
+    r"\b(?:deviations?|exceptions?|alternatives?|clarifications?)\b", re.IGNORECASE
+)
+_KIND_LABEL: Final = {
+    "deviation": re.compile(r"\b(?:deviations?|exceptions?)\b", re.IGNORECASE),
+    "clarification": re.compile(r"\b(?:clarifications?|alternatives?)\b", re.IGNORECASE),
+}
+_ROW_LOCATION = re.compile(r"table(\d+)/row(\d+)/col(\d+):(\d+)")
+_ROLES: Final = (  # first match wins
+    ("clause", re.compile(r"clause|section|article|paragraph|reference", re.IGNORECASE)),
+    ("justification", re.compile(r"justif|reason|remark|explanation|basis|comment", re.I)),
+    ("text", re.compile(r"deviation|alternative|proposal|proposed|exception|clarif", re.I)),
+    ("item", re.compile(r"item|no\.?$|#|title|subject", re.IGNORECASE)),
+)
+
+
+@dataclass
+class DeviationPlacement:
+    values: dict[str, FieldValue] = field(default_factory=dict)
+    unplaced: list[DraftDeviation] = field(default_factory=list)
+
+
+def is_deviation_field(field_def: FieldDef) -> bool:
+    """A free-text field (not a Yes/No question) that asks for deviations or alternatives."""
+    return field_def.expected_type not in (
+        ExpectedType.CHOICE,
+        ExpectedType.BOOLEAN,
+    ) and bool(DEVIATION_LABEL.search(field_def.label))
+
+
+def _row_width(field_def: FieldDef) -> int:
+    match = _ROW_LOCATION.fullmatch(field_def.location)
+    return int(match[4]) - int(match[3]) + 1 if match else 1
+
+
+def _where(page: int | None, locator: str | None) -> str:
+    bits = ([f"page {page}"] if page is not None else []) + ([locator] if locator else [])
+    return ", ".join(bits)
+
+
+def citation(draft: DraftDeviation) -> str:
+    return f"{draft.source_document}, {_where(draft.page, draft.locator)}"
+
+
+def _clean(text: str) -> str:
+    return " ".join(text.replace(ROW_SEPARATOR, " ").split())
+
+
+def _draft_text(draft: DraftDeviation) -> str:
+    return f"[DRAFT - {draft.kind}] {_clean(draft.draft_text)}"
+
+
+def _basis(draft: DraftDeviation) -> str:
+    clause = f"Clause {_clean(draft.clause_reference)}; " if draft.clause_reference else ""
+    return (
+        f"Draft for Manufacturer decision, not submitted. {clause}Source: {citation(draft)}. "
+        f'Quote: "{_clean(draft.quote)}"'
+    )
+
+
+def single_text(draft: DraftDeviation) -> str:
+    return f"{_draft_text(draft)} ({_clean(draft.title)}. {_basis(draft)})"
+
+
+def _roles(headers: Sequence[str]) -> list[str | None]:
+    roles: list[str | None] = []
+    for header in headers:
+        roles.append(next((name for name, rx in _ROLES if rx.search(header)), None))
+    return roles
+
+
+def row_segments(draft: DraftDeviation, width: int, headers: Sequence[str] | None) -> list[str]:
+    """One text per column, chosen by the template's column headers; unknown columns stay empty."""
+    if not headers or len(headers) != width:
+        return [single_text(draft), *([""] * (width - 1))]
+    roles = _roles(headers)
+    text_col = next(
+        (i for i, r in enumerate(roles) if r == "text"),
+        next((i for i in reversed(range(width)) if roles[i] is None), width - 1),
+    )
+    has_basis = "justification" in roles
+    parts = {
+        "item": _clean(draft.title),
+        "clause": _clean(draft.clause_reference) if draft.clause_reference else "[not stated]",
+        "justification": _basis(draft),
+    }
+    segments = ["" for _ in range(width)]
+    for i, role in enumerate(roles):
+        if role in parts:
+            segments[i] = parts[role]
+    text = _draft_text(draft)
+    segments[text_col] = text if has_basis else f"{text} ({_basis(draft)})"
+    return segments
+
+
+def _decision(
+    field_def: FieldDef, value: str | None, notes: str, draft: DraftDeviation | None
+) -> FieldValue:
+    return FieldValue(
+        field_id=field_def.field_id,
+        value=value,
+        status=Status.MANUFACTURER_DECISION,
+        source_document=draft.source_document if draft else None,
+        page=draft.page if draft else None,
+        locator=draft.locator if draft else None,
+        quote=draft.quote if draft else None,
+        quote_verified=draft is not None,
+        notes=notes,
+    )
+
+
+def place_drafts(
+    fields: Sequence[FieldDef],
+    drafts: Sequence[DraftDeviation],
+    row_headers: Mapping[str, Sequence[str]] | None = None,
+) -> DeviationPlacement:
+    """Assign drafts to blank rows (kind-aware when labels say so) and then to a single field.
+
+    Every field in ``fields`` gets a ``manufacturer_decision``: a draft row, or an explicit
+    "no deviation is declared" when no draft is left for it.
+    """
+    headers = row_headers or {}
+    rows = [f for f in fields if _ROW_LOCATION.fullmatch(f.location)]
+    singles = [f for f in fields if f not in rows]
+    used: set[str] = set()
+    placement = DeviationPlacement()
+
+    def free(candidates: Sequence[FieldDef], kind: str) -> FieldDef | None:
+        preferred = [c for c in candidates if _KIND_LABEL[kind].search(c.label)]
+        return next((c for c in [*preferred, *candidates] if c.field_id not in used), None)
+
+    leftover: list[DraftDeviation] = []
+    for draft in drafts:
+        target = free(rows, draft.kind)
+        if target is None:
+            leftover.append(draft)
+            continue
+        used.add(target.field_id)
+        value = ROW_SEPARATOR.join(
+            row_segments(draft, _row_width(target), headers.get(target.field_id))
+        )
+        note = f"Draft {draft.kind} from the tender analysis; cites {citation(draft)}."
+        placement.values[target.field_id] = _decision(target, value, note, draft)
+
+    if leftover and singles:
+        target = singles[0]
+        used.add(target.field_id)
+        value = "\n".join(single_text(d) for d in leftover)
+        note = f"{len(leftover)} draft(s) from the tender analysis; each cites its document."
+        placement.values[target.field_id] = _decision(target, value, note, leftover[0])
+        leftover = []
+    placement.unplaced = leftover
+
+    none_left = "No deviation is declared on the Manufacturer's behalf; Manufacturer decision."
+    for f in fields:
+        if f.field_id not in placement.values:
+            placement.values[f.field_id] = _decision(f, None, none_left, None)
+    if placement.unplaced and fields:
+        last = placement.values[fields[-1].field_id]
+        titles = "; ".join(_clean(d.title) for d in placement.unplaced)
+        extra = f"{len(placement.unplaced)} more draft(s) did not fit the form: {titles}."
+        placement.values[fields[-1].field_id] = last.model_copy(
+            update={"notes": f"{last.notes} {extra}"}
+        )
+    return placement
+
+
+def docx_row_headers(source: bytes, schema: FieldSchema) -> dict[str, list[str]]:
+    """Header texts of each blank-row field's table, read from the unchanged template."""
+    doc = Document(io.BytesIO(source))
+    found: dict[str, list[str]] = {}
+    for f in schema.fields:
+        match = _ROW_LOCATION.fullmatch(f.location)
+        if match and is_deviation_field(f):
+            try:
+                cells = resolve_location(doc, f"table{match[1]}/row1/col{match[3]}:{match[4]}")
+            except DocxFormError:
+                continue
+            if isinstance(cells, list):
+                found[f.field_id] = [" ".join(c.text.split()) for c in cells]
+    return found
