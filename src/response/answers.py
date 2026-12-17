@@ -53,6 +53,7 @@ from src.shared.schemas import (
     FieldSchema,
     FieldValue,
     ManufacturerProfile,
+    RejectionReason,
     Status,
     SummaryItem,
     TenderSummary,
@@ -159,9 +160,15 @@ def _where(page: int | None, locator: str | None) -> str:
     return ", ".join(bits)
 
 
-def _not_specified(key: FieldKey, notes: str | None = None) -> FieldValue:
+def _not_specified(
+    key: FieldKey, notes: str | None = None, reasons: Sequence[RejectionReason] = ()
+) -> FieldValue:
     return FieldValue(
-        field_id=key[0], line_item_key=key[1], status=Status.NOT_SPECIFIED, notes=notes
+        field_id=key[0],
+        line_item_key=key[1],
+        status=Status.NOT_SPECIFIED,
+        notes=notes,
+        rejected_reasons=list(reasons),
     )
 
 
@@ -520,7 +527,11 @@ async def answer_form(
             answer = suggested.get(key)
             if answer is None and proposal is not None:
                 answer = _from_profile(profile, fd, key, proposal.profile_attribute)
-        resolved[key] = answer or _not_specified(key, current.notes if current else None)
+        resolved[key] = answer or _not_specified(
+            key,
+            current.notes if current else None,
+            current.rejected_reasons if current else (),
+        )
 
     if rejected:
         result.issues.append(

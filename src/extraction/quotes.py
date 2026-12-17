@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Collection
 from fractions import Fraction
 from typing import Final
 
@@ -180,14 +181,14 @@ def is_number(value: str) -> bool:
     return True
 
 
-def record_mentions(quote: str, text: str, name: str) -> bool:
-    """The sentence or table row that holds the quote names ``name`` (a line item)."""
+def _records(text: str) -> list[tuple[str, bool]]:
+    """Sentences and table rows of ``text``; the flag marks a table row."""
     paragraph: list[str] = []
-    records: list[str] = []
+    records: list[tuple[str, bool]] = []
 
     def flush() -> None:
         if paragraph:
-            records.extend(_RECORD_SPLIT.split(" ".join(paragraph)))
+            records.extend((r, False) for r in _RECORD_SPLIT.split(" ".join(paragraph)))
             paragraph.clear()
 
     for line in text.split("\n"):
@@ -195,13 +196,35 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
         if stripped.startswith("|") or not stripped:
             flush()
             if stripped:
-                records.append(stripped)
+                records.append((stripped, True))
         else:
             paragraph.append(stripped)
     flush()
+    return records
+
+
+def record_mentions(quote: str, text: str, name: str) -> bool:
+    """The sentence or table row that holds the quote names ``name`` (a line item)."""
     needle = normalise_text(quote)
     wanted = normalise_text(name).casefold()
     return any(
         _bounded(needle, normalise_text(r)) and _bounded(wanted, normalise_text(r).casefold())
-        for r in records
+        for r, _ in _records(text)
     )
+
+
+def scope_mentions_only(
+    quote: str, text: str, name: str, others: Collection[str], heading: str | None = None
+) -> bool:
+    """Heading-scoped evidence: the quote is a line of text (not a table row) in a scope, the
+    chunk plus its section heading, that names ``name`` and none of ``others``.
+
+    A scope that names any other line item, or a table, never attributes its text to ``name``.
+    """
+    scope = normalise_text(f"{heading or ''}\n{text}").casefold()
+    if not _bounded(normalise_text(name).casefold(), scope):
+        return False
+    if any(_bounded(normalise_text(o).casefold(), scope) for o in others):
+        return False
+    needle = normalise_text(quote)
+    return any(not table and _bounded(needle, normalise_text(r)) for r, table in _records(text))

@@ -26,7 +26,8 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol
@@ -121,6 +122,8 @@ class StepUsage(BaseModel):
 
     usage: list[TokenUsage] = Field(default_factory=list)
     seconds: float = Field(default=0.0, ge=0)
+    # Dropped model findings by reason code (counts only, never the rejected text).
+    rejections: dict[str, int] = Field(default_factory=dict)
 
 
 class StepRecord(StepUsage):
@@ -359,7 +362,16 @@ def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
 
 
 def _usage_of(artifact: StepUsage) -> StepUsage:
-    return StepUsage(usage=artifact.usage, seconds=artifact.seconds)
+    return StepUsage(
+        usage=artifact.usage, seconds=artifact.seconds, rejections=artifact.rejections
+    )
+
+
+def _merge_rejections(results: Iterable[StepUsage]) -> dict[str, int]:
+    total: Counter[str] = Counter()
+    for result in results:
+        total.update(result.rejections)
+    return dict(sorted(total.items()))
 
 
 async def _require_current(backend: ProcessingBackend, message: JobMessage) -> PreparedPackage:
@@ -721,6 +733,7 @@ async def extract_template_group(
             values=outcome.values,
             usage=_labelled(outcome.token_usage, "field_extraction"),
             seconds=outcome.duration_seconds,
+            rejections=outcome.rejection_counts(),
         )
         await _write(backend.outputs, path, artifact)
         return _usage_of(artifact)
@@ -893,6 +906,7 @@ async def record_step(
             step=step,
             usage=merge_usage(u for r in results for u in r.usage),
             seconds=sum(r.seconds for r in results),
+            rejections=_merge_rejections(results),
         )
         await _write(backend.outputs, step_path(package.id, step), record)
         _sync(job, await _records(backend.outputs, package.id), settings)
