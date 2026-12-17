@@ -1414,3 +1414,22 @@ async def test_failing_a_job_does_not_depend_on_reading_outputs(
     )
     assert world.job.status is JobStatus.FAILED and world.job.errors[0].step == "summary"
     assert world.job.token_usage == [known]  # unknown usage is kept, not reset to zero
+
+
+def test_guard_logs_http_status_and_error_code_but_never_the_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from src.functions.processing import _guard
+    from src.shared.schemas import JobMessage
+
+    class ServiceError(Exception):
+        status_code = 400
+        code = "content_filter"
+
+    caplog.set_level(logging.DEBUG)
+    message = JobMessage(package_id="p" * 32, job_id="j" * 32)
+    with pytest.raises(RuntimeError, match="summary"), _guard("summary", message):
+        raise ServiceError("SECRET tender text in the service message")
+    text = " ".join(str(r.__dict__) + r.getMessage() for r in caplog.records)
+    assert "content_filter" in text and "400" in text and "ServiceError" in text
+    assert "SECRET" not in text

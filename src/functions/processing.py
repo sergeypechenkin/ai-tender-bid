@@ -292,8 +292,24 @@ def _guard(step: str, message: JobMessage) -> Iterator[None]:
             job_id=message.job_id,
             step=step,
             error_type=type(exc).__name__,
+            http_status=_http_status(exc),
+            error_code=_error_code(exc),
         )
         raise RuntimeError(f"Processing step {step} failed") from None
+
+
+def _http_status(exc: BaseException) -> int | None:
+    """HTTP status of an SDK error (never its message, which may quote content)."""
+    status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def _error_code(exc: BaseException) -> str | None:
+    """Service error code such as `content_filter` (OpenAI or Azure SDK); None if absent."""
+    code = getattr(exc, "code", None)
+    if code is None:
+        code = getattr(getattr(exc, "error", None), "code", None)
+    return code if isinstance(code, str) else None
 
 
 async def _read[M: BaseModel](store: ProcessingStore, path: str, model: type[M]) -> M | None:
