@@ -101,22 +101,21 @@ $api = az ad app create --display-name "<api-app-name>" --sign-in-audience Azure
 $spa = az ad app create --display-name "<spa-app-name>" --sign-in-audience AzureADMyOrg | ConvertFrom-Json
 $scopeId = [guid]::NewGuid().ToString(); $roleId = [guid]::NewGuid().ToString()
 
-# 3. API app: identifier URI, v2 tokens, group claim, the access_as_user scope, the Catalog.Admin role,
-#    and the SPA pre-authorised for the scope (no consent prompt)
+# 3. API app: identifier URI, v2 tokens, group claim, the access_as_user scope and the Catalog.Admin role
+$apiSettings = @{
+  requestedAccessTokenVersion = 2
+  oauth2PermissionScopes = @(@{
+    id = $scopeId; value = "access_as_user"; type = "User"; isEnabled = $true
+    adminConsentDisplayName = "Use the Tender Response Assistant API"
+    adminConsentDescription = "Allows the app to call the API on behalf of the signed-in user."
+    userConsentDisplayName = "Use the Tender Response Assistant"
+    userConsentDescription = "Allows the app to call the API on your behalf."
+  })
+}
 @{
   identifierUris = @("api://$($api.appId)")
   groupMembershipClaims = "SecurityGroup"
-  api = @{
-    requestedAccessTokenVersion = 2
-    oauth2PermissionScopes = @(@{
-      id = $scopeId; value = "access_as_user"; type = "User"; isEnabled = $true
-      adminConsentDisplayName = "Use the Tender Response Assistant API"
-      adminConsentDescription = "Allows the app to call the API on behalf of the signed-in user."
-      userConsentDisplayName = "Use the Tender Response Assistant"
-      userConsentDescription = "Allows the app to call the API on your behalf."
-    })
-    preAuthorizedApplications = @(@{ appId = $spa.appId; delegatedPermissionIds = @($scopeId) })
-  }
+  api = $apiSettings
   appRoles = @(@{
     id = $roleId; value = "Catalog.Admin"; displayName = "Catalog administrator"
     description = "Can upload and remove Manufacturer catalog files."
@@ -125,6 +124,13 @@ $scopeId = [guid]::NewGuid().ToString(); $roleId = [guid]::NewGuid().ToString()
 } | ConvertTo-Json -Depth 8 | Set-Content "$env:TEMP\api-app.json"
 az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$($api.id)" `
   --headers "Content-Type=application/json" --body "@$env:TEMP\api-app.json"
+
+# 3b. Pre-authorise the SPA for the scope (no consent prompt). A separate call: Graph checks the scope
+#     ID against scopes that already exist, so if it is rejected as unknown, wait a minute and repeat.
+$apiSettings.preAuthorizedApplications = @(@{ appId = $spa.appId; delegatedPermissionIds = @($scopeId) })
+@{ api = $apiSettings } | ConvertTo-Json -Depth 8 | Set-Content "$env:TEMP\api-preauth.json"
+az rest --method PATCH --url "https://graph.microsoft.com/v1.0/applications/$($api.id)" `
+  --headers "Content-Type=application/json" --body "@$env:TEMP\api-preauth.json"
 
 # 4. SPA app: redirect URIs of the web app (the frontend signs in with its origin) and local development
 @{
@@ -142,7 +148,7 @@ az rest --method POST --url "https://graph.microsoft.com/v1.0/servicePrincipals/
   --headers "Content-Type=application/json" --body "@$env:TEMP\role.json"
 
 # 6. Identifiers to hand over: $api.appId (audience), $spa.appId (SPA client ID), $group, the tenant ID
-Remove-Item "$env:TEMP\api-app.json", "$env:TEMP\spa-app.json", "$env:TEMP\role.json"
+Remove-Item "$env:TEMP\api-app.json", "$env:TEMP\api-preauth.json", "$env:TEMP\spa-app.json", "$env:TEMP\role.json"
 ```
 Then set the `azure-dev` environment variables `TRA_ENTRA_AUDIENCE` (= API app client ID) and
 `TRA_ALLOWED_GROUP_ID` (= group object ID) and run `deploy-dev.yml` (plan, review, deploy);
@@ -158,8 +164,9 @@ After the infrastructure deployment, the publish and the Entra setup:
    without a token returns 401.
 2. Open `https://<web-app-hostname>/` and sign in as a member of the group: the package list loads
    (a read of the **private** Cosmos DB) and a small synthetic upload succeeds (the **private**
-   Storage account). Chat additionally exercises private Search and Foundry once the pipeline has
-   indexed a package.
+   Storage account). Chat additionally exercises private Search and Foundry, but only after the
+   pipeline has indexed a package **and** the frontend was rebuilt with `VITE_MOCK_PENDING=false`
+   (otherwise the browser simulates chat); alternatively call `POST /api/packages/{id}/chat` directly.
 3. Sign in as a user who is **not** in the group: the API answers 403 ("User is not in the allowed
    security group") and no package data is shown.
 4. As a `Catalog.Admin`, the catalog page can upload; as a group member without the role, the
@@ -169,9 +176,11 @@ After the infrastructure deployment, the publish and the Entra setup:
 
 ## Known limitations
 - **Not deployed or live-accepted.** Offline checks compile the Bicep, inspect the compiled
-  properties, build the package, install its `requirements.txt` in a clean environment and start
-  the app code from the extracted package; the Oryx build, the startup command and the private
-  paths are only proven by the human run above.
+  properties, build the package and import the app and its Azure backends from the extracted files.
+  Installing `requirements.txt` in a clean environment was a one-off manual check, not part of
+  CI (`pip install -r requirements.txt` from the extracted ZIP, then import `src.webapp.main` and
+  `src.webapp.azure_backends`). The Oryx build, the startup command and the private paths are
+  only proven by the human run above.
 - Single B1 instance: no SLA, no slots, a short outage on each publish and restart.
 - Uploads stream through the app, and App Service closes a request after about 230 seconds without
   a response; very large uploads on a slow link can hit that limit.
@@ -180,6 +189,9 @@ After the infrastructure deployment, the publish and the Entra setup:
 - HTTP and console logs are not exported because they include request paths and query strings
   (package and file names); only platform and audit logs and metrics are.
 - Frontend identifiers are fixed at build time; changing the SPA registration needs a rebuild.
+- The existing `tender-web-package-write` Cosmos role (WEB-01) has no `readChangeFeed`; if the
+  human-run package list is refused with 403, that grant needs a separate, reviewed change to an
+  existing resource (this change is additive only).
 - Changes to the shared environment: this is the first web resource; the what-if against the live
   resource group shows only the six new web resources as creations (plan, site, the two
   publishing-credential policies and two diagnostic settings). The existing resources keep the

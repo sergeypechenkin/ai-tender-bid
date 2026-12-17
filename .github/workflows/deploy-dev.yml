@@ -82,8 +82,10 @@ jobs:
           gh run download "$PLAN_RUN" --name deployment-plan --dir reviewed-plan
           jq -e --arg sha "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
             --arg scope "$DEPLOYMENT_SCOPE" --arg template "$TEMPLATE_FILE" \
+            --arg audience "$TRA_ENTRA_AUDIENCE" --arg group "$TRA_ALLOWED_GROUP_ID" \
             '.commit == $sha and .issue == $issue and .cost_review == $cost and
-             .scope == $scope and .template == $template' reviewed-plan/review.json
+             .scope == $scope and .template == $template and
+             .entra_audience == $audience and .allowed_group == $group' reviewed-plan/review.json
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
@@ -106,7 +108,8 @@ jobs:
             > deployment-plan/what-if.txt
           jq -n --arg commit "$GITHUB_SHA" --arg issue "$ISSUE_NUMBER" --arg cost "$COST_REVIEW" \
             --arg scope "$DEPLOYMENT_SCOPE" --arg template "$TEMPLATE_FILE" \
-            '{commit: $commit, issue: $issue, cost_review: $cost, scope: $scope, template: $template}' > deployment-plan/review.json
+            --arg audience "$TRA_ENTRA_AUDIENCE" --arg group "$TRA_ALLOWED_GROUP_ID" \
+            '{commit: $commit, issue: $issue, cost_review: $cost, scope: $scope, template: $template, entra_audience: $audience, allowed_group: $group}' > deployment-plan/review.json
       - uses: actions/upload-artifact@v4
         if: inputs.operation == 'plan'
         with:

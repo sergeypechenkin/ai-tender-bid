@@ -137,6 +137,10 @@ def test_workflow_passes_entra_identifiers_and_ci_builds_the_module() -> None:
     assert source.count('"entraAudience=$TRA_ENTRA_AUDIENCE"') == 2
     assert source.count('"allowedGroupObjectId=$TRA_ALLOWED_GROUP_ID"') == 2
     (job,) = yaml.safe_load(source)["jobs"].values()
+    # The reviewed plan records the access-control identifiers and the deploy run must match them.
+    assert source.count('--arg audience "$TRA_ENTRA_AUDIENCE"') == 2
+    assert ".entra_audience == $audience and .allowed_group == $group" in source
+    assert "entra_audience: $audience, allowed_group: $group" in source
     assert job["env"]["TRA_ENTRA_AUDIENCE"] == "${{ vars.TRA_ENTRA_AUDIENCE }}"
     assert job["env"]["TRA_ALLOWED_GROUP_ID"] == "${{ vars.TRA_ALLOWED_GROUP_ID }}"
     assert (

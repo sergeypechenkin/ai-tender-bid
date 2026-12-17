@@ -86,15 +86,21 @@ def test_remote_build_requirements_are_project_dependencies() -> None:
         assert not line.startswith(("pymupdf", "python-docx", "openpyxl", "azure-functions"))
 
 
-def test_package_starts_from_its_own_files_with_only_requirements(tmp_path: Path) -> None:
+def test_package_imports_api_and_backends_from_its_own_files(tmp_path: Path) -> None:
     root = tmp_path / "site"
     with ZipFile(_package(tmp_path)) as archive:
         archive.extractall(root)
+    # azure_backends is imported lazily by the app lifespan, so import it explicitly.
     result = subprocess.run(
-        [sys.executable, "-c", "import src.webapp.main as m; print(m.__file__)"],
+        [
+            sys.executable,
+            "-c",
+            "import src.webapp.main as m, src.webapp.azure_backends as b\n"
+            "print(m.__file__, b.__file__)",
+        ],
         capture_output=True,
         text=True,
         check=True,
         cwd=root,
     )
-    assert Path(result.stdout.strip()).is_relative_to(root.resolve())
+    assert all(Path(p).is_relative_to(root.resolve()) for p in result.stdout.split())
