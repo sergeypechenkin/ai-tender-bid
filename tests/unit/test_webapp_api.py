@@ -19,7 +19,13 @@ from src.shared.schemas import FileRole, Job, JobMessage, PackageFile
 from src.webapp.app import Deps, create_app
 from src.webapp.auth import TokenVerifier
 from src.webapp.models import PackageDocument
-from src.webapp.ports import AlreadyExists, EtagConflict
+from src.webapp.ports import (
+    AlreadyExists,
+    BlobContent,
+    BlobInfo,
+    EtagConflict,
+    NotFound,
+)
 
 TENANT, AUDIENCE, GROUP = "tenant-1", "api://tender-test", "group-1"
 KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -88,6 +94,7 @@ class FakeJobs:
 class FakeBlobs:
     def __init__(self) -> None:
         self.blobs: dict[tuple[str, str], int] = {}
+        self.contents: dict[tuple[str, str], bytes] = {}
         self.max_chunk = 0
         self.chunks = 0
 
@@ -103,6 +110,28 @@ class FakeBlobs:
 
     async def delete(self, container: str, blob_name: str) -> None:
         self.blobs.pop((container, blob_name), None)
+        self.contents.pop((container, blob_name), None)
+
+    def put(self, container: str, blob_name: str, data: bytes) -> None:
+        self.blobs[(container, blob_name)] = len(data)
+        self.contents[(container, blob_name)] = data
+
+    async def list(self, container: str, prefix: str, limit: int) -> list[BlobInfo]:
+        return [
+            BlobInfo(name, size)
+            for (c, name), size in sorted(self.blobs.items())
+            if c == container and name.startswith(prefix)
+        ][:limit]
+
+    async def download(self, container: str, blob_name: str) -> BlobContent:
+        if (container, blob_name) not in self.contents:
+            raise NotFound
+        data = self.contents[(container, blob_name)]
+
+        async def chunks() -> AsyncIterator[bytes]:
+            yield data
+
+        return BlobContent(len(data), chunks())
 
 
 class FakeQueue:

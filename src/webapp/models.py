@@ -8,14 +8,21 @@ the transition to ``prepared``/``failed``; the web app owns ``uploads`` and role
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from src.shared.schemas import FileRole, PreparedPackage
+from src.shared.schemas import FileRole, JobStatus, PreparedPackage
 from src.shared.schemas import UploadRecord as UploadRecord
 
 PackageDocument = PreparedPackage
+
+
+class OutputKind(StrEnum):
+    FILLED_TEMPLATE = "filled_template"
+    SUMMARY_REPORT = "summary_report"
+    DRAFT_ANSWERS = "draft_answers"
 
 
 class _Body(BaseModel):
@@ -40,6 +47,25 @@ class PrepareResponse(_Body):
     package_id: str
     job_id: str
     status: Literal["queued"] = "queued"
+
+
+class ProcessingResponse(_Body):
+    package_id: str
+    job_id: str
+    status: JobStatus
+
+
+class OutputFile(_Body):
+    id: str  # "<kind>/<name>", as used in the download route
+    name: str
+    kind: OutputKind
+    size_bytes: int
+
+
+class CatalogFile(_Body):
+    blob_name: str
+    filename: str
+    size_bytes: int
 
 
 class DeleteResponse(_Body):

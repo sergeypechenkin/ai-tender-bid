@@ -1,7 +1,7 @@
-# Web app backend API (WEB-01)
+# Web app backend API (WEB-01, WEB-03)
 
-FastAPI service that authenticates, streams uploads to Blob Storage, enqueues ID-only jobs and
-reads state. It never parses, indexes or extracts (`tests/unit/test_webapp_boundary.py`).
+FastAPI service that authenticates, streams uploads to Blob Storage, enqueues ID-only jobs,
+reads state and serves downloads. It never parses, indexes or extracts (`tests/unit/test_webapp_boundary.py`).
 Run: `uvicorn src.webapp.main:create --factory`. Not deployed by this slice.
 
 ## Configuration (`TRA_` env vars, identifiers only)
@@ -17,10 +17,17 @@ JWKS; the user must carry the group in the `groups` claim; admin = `roles` claim
 | `GET /api/packages`, `GET /api/packages/{id}` | List (newest 100) / get |
 | `PUT /api/packages/{id}/uploads?filename=` | Raw body streamed in chunks to `packages/{id}/uploads/{upload_id}`; ZIPs stored untouched |
 | `POST /api/packages/{id}/prepare` | 202; creates `Job(queued)`, enqueues `{package_id, job_id}`; repeat after a 503 re-enqueues the same job |
-| `GET /api/packages/{id}/jobs/{job_id}` | Read preparation progress and errors |
-| `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared`, only for worker-listed files, templates must be XLSX/DOCX (else 422) |
-| `DELETE /api/packages/{id}` | 202; records `deletion_requested_at` only. The worker cleanup deletes the data asynchronously (see [architecture section 9](../../docs/architecture.md#9-data-residency-and-retention)); repeats keep the first request time; the package then refuses uploads, preparation and role changes (409) |
+| `GET /api/packages/{id}/jobs/{job_id}` | Read a job (preparation or processing) with progress and errors |
+| `POST /api/packages/{id}/start` | 202; needs `preparation_status == prepared`. Records `processing_job_id` on the package, creates `Job(queued)`, enqueues `{package_id, job_id}`. Repeating after a 503 re-sends the same job; a running job is returned unchanged; a finished one answers 409 (use Retry) |
+| `GET /api/packages/{id}/processing` | Latest processing Job; 404 until started |
+| `POST /api/packages/{id}/jobs/{job_id}/retry` | 202; only for the latest job. From a `failed`/`cancelled` job it creates the next attempt (`attempt + 1`, new job id, same completed steps, timings, tokens and cost, no errors) and enqueues it; a `queued` job is re-sent; `running`/`succeeded` answer 409 |
+| `POST /api/packages/{id}/jobs/{job_id}/cancel` | 202; only for an active latest job. Records `processing_cancel_requested_at` on the package (the web identity cannot update Jobs); the response and status show `cancel_requested: true` until the pipeline acts on it |
+| `GET /api/packages/{id}/outputs`, `GET .../outputs/{kind}/{name}` | Output files under `outputs/{kind}/{package_id}/` (`filled_template`, `summary_report`, `draft_answers`), listed and served only when the latest job `succeeded`; always `attachment` with an allowlisted content type |
+| `GET /api/packages/{id}/files/{file_id}/content` | A prepared source file (for chat citations) from `packages/{id}/prepared/{file_id}`; always `attachment` + `nosniff`; type from an extension allowlist, never from stored metadata |
+| `PUT /api/packages/{id}/files/{file_id}/role` | Set `source`/`template_to_fill`; only after `preparation_status == prepared` and before processing starts (409 after), only for worker-listed files, templates must be XLSX/DOCX (else 422) |
+| `DELETE /api/packages/{id}` | 202; records `deletion_requested_at` only. The worker cleanup deletes the data asynchronously (see [architecture section 9](../../docs/architecture.md#9-data-residency-and-retention)); repeats keep the first request time; the package then refuses uploads, preparation, processing, role changes and downloads (409) |
 | `PUT /api/catalog/uploads?filename=` | Admin only; streamed to `catalog/{uuid}/{filename}` |
+| `GET /api/catalog/files`, `DELETE /api/catalog/files/{uuid}/{filename}` | Admin only; list / remove uploaded catalog blobs (the index follows on the next catalog ingestion run) |
 | `POST /api/packages/{id}/chat` | Body `{"question"}` (1-2000 chars). Streams NDJSON events (see [Chat](#chat-orc-02)); 404/409 for missing, deleting or expired packages, 503 if chat is not configured or retrieval fails |
 
 ## Package document state shared with workers
@@ -28,11 +35,34 @@ Package items add `uploads[]`, `preparation_status` (`none|requested|prepared|fa
 `preparation_job_id` and `preparation_issues[]`. The preparation worker publishes the file list
 and issues together. Unsupported or unreadable entries are reported; a package with no usable
 files fails. Incomplete extraction is reported and its partial text is not used for classification.
+WEB-03 adds `processing_job_id` (latest processing Job; set before the Job is created) and
+`processing_cancel_requested_at` (a user's cancel request, cleared when a retry moves
+`processing_job_id`). The web app owns both; the pipeline must read the cancel request.
+
+## Job handoff and failure windows
+Start records `processing_job_id` (etag-guarded), then creates the Job (an existing one is reused),
+then enqueues; every step is repeatable, and the starter de-duplicates on the job id, so a repeat
+re-sends the same job and can never create a second run. An enqueue failure answers 503 with the job
+id and leaves a visible `queued` Job; the UI offers "Re-send to queue", which calls Retry on a
+`queued` job. A package that points at a missing Job (crash between the first two steps) reads as
+"not started" and Start completes it. Retry creates the next Job before moving the package pointer;
+a Job that is never claimed is inert (nothing is enqueued) and is removed with the package.
+The worker's queue starter (`preparation_delivery` in `src/functions/worker.py`) starts preparation
+only when the package's `preparation_job_id` is the message's job; a deleting package or a message
+for the package's `processing_job_id` is acknowledged and dropped, because there is no consumer for
+processing jobs until ORC-01. Any other mismatch may be a preparation delivery read before the API's
+pointer update became visible (Cosmos Session consistency), so the function fails and the queue
+retries it (ending in the poison queue) instead of losing it. A dropped processing delivery is
+recoverable: the Job stays `queued` and "Re-send to queue" (or a repeated Start) sends it again once
+a consumer exists. A Job created just as deletion completes can
+be left behind; it is inert (its message is skipped for a missing package) and Cosmos TTL removes it.
 
 ## Infrastructure grants (in IaC, not yet deployed)
 - Cosmos custom role `tender-web-package-write` (create/read/replace/query, no delete/upsert)
-  on `packages`; `jobs` stays create/read only; no access to `results`.
-- Storage Blob Data Contributor for the web identity on the `catalog` container only.
+  on `packages`; `jobs` stays create/read only; no access to `results`. WEB-03 needs no new
+  grant: Jobs are only created and read, cancel is recorded on the package.
+- Storage Blob Data Contributor for the web identity on the `packages` and `catalog` containers,
+  Blob Data Reader on `outputs`, Queue Data Message Sender on `package-jobs`.
 
 ## Known prerequisites not met by merged infra
 - The grants above need a reviewed deployment before these endpoints work in an environment.
@@ -40,7 +70,30 @@ files fails. Incomplete extraction is reported and its partial text is not used 
 - Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
   exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
   has no trigger or deployed worker yet.
-- Not in this issue: start-processing, status/retry/cancel, downloads (chat: see below).
+- Catalog re-indexing has no trigger, so catalog uploads and removals reach `catalog-chunks` only
+  when the background run is started by hand.
+
+## Known limitations (WEB-03)
+- **No pipeline yet.** The Durable pipeline (ORC-01, #37) and retry/cancel internals (ORC-04, #39)
+  are not implemented. These routes work against the Job record only: a started Job stays `queued`
+  (the worker's starter acknowledges and drops processing messages; re-send once ORC-01 exists), and nothing writes outputs, so
+  `outputs` is empty until a pipeline run succeeds.
+- **Retry** creates a new Job carrying the old Job's recorded progress; ORC-01/ORC-04 must skip the
+  steps in `completed_steps` and clean partial outputs.
+- **Cancel** is a recorded request (`processing_cancel_requested_at` on the package). Until the
+  pipeline reads it, the Job does not become `cancelled`; a queued job that was cancelled would still
+  be started. ORC-04 must honour the request (terminate the instance, mark the Job `cancelled`).
+- The 2-second target is covered by an offline test against in-memory ports; the human-run check
+  below measures it against a deployed API.
+- The live check pools timings of three GET routes into one p95 (a smoke check, not a per-route
+  SLO): read a pass as "no tail above 2 s across those routes"; Start, queued Retry, Cancel and
+  catalog listing are only checked for status, not timed, and the succeeded-output listing needs a
+  live pipeline.
+- Lists (outputs, catalog files) return at most 500 blobs without pagination; a demo package has a
+  handful of outputs and the catalog is small.
+- Admin catalog operations are API-only (list, remove); the UI still only uploads.
+- Live check (human-run, needs deployed dev): `WEB03_LIVE=1 pytest -m integration tests/integration/test_processing_live.py`;
+  see the module docstring for the environment variables. Never run by CI.
 
 ## Chat (ORC-02)
 
@@ -105,17 +158,19 @@ Configuration is identifiers only, via Vite env (`.env.example`): `VITE_ENTRA_TE
 `VITE_ENTRA_CLIENT_ID`, `VITE_API_SCOPE`, `VITE_ADMIN_ROLE`, `VITE_API_MODE` (`live` or `mock`),
 `VITE_MOCK_PENDING`. `VITE_API_MODE=mock` needs no backend or sign-in and uses synthetic data only.
 
-### Real vs mocked endpoints
+### Real vs simulated routes
 | Area | Endpoints | State |
 |---|---|---|
 | Real (WEB-01) | create/list/get package, streamed upload, prepare, preparation job status, set role, catalog upload | Called as documented above |
-| Mocked (WEB-03, #42) | start processing, latest processing job, retry, cancel, delete (asynchronous), outputs list and download | Synthetic, kept in `localStorage` so a reload behaves like returning later |
-| Real (ORC-02, #31) | chat stream (`POST /api/packages/{id}/chat`) | Mocked while `VITE_MOCK_PENDING=true`. With `false` the real endpoint is called, but the panel only appears for a succeeded processing job, which needs the WEB-03 `/processing` route; package citations are disabled until WEB-03 adds the file content route (`GET .../files/{file}/content`) |
+| Real since WEB-03 (#42), always | delete (asynchronous, `DELETE /api/packages/{id}`, completion = package `404`; a deletion requested before a reload shows as "Deletion in progress") | Real in live mode regardless of `VITE_MOCK_PENDING`; the old "deletion is unavailable while mocked" guard is gone |
+| Real since WEB-03, when `VITE_MOCK_PENDING=false` | start processing, latest processing job, retry, cancel, outputs list and download, package source content (`GET .../files/{file}/content`, opened from chat citations) | Simulated with `true` (default) because no pipeline runs a real job yet; simulated citations open a synthetic source, never a real file |
+| Real (ORC-02, #31), when `VITE_MOCK_PENDING=false` | chat stream (`POST /api/packages/{id}/chat`) | Simulated with `true`: it needs the search index a pipeline run fills |
 
-While `VITE_MOCK_PENDING=true` (default) the app shows a banner saying so. The routes the real
-client will call once those issues land are **assumed** and listed in `src/api/pending.ts`;
-set `VITE_MOCK_PENDING=false` after aligning them. In mock mode a package whose name contains
-`[fail]` fails once at a step so Retry can be tried.
+`VITE_MOCK_PENDING=true` (default) now means "simulate only what needs the missing Durable
+pipeline (ORC-01)": the run, its outputs and the chat. A banner says so. Set it to `false` once the
+pipeline is deployed. Retry on a still-queued job re-sends it ("Re-send to queue" in the UI) rather
+than restarting it. In mock mode (`VITE_API_MODE=mock`) a package whose name contains `[fail]` fails
+once at a step so Retry can be tried.
 
 Behaviour notes: the file table shows type, revision, flags and duplicates reported by the
 preparation worker; the "template to fill" toggle is disabled for non-XLSX/DOCX files (the API

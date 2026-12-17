@@ -43,7 +43,8 @@ describe("ChatPanel", () => {
     expect(screen.queryByRole("button", { name: /Valves/ })).toBeNull();
   });
 
-  it("keeps the citation label but disables opening while the server has no file route", async () => {
+  it("opens a package citation through the file content route", async () => {
+    const opened: string[] = [];
     await ask(
       [
         {
@@ -53,10 +54,10 @@ describe("ChatPanel", () => {
           ],
         },
       ],
-      { canOpenSource: false },
+      { openSource: async (_id, citation) => void opened.push(citation.file_id) },
     );
-    const button = (await screen.findByRole("button", { name: "[1] Spec.pdf, p. 7" })) as HTMLButtonElement;
-    expect(button.disabled).toBe(true);
+    fireEvent.click(await screen.findByRole("button", { name: "[1] Spec.pdf, p. 7" }));
+    expect(opened).toEqual(["f1"]);
   });
 
   it("replaces streamed text and citations when the answer is declined", async () => {

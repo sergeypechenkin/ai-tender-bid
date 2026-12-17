@@ -68,12 +68,23 @@ export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
             Cancel
           </button>
         )}
+        {job.status === "queued" && (
+          <button type="button" disabled={busy} onClick={onRetry}>
+            Re-send to queue
+          </button>
+        )}
         {(job.status === "failed" || job.status === "cancelled") && (
           <button type="button" className="primary" disabled={busy} onClick={onRetry}>
             Retry
           </button>
         )}
       </p>
+      {job.status === "queued" && (
+        <p className="muted">
+          If this stays queued, the request may not have reached the queue; re-sending is safe and
+          never starts a second run.
+        </p>
+      )}
       <p className="muted">
         You can close the browser; processing continues and this page shows the latest state when you
         return.

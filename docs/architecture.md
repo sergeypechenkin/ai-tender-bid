@@ -40,7 +40,7 @@ Browser -> Web app (FastAPI)                 Background (Azure Functions, separa
 - ZIP preparation and classification run as background work before the user assigns source/template roles to the expanded files.
 - The web app creates the initial queued Job and enqueues the ID-only message. If either operation fails, the API reports failure and a retry-safe handoff prevents orphaned jobs or duplicate processing. Workers own all subsequent Job updates.
 - Workers never call the web app. Status flows through Cosmos DB.
-- Retry and cancel: see `.github/instructions/pipeline.instructions.md`.
+- Retry and cancel: see `.github/instructions/pipeline.instructions.md`. The web identity cannot update `Job` items, so Retry creates the next attempt as a new queued Job (carrying the recorded progress) and Cancel is recorded as `processing_cancel_requested_at` on the package; the pipeline (ORC-04) honours it and sets `cancel_requested`/`cancelled` on the Job.
 - Web app and functions scale independently; functions scale to zero.
 - The INF-04 worker scaffold is not this production flow: it is disabled by default
   and runs one pure synthetic hello activity without Cosmos Job updates. Its
