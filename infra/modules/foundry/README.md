@@ -147,12 +147,14 @@ deployment metadata, quota numbers) in the issue, never prompts or completions.
 
 ### What each credential can prove
 
-| Check | Developer credential (`az login`, public `dev`) | Workload managed identity (web or Functions) |
+The `dev` account is private (public access disabled), so a developer credential only works from a machine on the peered network that resolves the private endpoint; a laptop elsewhere cannot reach the data plane.
+
+| Check | Developer credential (`az login`, from a peered machine) | Workload managed identity (web or Functions) |
 |---|---|---|
 | Control plane: keys off, Data Zone Standard, region, guardrail policy per deployment, metrics-only diagnostics, quota/listing | Yes (needs Reader on the account/subscription) | No: workloads hold no Reader role by design |
 | Data plane: structured output, vision, embeddings | Proves the model/deployment and the OpenAI User role of the **human** only | Required for acceptance ("using managed identity") |
 | Role assignment of the web and worker identities | No | Only by a call made as that identity |
-| Private endpoint, DNS and VNet-integrated egress (`demo`) | No (a laptop is outside the VNet) | Only from the VNet-integrated host |
+| Private endpoint, DNS and VNet-integrated egress (shared private `dev`) | Partly: a peered machine shows the endpoint resolves privately, not that the workloads' egress works | Only from the VNet-integrated host |
 | Web identity vs worker identity separation (negative checks) | No | Needs one run per identity |
 
 The script prints the token principal (`oid`, `idtyp`, `managed_identity=`). `--require-managed-identity`
