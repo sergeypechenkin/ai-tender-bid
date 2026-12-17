@@ -154,7 +154,7 @@ async def preparation_failure_activity(payload: object) -> None:
 
 @asynccontextmanager
 async def _processing_backend(services: bool = False) -> AsyncIterator["ProcessingBackends"]:
-    """Cosmos/Blob only unless `services`, so recording or failing a Job never needs Search/Foundry."""
+    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry."""
     from src.functions.processing_backends import ProcessingBackends
 
     async with ProcessingBackends(settings) as backend:
