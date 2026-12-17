@@ -96,9 +96,17 @@ def build_package(
     """``package_id`` and a shared ``index`` let several packages live in one index."""
     root = FIXTURES / name
     expected: dict[str, Any] = json.loads((root / "expected.json").read_text("utf-8"))
-    # The OCR text of the scanned page: its printed title (tools/build_fixtures.py) plus the label.
+    # The OCR text of the scanned page, shaped like the vision transcription: its printed title
+    # (tools/build_fixtures.py), the labelled value and the other printed line, one paragraph per
+    # line. Only the title names the line item.
     scanned = {
-        Path(s["file"]).name: f"Datasheet addendum for PSV-103\n{s['ocr_expected_text']}"
+        Path(s["file"]).name: "\n\n".join(
+            [
+                "Datasheet addendum for PSV-103",
+                s["ocr_expected_text"],
+                "Operating temperature: 180 C",
+            ]
+        )
         for s in expected.get("adversarial", {}).get("scanned_pages", [])
     }
     files: list[PackageFile] = []

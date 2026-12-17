@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     # catalog files are reported as `file_too_large` instead of being read.
     catalog_max_file_bytes: int = Field(default=64 * 1024**2, gt=0)
 
+    # Content-filter rejections (ORC-05): most requests one model call may be split into while
+    # looking for the passage the filter rejected. Beyond it the step fails.
+    content_filter_max_calls: int = Field(default=40, gt=0)
+
     # Search indexing (ING-03). `embedding_dimensions` must match the index vector field
     # (tools/search_bootstrap, text-embedding-3-small = 1536).
     index_chunk_max_chars: int = Field(default=2000, gt=0)

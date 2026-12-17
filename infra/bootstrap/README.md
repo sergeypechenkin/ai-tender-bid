@@ -68,7 +68,7 @@ roles and subscription grants are not delegated. Reverting means re-running
 without the parameter. Resource names, role assignment names and federation
 are unchanged. Offline checks: `pytest tests/unit/test_bootstrap_access.py`.
 
-## INF-04 worker-only extension (code only, not approved to apply)
+## INF-04 worker-only extension (optional delegation, not applied by default)
 
 The additional `enableWorkerRoleDelegation` parameter defaults to `false`.
 Only after separate exact permission approval may an administrator opt in,
@@ -109,8 +109,9 @@ Do not use the local administrator's Azure CLI session for agent deployments.
    commit. A changed `main` requires a new plan. Deployments are serialized.
 
 The workflow uses resource-group-scoped `infra/platform.bicep`, fixed to `dev`,
-`public`, and `swedencentral`, with incremental deployment. The existing
-subscription-scoped `infra/main.bicep` remains an administrator entry point.
+`private` networking, `keyVaultSoftDeleteDays=30` and `swedencentral`, with incremental
+deployment (see the [runbook](../../docs/runbook.md#3-deploy-dev-infrastructure)); the pipeline does not manage the peering or external DNS-zone links. The
+existing subscription-scoped `infra/main.bicep` remains an administrator entry point.
 
 Scope and cost review are the designated agent's responsibility, not automatic
 approval inferred from workflow inputs. Contributor includes destructive

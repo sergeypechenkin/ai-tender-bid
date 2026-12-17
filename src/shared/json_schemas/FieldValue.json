@@ -130,6 +130,20 @@
       "title": "CatalogReference",
       "type": "object"
     },
+    "RejectionReason": {
+      "description": "Why a proposed finding was dropped. Codes only: the rejected text is never kept.",
+      "enum": [
+        "source_unknown",
+        "quote_not_in_source",
+        "item_not_named",
+        "value_not_in_quote",
+        "unit_mismatch",
+        "type_mismatch",
+        "marker_not_in_quote"
+      ],
+      "title": "RejectionReason",
+      "type": "string"
+    },
     "Status": {
       "enum": [
         "extracted",
@@ -146,7 +160,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "A value for one template field.\n\nProvenance by status:\n- ``extracted``: ``source_document``, ``quote`` verified verbatim (``quote_verified``), and\n  ``page`` or ``locator`` (structural location where pages do not apply).\n- ``suggested``: ``catalog_reference`` (document and page/locator).\n- ``profile``: ``profile_reference`` and a real (non-``[TBD]``) value.\n- ``conflict``: at least two ``candidates``, each with its own source.\n- ``vta``/``vtc``/``not_specified``/``manufacturer_decision``: no source required; never\n  invented.",
+  "description": "A value for one template field.\n\nProvenance by status:\n- ``extracted``: ``source_document``, ``quote`` verified verbatim (``quote_verified``), and\n  ``page`` or ``locator`` (structural location where pages do not apply).\n- ``suggested``: ``catalog_reference`` (document and page/locator).\n- ``profile``: ``profile_reference`` and a real (non-``[TBD]``) value.\n- ``conflict``: at least two ``candidates``, each with its own source.\n- ``vta``/``vtc``/``not_specified``/``manufacturer_decision``: no source required; never\n  invented.\n\n``rejected_reasons`` lists a reason code for every proposed finding dropped by verification,\nwhatever the final status.",
   "properties": {
     "candidates": {
       "items": {
@@ -260,6 +274,13 @@
       "default": false,
       "title": "Quote Verified",
       "type": "boolean"
+    },
+    "rejected_reasons": {
+      "items": {
+        "$ref": "#/$defs/RejectionReason"
+      },
+      "title": "Rejected Reasons",
+      "type": "array"
     },
     "schema_version": {
       "const": 1,

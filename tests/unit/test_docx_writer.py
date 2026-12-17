@@ -111,6 +111,20 @@ def test_status_colours_comments_and_appendix(parsed: DocxFormParse) -> None:
     assert any("no value supplied" in c.text for r in last_tables[2].rows for c in r.cells)
 
 
+def test_dropped_finding_reason_codes_are_listed_in_the_appendix(parsed: DocxFormParse) -> None:
+    delivery = _id(parsed, "table3/row3/col2")
+    dropped = FieldValue(
+        field_id=delivery,
+        status=Status.NOT_SPECIFIED,
+        rejected_reasons=["quote_not_in_source"],  # type: ignore[list-item]
+    )
+    _, out = _fill(parsed, [dropped])
+    issues = out.tables[-1]
+    assert any(
+        "Dropped finding(s): quote_not_in_source" in c.text for r in issues.rows for c in r.cells
+    )
+
+
 def test_marker_withholds_suggested_choice(parsed: DocxFormParse) -> None:
     fid = _id(parsed, "table2/row5/col2:3")
     suggestion = FieldValue(

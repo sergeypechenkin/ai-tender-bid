@@ -323,7 +323,8 @@ def _source_row(
         "yes" if written else "no", v.source_document, v.page, v.locator, v.quote,
         v.quote_verified if v.status is Status.EXTRACTED else None,
         f"{ref.document}, {_where(ref.page, ref.locator)}" if ref else None,
-        v.profile_reference, candidates or None, v.notes, issue,
+        v.profile_reference, candidates or None, v.notes,
+        "; ".join(p for p in (issue, v.rejection_issue()) if p) or None,
     ]  # fmt: skip
 
 

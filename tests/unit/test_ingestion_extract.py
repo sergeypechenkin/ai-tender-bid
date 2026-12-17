@@ -27,6 +27,7 @@ from src.ingestion.extract import (
 )
 from src.shared.config import Settings
 from src.shared.schemas import PackageFile
+from tests.unit.test_content_filter import content_filter_error
 
 FIX = Path(__file__).parent.parent / "fixtures"
 A_SRC = FIX / "package_a_xlsx_quote" / "sources"
@@ -124,6 +125,32 @@ async def test_unreadable_page_without_vision_is_reported_not_invented() -> None
     doc = stored(store)
     assert doc["blocks"] == []
     assert [(i["code"], i["page"]) for i in doc["issues"]] == [("page_unreadable", 1)]
+
+
+async def test_page_rejected_by_the_content_filter_is_excluded_not_fatal() -> None:
+    class Rejecting(FakeVision):
+        async def transcribe(self, png: bytes) -> Transcription:
+            self.calls.append(png)
+            raise content_filter_error("SECRET page text")
+
+    store, vision = FakeStore(), Rejecting()
+    data = (A_SRC / "datasheet_addendum_scan.pdf").read_bytes()
+    outcome = await run("scan.pdf", data, store, vision)
+    doc = stored(store)
+    assert doc["blocks"] == []  # nothing of the page is indexed or used
+    assert [(i["code"], i["page"]) for i in doc["issues"]] == [("page_excluded", 1)]
+    assert "SECRET" not in json.dumps(doc) and outcome.complete  # a rejection is not retried
+    assert outcome.usage.vision_pages == 1  # the rejected attempt counts toward the page limit
+
+
+async def test_other_vision_errors_still_fail_the_file() -> None:
+    class Broken(FakeVision):
+        async def transcribe(self, png: bytes) -> Transcription:
+            raise TimeoutError
+
+    data = (A_SRC / "datasheet_addendum_scan.pdf").read_bytes()
+    with pytest.raises(TimeoutError):
+        await run("scan.pdf", data, FakeStore(), Broken())
 
 
 async def test_illegible_vision_result_is_an_issue() -> None:

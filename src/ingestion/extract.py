@@ -35,6 +35,7 @@ from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, ConfigDict
 
 from src.shared.config import Settings
+from src.shared.content_filter import error_code, http_status, is_content_filter_error
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import PackageFile
 
@@ -419,7 +420,26 @@ async def extract_paginated(
                     ExtractionIssue("page_render_failed", "Page could not be rendered", page.number)
                 )
             else:
-                replacement = await vision.transcribe(png)
+                try:
+                    replacement = await vision.transcribe(png)
+                except Exception as exc:
+                    if not is_content_filter_error(exc):
+                        raise
+                    # The page is excluded, not retried: nothing of it is indexed or used.
+                    usage.vision_pages += 1  # the attempt counts toward the page limit
+                    log.warning(
+                        "extract.page_excluded",
+                        http_status=http_status(exc),
+                        error_code=error_code(exc),
+                    )
+                    issues.append(
+                        ExtractionIssue(
+                            "page_excluded",
+                            "Page was rejected by the content filter and is excluded",
+                            page.number,
+                        )
+                    )
+                    continue
                 usage.vision_pages += 1
                 usage.input_tokens += replacement.input_tokens
                 usage.output_tokens += replacement.output_tokens

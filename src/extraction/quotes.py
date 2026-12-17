@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Collection
 from fractions import Fraction
 from typing import Final
 
@@ -180,14 +181,14 @@ def is_number(value: str) -> bool:
     return True
 
 
-def record_mentions(quote: str, text: str, name: str) -> bool:
-    """The sentence or table row that holds the quote names ``name`` (a line item)."""
+def _records(text: str) -> list[tuple[str, bool]]:
+    """Sentences and table rows of ``text``; the flag marks a table row."""
     paragraph: list[str] = []
-    records: list[str] = []
+    records: list[tuple[str, bool]] = []
 
     def flush() -> None:
         if paragraph:
-            records.extend(_RECORD_SPLIT.split(" ".join(paragraph)))
+            records.extend((r, False) for r in _RECORD_SPLIT.split(" ".join(paragraph)))
             paragraph.clear()
 
     for line in text.split("\n"):
@@ -195,13 +196,61 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
         if stripped.startswith("|") or not stripped:
             flush()
             if stripped:
-                records.append(stripped)
+                records.append((stripped, True))
         else:
             paragraph.append(stripped)
     flush()
+    return records
+
+
+def record_mentions(quote: str, text: str, name: str) -> bool:
+    """The sentence or table row that holds the quote names ``name`` (a line item)."""
     needle = normalise_text(quote)
     wanted = normalise_text(name).casefold()
     return any(
         _bounded(needle, normalise_text(r)) and _bounded(wanted, normalise_text(r).casefold())
-        for r in records
+        for r, _ in _records(text)
     )
+
+
+_TABLE_MARKUP = re.compile(r"\||</?(?:table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
+
+
+def _names_identifier(text: str, ident: str) -> bool:
+    """``ident`` occurs in ``text`` as a whole tag: not inside a longer tag (``X-PSV-101``)."""
+    wanted = ident.casefold()
+    if not wanted:
+        return False
+    start = text.find(wanted)
+    while start != -1:
+        end = start + len(wanted)
+        before = text[start - 1] if start else " "
+        before2 = text[start - 2] if start > 1 else " "
+        after = text[end] if end < len(text) else " "
+        after2 = text[end + 1] if end + 1 < len(text) else " "
+        glued_before = before.isalnum() or before == "_" or (before in "-./" and before2.isalnum())
+        glued_after = after.isalnum() or after == "_" or (after in "-./" and after2.isalnum())
+        if not glued_before and not glued_after:
+            return True
+        start = text.find(wanted, start + 1)
+    return False
+
+
+def scope_mentions_only(
+    quote: str, text: str, name: str, others: Collection[str], heading: str | None = None
+) -> bool:
+    """Heading-scoped evidence: the quote is plain text in a scope, the chunk plus its section
+    heading, that names ``name`` as a whole tag and none of ``others``.
+
+    A scope that names any other line item, or that contains table markup of any kind (a row
+    split across chunks loses its tag and pipes), never attributes its text to ``name``.
+    """
+    if _TABLE_MARKUP.search(text):
+        return False
+    scope = normalise_text(f"{heading or ''}\n{text}").casefold()
+    if not _names_identifier(scope, normalise_text(name)):
+        return False
+    if any(_names_identifier(scope, normalise_text(o)) for o in others):
+        return False
+    needle = normalise_text(quote)
+    return any(_bounded(needle, normalise_text(r)) for r, _ in _records(text))

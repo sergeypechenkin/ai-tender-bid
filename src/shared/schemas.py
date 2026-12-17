@@ -50,6 +50,18 @@ STATUS_COLOURS: Final[dict[Status, str]] = {
 }
 
 
+class RejectionReason(StrEnum):
+    """Why a proposed finding was dropped. Codes only: the rejected text is never kept."""
+
+    SOURCE_UNKNOWN = "source_unknown"  # cited excerpt does not exist or has no location
+    QUOTE_NOT_IN_SOURCE = "quote_not_in_source"
+    ITEM_NOT_NAMED = "item_not_named"  # evidence does not name (or is not scoped to) the line item
+    VALUE_NOT_IN_QUOTE = "value_not_in_quote"
+    UNIT_MISMATCH = "unit_mismatch"  # the number is quoted but not with the expected unit
+    TYPE_MISMATCH = "type_mismatch"  # for example a Yes/No answer that contradicts its quote
+    MARKER_NOT_IN_QUOTE = "marker_not_in_quote"  # vta/vtc without marker wording
+
+
 class FileRole(StrEnum):
     SOURCE = "source"
     TEMPLATE_TO_FILL = "template_to_fill"
@@ -207,6 +219,9 @@ class FieldValue(ContractModel):
     - ``conflict``: at least two ``candidates``, each with its own source.
     - ``vta``/``vtc``/``not_specified``/``manufacturer_decision``: no source required; never
       invented.
+
+    ``rejected_reasons`` lists a reason code for every proposed finding dropped by verification,
+    whatever the final status.
     """
 
     field_id: str
@@ -224,6 +239,7 @@ class FieldValue(ContractModel):
     profile_reference: str | None = None
     candidates: list[Candidate] = Field(default_factory=list)
     notes: str | None = None
+    rejected_reasons: list[RejectionReason] = Field(default_factory=list)  # one per dropped finding
 
     @model_validator(mode="after")
     def _check_provenance(self) -> FieldValue:
@@ -249,6 +265,12 @@ class FieldValue(ContractModel):
         if status is not Status.CONFLICT and self.candidates:
             raise ValueError("candidates are only valid for conflict")
         return self
+
+    def rejection_issue(self) -> str | None:
+        """Reason codes (never text) of the findings dropped for this value."""
+        if not self.rejected_reasons:
+            return None
+        return "Dropped finding(s): " + ", ".join(self.rejected_reasons)
 
 
 # --- Tender summary --------------------------------------------------------------------------
@@ -354,6 +376,9 @@ class Job(ContractModel):
     token_usage: list[TokenUsage] = Field(default_factory=list)
     cost_estimate: float | None = Field(default=None, ge=0)
     errors: list[JobError] = Field(default_factory=list)
+    # Findings that do not fail the Job, for example passages excluded after a content-filter
+    # rejection (code `passage_excluded`). Never document text.
+    issues: list[PreparationIssue] = Field(default_factory=list)
 
 
 class JobMessage(ContractModel):
