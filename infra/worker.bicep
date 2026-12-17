@@ -15,6 +15,8 @@ param classifierDeployment string = loadJsonContent('model-deployments.json').cl
 param reasoningDeployment string = loadJsonContent('model-deployments.json').reasoning.name
 @description('Name of the existing embeddings deployment.')
 param embeddingsDeployment string = loadJsonContent('model-deployments.json').embeddings.name
+@description('NCRONTAB schedule of the worker catalog refresh (TRA_CATALOG_REFRESH_SCHEDULE).')
+param catalogRefreshSchedule string = '0 */30 * * * *'
 
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 var tags = {
@@ -80,6 +82,7 @@ module worker 'modules/worker/main.bicep' = {
     classifierDeployment: classifierDeployment
     reasoningDeployment: reasoningDeployment
     embeddingsDeployment: embeddingsDeployment
+    catalogRefreshSchedule: catalogRefreshSchedule
   }
 }
 

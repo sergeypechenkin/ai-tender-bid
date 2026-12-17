@@ -271,6 +271,9 @@ def test_packaged_app_indexes_actual_bindings_without_network(
             "import json; from pathlib import Path; "
             "import function_app; import src.functions.worker; "
             "import src.functions.processing, src.functions.processing_backends; "
+            "import src.functions.catalog_refresh; "
+            "from src.suggestions.catalog import run_catalog_ingestion; "
+            "from src.ingestion.extract import DocumentIntelligenceLayout; "
             "from src.commercial.model import load_prompt; "
             "from src.extraction.fields import load_prompt as field_prompt; "
             "[load_prompt(n) for n in ('tender_extraction', 'tender_risks', 'form_answering')]; "
@@ -309,7 +312,12 @@ def test_packaged_app_indexes_actual_bindings_without_network(
         "processing_complete_activity",
         "processing_failure_activity",
         "package_cleanup",
+        "catalog_refresh",
     }
+    refresh_bindings = indexed["catalog_refresh"]["bindings"]
+    refresh_timer = next(b for b in refresh_bindings if b["type"] == "timerTrigger")
+    assert refresh_timer["schedule"] == "0 */30 * * * *"
+    assert refresh_timer["runOnStartup"] is False
     cleanup_bindings = indexed["package_cleanup"]["bindings"]
     timer = next(binding for binding in cleanup_bindings if binding["type"] == "timerTrigger")
     assert timer["schedule"] == "0 */15 * * * *"

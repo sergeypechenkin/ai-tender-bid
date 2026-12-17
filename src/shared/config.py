@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # `retention_until` with this value, and a larger one lets Cosmos TTL expire packages first.
     # NCRONTAB (six fields). The cleanup also processes manual deletion requests, so it runs often.
     cleanup_schedule: str = "0 */15 * * * *"
+    # NCRONTAB. A catalog upload becomes searchable at the next refresh, so this is also the
+    # longest wait for an admin; lower it (and restart the app) to force a refresh sooner.
+    catalog_refresh_schedule: str = "0 */30 * * * *"
 
     # User-assigned managed identity client id; None lets DefaultAzureCredential choose.
     managed_identity_client_id: str | None = None

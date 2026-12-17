@@ -323,6 +323,15 @@ async def package_cleanup(timer: func.TimerRequest, client: OrchestrationHistory
         raise RuntimeError("Some packages could not be deleted yet")
 
 
+@app.timer_trigger(
+    arg_name="timer", schedule=settings.catalog_refresh_schedule, run_on_startup=False
+)
+async def catalog_refresh(timer: func.TimerRequest) -> None:
+    from src.functions.catalog_refresh import refresh_catalog
+
+    await refresh_catalog(settings)
+
+
 @app.orchestration_trigger(context_name="context")
 def infra_hello_orchestrator(
     context: OrchestrationContext,

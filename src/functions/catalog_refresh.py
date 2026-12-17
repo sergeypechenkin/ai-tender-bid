@@ -1,0 +1,181 @@
+"""Scheduled catalog refresh (SUG-03): runs the catalog ingestion from the worker timer.
+
+The ingestion itself (``src/suggestions/catalog.py``) already skips unchanged files without a
+Document Intelligence or embedding call and mirrors the ``catalog`` container. This module only
+adds what a schedule needs: never two refreshes at once, even when the worker scales out. A blob
+lease on a small marker blob serialises runs; a refresh that finds the lease held is skipped (the
+next tick retries). The lease is short and renewed while the ingestion runs, so a crashed instance
+frees the lock within a minute, and an ingestion that loses the lease is cancelled rather than
+left racing a newer run. Logging carries counts, durations, ``error_code`` and ``http_status``
+only, never file names or content.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from typing import Any, Protocol
+
+from azure.core.exceptions import HttpResponseError, ResourceExistsError
+
+from src.shared import clients
+from src.shared.config import Settings
+from src.shared.safe_logging import get_logger
+from src.suggestions.catalog import CatalogResult, run_catalog_ingestion
+
+LOCK_BLOB = "locks/catalog-refresh"
+LEASE_SECONDS = 60
+RENEW_SECONDS = 20
+
+log = get_logger("tra.functions.catalog_refresh")
+
+
+class LeaseLost(RuntimeError):
+    """The refresh lock could no longer be held; the ingestion was cancelled."""
+
+
+class Lease(Protocol):
+    async def renew(self) -> None: ...
+
+    async def release(self) -> None: ...
+
+
+class RefreshLock(Protocol):
+    async def acquire(self) -> Lease | None:
+        """Return the held lease, or ``None`` when another refresh holds it."""
+        ...
+
+
+class BlobRefreshLock:
+    """Lease on a marker blob in an existing container the worker can already write."""
+
+    def __init__(self, container: Any, blob_name: str = LOCK_BLOB) -> None:
+        self._container = container
+        self._blob_name = blob_name
+
+    async def acquire(self) -> Lease | None:
+        blob = self._container.get_blob_client(self._blob_name)
+        if not await blob.exists():
+            try:
+                await blob.upload_blob(b"", overwrite=False)
+            except ResourceExistsError:
+                pass
+        try:
+            lease: Lease = await blob.acquire_lease(lease_duration=LEASE_SECONDS)
+        except HttpResponseError as exc:
+            if exc.status_code == 409:
+                return None
+            raise
+        return lease
+
+
+def _http_status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def _error_code(exc: BaseException) -> str | None:
+    code = getattr(exc, "error_code", None)
+    return code if isinstance(code, str) else None
+
+
+async def _keep_alive(lease: Lease, renew_seconds: float, lease_seconds: float) -> None:
+    """Renew until cancelled; return only once the lease can no longer be assumed held."""
+    last_renewed = time.monotonic()
+    while True:
+        await asyncio.sleep(renew_seconds)
+        try:
+            await lease.renew()
+        except Exception as exc:  # noqa: BLE001 - classified below, never logged with its text
+            log.warning(
+                "catalog.lease_renew_failed",
+                error_type=type(exc).__name__,
+                http_status=_http_status(exc),
+                error_code=_error_code(exc),
+            )
+            lost = _http_status(exc) in (409, 412)
+            if lost or time.monotonic() - last_renewed + renew_seconds >= lease_seconds:
+                return
+        else:
+            last_renewed = time.monotonic()
+
+
+async def _run_while_held(
+    lease: Lease,
+    ingest: Callable[[], Awaitable[CatalogResult]],
+    renew_seconds: float,
+    lease_seconds: float,
+) -> CatalogResult:
+    ingestion = asyncio.ensure_future(ingest())
+    keeper = asyncio.ensure_future(_keep_alive(lease, renew_seconds, lease_seconds))
+    try:
+        await asyncio.wait({ingestion, keeper}, return_when=asyncio.FIRST_COMPLETED)
+        if not ingestion.done():
+            raise LeaseLost("Catalog refresh lock was lost")
+        return ingestion.result()
+    finally:
+        for task in (ingestion, keeper):
+            task.cancel()
+        await asyncio.gather(ingestion, keeper, return_exceptions=True)
+
+
+def _log_result(result: CatalogResult) -> None:
+    for step, count in (
+        ("sources", result.sources),
+        ("ingested", result.ingested),
+        ("unchanged", result.unchanged),
+        ("incomplete", result.incomplete),
+        ("chunks_indexed", result.chunks_indexed),
+        ("chunks_deleted", result.chunks_deleted),
+    ):
+        log.info("catalog.refresh_counts", step=step, count=count)
+    for code, count in sorted(Counter(issue.code for issue in result.issues).items()):
+        log.warning("catalog.refresh_issues", error_code=code, count=count)
+
+
+async def run_refresh(
+    lock: RefreshLock,
+    ingest: Callable[[], Awaitable[CatalogResult]],
+    *,
+    renew_seconds: float = RENEW_SECONDS,
+    lease_seconds: float = LEASE_SECONDS,
+) -> CatalogResult | None:
+    """Run one ingestion while holding the lock; ``None`` when another refresh holds it.
+
+    A failed ingestion is logged and re-raised so the invocation is visible as failed; the next
+    tick retries. A failed lease release never changes the outcome (the lease expires itself).
+    """
+    started = time.monotonic()
+    lease = await lock.acquire()
+    if lease is None:
+        log.info("catalog.refresh_skipped", status="lock_held")
+        return None
+    try:
+        result = await _run_while_held(lease, ingest, renew_seconds, lease_seconds)
+    except Exception as exc:
+        log.error(
+            "catalog.refresh_failed",
+            error_type=type(exc).__name__,
+            http_status=_http_status(exc),
+            error_code=_error_code(exc),
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
+        raise
+    finally:
+        try:
+            await lease.release()
+        except Exception as exc:  # noqa: BLE001 - the finite lease expires on its own
+            log.warning("catalog.lease_release_failed", error_type=type(exc).__name__)
+    _log_result(result)
+    log.info("catalog.refresh_finished", duration_ms=int((time.monotonic() - started) * 1000))
+    return result
+
+
+async def refresh_catalog(settings: Settings) -> CatalogResult | None:
+    """Timer entry point: managed-identity lock, then the SUG-01 ingestion."""
+    credential = clients.get_credential(settings)
+    async with credential, clients.blob_service_client(settings, credential) as blob_service:
+        lock = BlobRefreshLock(blob_service.get_container_client(settings.outputs_container))
+        return await run_refresh(lock, lambda: run_catalog_ingestion(settings))

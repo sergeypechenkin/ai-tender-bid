@@ -27,6 +27,9 @@ param dnsLinkedVirtualNetworks array = []
 @description('Log retention and data retention in days.')
 param retentionDays int = 30
 
+@description('NCRONTAB schedule of the worker catalog refresh (TRA_CATALOG_REFRESH_SCHEDULE).')
+param catalogRefreshSchedule string = '0 */30 * * * *'
+
 @description('Key Vault soft-delete retention (7-90 days), fixed at vault creation. An existing vault keeps its original value, so redeploying it with a different value fails; the current dev vault was created with 30.')
 @minValue(7)
 @maxValue(90)
@@ -175,6 +178,7 @@ module worker 'modules/worker/main.bicep' = {
     reasoningDeployment: reasoningDeployment.name
     embeddingsDeployment: embeddingDeployment.name
     retentionDays: retentionDays
+    catalogRefreshSchedule: catalogRefreshSchedule
     workerEgressSubnetId: corePrivate ? network!.outputs.workerEgressSubnetId : ''
     privateEndpointSubnetId: corePrivate ? network!.outputs.privateEndpointSubnetId : ''
     privateDnsZoneIds: corePrivate ? network!.outputs.backendPrivateDnsZoneIds : {}

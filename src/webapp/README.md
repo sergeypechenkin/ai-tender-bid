@@ -68,11 +68,13 @@ be left behind; it is inert (its message is skipped for a missing package) and C
 ## Known prerequisites not met by merged infra
 - The grants above need a reviewed deployment before these endpoints work in an environment.
 - Entra app registration, security group and `Catalog.Admin` app role are not defined in infra.
-- Preparation worker deployment and trigger acceptance remain unverified; catalog re-indexing
-  exists as a background run (`python -m src.suggestions.catalog`, see `docs/ingestion.md`) but
-  has no trigger or deployed worker yet.
-- Catalog re-indexing has no trigger, so catalog uploads and removals reach `catalog-chunks` only
-  when the background run is started by hand.
+- Preparation worker deployment and trigger acceptance remain unverified; the `catalog_refresh`
+  timer function in the worker re-indexes the catalog on a schedule (`docs/ingestion.md`), but it
+  has not run in a deployed worker yet.
+- A catalog upload becomes searchable only after the next scheduled refresh (default every 30
+  minutes, `TRA_CATALOG_REFRESH_SCHEDULE`); the Catalog page does not show indexing progress. To
+  force one sooner, lower the schedule setting (see the
+  [runbook](../../docs/runbook.md#6-catalog-refresh-scheduled-sug-03-web-02-admin-operations-planned)).
 
 ## Known limitations (WEB-03)
 - **Pipeline implemented, not deployed.** The Durable pipeline (ORC-01, #37) writes outputs and
