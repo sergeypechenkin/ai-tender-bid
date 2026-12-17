@@ -34,7 +34,7 @@ from typing import Final, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.commercial.model import StructuredModel
-from src.commercial.summary import build_tender_summary
+from src.commercial.summary import SummaryIssue, build_tender_summary
 from src.extraction.fields import (
     FieldExtractor,
     FieldGroup,
@@ -156,6 +156,7 @@ class SuggestionArtifact(StepUsage):
 class SummaryArtifact(StepUsage):
     summary: TenderSummary
     drafts: list[DraftDeviation]
+    notes: list[str] = Field(default_factory=list)  # discarded or missing model results
 
 
 class AnswerArtifact(StepUsage):
@@ -306,6 +307,26 @@ async def _require[M: BaseModel](store: ProcessingStore, path: str, model: type[
 
 async def _write(store: ProcessingStore, path: str, model: BaseModel) -> None:
     await store.write(path, model.model_dump_json().encode())
+
+
+def _issue_note(issue: SummaryIssue) -> str:
+    """Fixed wording for what the summary dropped; it never repeats document or model text."""
+    if issue.code == "item_unverified":
+        return (
+            f"Tender summary: {issue.count} proposed item(s) or risk(s) could not be verified "
+            "against the source text and were discarded."
+        )
+    if issue.code == "extraction_missing":
+        return (
+            "Tender summary: a source file's extracted text was missing, "
+            "so its VTA/VTC markers were not scanned."
+        )
+    if issue.code == "extraction_invalid":
+        return (
+            "Tender summary: a source file's extracted text was invalid, "
+            "so its VTA/VTC markers were not scanned."
+        )
+    return f"Tender summary: {issue.count} issue(s) while analysing the package."
 
 
 def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
@@ -601,6 +622,7 @@ async def summarise(
         artifact = SummaryArtifact(
             summary=analysis.summary,
             drafts=analysis.drafts,
+            notes=[_issue_note(i) for i in analysis.issues],
             usage=_labelled(analysis.token_usage, "tender_summary"),
             seconds=time.monotonic() - started,
         )
@@ -763,7 +785,7 @@ async def write_report(
         summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
-        notes: list[str] = []
+        notes: list[str] = list(summary.notes)
         for number, file in enumerate(
             sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1
         ):
@@ -865,6 +887,12 @@ async def fail_processing(
     if error not in job.errors:
         job.errors.append(error)
     job.status = JobStatus.FAILED
-    _sync(job, await _records(backend.outputs, message.package_id), settings)
+    try:
+        _sync(job, await _records(backend.outputs, message.package_id), settings)
+    except Exception as exc:
+        # Usage so far is unknown, not zero: recording the failure must not depend on Blob reads.
+        log.warning(
+            "processing.records_unreadable", job_id=message.job_id, error_type=type(exc).__name__
+        )
     await backend.save_job(job)
     log.error("processing.failed", package_id=message.package_id, job_id=message.job_id, step=known)

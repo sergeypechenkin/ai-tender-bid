@@ -176,9 +176,9 @@ def preparation_orchestration(context: OrchestrationContext) -> Generator[object
 
 
 def _retry() -> object:
-    options = df.RetryOptions(first_retry_interval_in_milliseconds=5000, max_number_of_attempts=3)
-    options.backoff_coefficient = 2
-    return options
+    # The Durable SDK serialises only the first interval and the attempt count, so retries use a
+    # fixed 5 s interval; a ackoff_coefficient would be ignored.
+    return df.RetryOptions(first_retry_interval_in_milliseconds=5000, max_number_of_attempts=3)
 
 
 def _is_id(value: object) -> bool:

@@ -208,16 +208,12 @@ def _field_values_section(
     return matching
 
 
-def _drafts_section(
-    doc: DocumentType, drafts: Sequence[DraftDeviation], notes: Sequence[str]
-) -> None:
+def _drafts_section(doc: DocumentType, drafts: Sequence[DraftDeviation]) -> None:
     doc.add_heading("Draft deviations and clarifications", level=2)
     doc.add_paragraph(
         "Drafts only: each needs a decision by the Manufacturer. Those that fit a row of a "
         "form are also placed there; the rest are listed only here."
     )
-    for note in notes:
-        doc.add_paragraph(note)
     if not drafts:
         doc.add_paragraph(NONE_FOUND)
         return
@@ -263,6 +259,15 @@ def build_summary_report(
         "deviations on behalf of the Manufacturer."
     )
 
+    if notes:
+        doc.add_heading("Completeness notes", level=1)
+        doc.add_paragraph(
+            "The lists below may be incomplete: items that could not be verified or processed "
+            "are not shown, so an empty list does not mean nothing was proposed or found."
+        )
+        for note in notes:
+            doc.add_paragraph(note, style="List Bullet")
+
     doc.add_heading("Key terms", level=1)
     _items_section(doc, "Key dates", summary.key_dates)
     singles = [
@@ -288,7 +293,7 @@ def build_summary_report(
         labels,
     )
 
-    _drafts_section(doc, drafts, notes)
+    _drafts_section(doc, drafts)
     _conflicts_section(doc, summary, field_values, labels)
     _risks_section(doc, summary.risks)
 

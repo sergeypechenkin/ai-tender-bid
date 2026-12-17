@@ -1098,3 +1098,36 @@ async def test_fabricated_values_are_never_extracted() -> None:
     assert outcome.rejected_findings > 0
     assert not [v for v in outcome.values if v.status is Status.EXTRACTED]
     assert all(v.value is None for v in outcome.values if v.status is Status.NOT_SPECIFIED)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("X-1", "X-1"),
+        ("Quote!A1:D1:X-1", "X-1"),
+        ("'Item sheet'!B2:F2:PSV 1", "PSV 1"),
+        ("Quote!A1:D1", "Quote!A1:D1"),
+    ],
+)
+def test_source_identifier_strips_only_the_table_qualifier(key: str, expected: str) -> None:
+    from src.extraction.fields import source_identifier
+
+    assert source_identifier(key) == expected
+
+
+def test_a_table_qualified_item_is_verified_by_its_source_identifier() -> None:
+    chunk = ContextChunk("C1", "fa", "| V1 | 12.5 barg |", locator="table 1")
+    field_def = FieldDef(
+        field_id="p",
+        label="Pressure",
+        location="S!B1",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+        per_line_item=True,
+    )
+    found = [finding("C1", "| V1 | 12.5 barg |", "12.5", unit="barg")]
+    value, rejected = decide(field_def, ("p", "Quote!A1:D1:V1"), found, {"C1": chunk}, FILES)
+    assert (value.status, value.value, rejected) == (Status.EXTRACTED, "12.5", 0)
+    assert value.line_item_key == "Quote!A1:D1:V1"  # slot identity keeps the qualifier
+    other, rejected = decide(field_def, ("p", "Quote!A1:D1:V2"), found, {"C1": chunk}, FILES)
+    assert other.status is Status.NOT_SPECIFIED and rejected == 1

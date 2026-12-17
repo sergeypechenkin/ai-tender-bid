@@ -51,6 +51,7 @@ from src.shared.schemas import (
     PackageFile,
     PreparedPackage,
     Status,
+    TokenUsage,
 )
 from src.suggestions.suggest import CatalogRetriever
 from tests.extraction_harness import (
@@ -111,6 +112,7 @@ class FakeStructured:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.bad_risk = False
 
     async def generate(
         self, *, system: str, user: str, schema_name: str, schema: dict[str, Any]
@@ -119,7 +121,21 @@ class FakeStructured:
         if schema_name == "GroupExtraction":
             return ModelResponse('{"items": []}', 5, 2)
         if schema_name == "RiskExtraction":
-            return ModelResponse('{"risks": []}', 5, 2)
+            risks = []
+            if self.bad_risk:  # quote is in no passage, so code must discard it
+                risks = [
+                    {
+                        "title": "Invented risk",
+                        "description": "x",
+                        "severity": "high",
+                        "clause_reference": None,
+                        "commitment": False,
+                        "passage_id": "P1",
+                        "quote": "this sentence is not in the tender",
+                        "draft": None,
+                    }
+                ]
+            return ModelResponse(json.dumps({"risks": risks}), 5, 2)
         assert schema_name == "Proposals"
         fields = json.loads(user)["fields"]
         proposals = [
@@ -954,3 +970,39 @@ async def test_cost_and_token_usage_match_the_recorded_calls(world_run: Callable
     )
     assert world.job.cost_estimate == pytest.approx(expected_cost, abs=1e-5)
     assert step_path(PACKAGE_ID, "writing") in world.outputs.blobs
+
+
+async def test_discarded_risks_are_reported_so_the_report_never_implies_none_were_proposed(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    world.structured_model.bad_risk = True
+    await world_run(world)
+    artifact = SummaryArtifact.model_validate_json(world.outputs.blobs[summary_path(PACKAGE_ID)])
+    assert artifact.summary.risks == []
+    assert any("could not be verified" in note for note in artifact.notes)
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    text = " ".join(p.text for p in report.paragraphs)
+    assert "Completeness notes" in text and "were discarded" in text
+    assert "Invented risk" not in text
+
+
+async def test_failing_a_job_does_not_depend_on_reading_outputs(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    known = TokenUsage(deployment="reasoning", input_tokens=7, output_tokens=1)
+    world.jobs[JOB_ID].token_usage = [known]
+
+    async def unreadable(path: str) -> bytes | None:
+        raise RuntimeError("outputs container denies reads")
+
+    world.outputs.read = unreadable  # type: ignore[method-assign]
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["processing_failure_activity"](
+        {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "summary"}
+    )
+    assert world.job.status is JobStatus.FAILED and world.job.errors[0].step == "summary"
+    assert world.job.token_usage == [known]  # unknown usage is kept, not reset to zero

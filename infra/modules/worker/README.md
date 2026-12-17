@@ -349,7 +349,7 @@ activities. Functions own every Job transition after the API's creation.
 
 Each step ends in `processing_record_activity` (the only fan-in writer of the Job), and
 `processing_complete_activity` marks the Job `succeeded`. Any exception after the Durable retries
-(3 attempts, 5 s first interval, backoff coefficient 2) reaches `processing_failure_activity`, which
+(3 attempts at a fixed 5 s interval: the Python SDK does not serialise a backoff coefficient) reaches `processing_failure_activity`, which
 marks the Job `failed` with a readable step-level message (never content).
 
 **Outputs** are written under the layout the download API already serves,
@@ -417,6 +417,19 @@ that fit no form row, and notes about the filled forms are listed in the summary
   stored is repeated and only the repeat is counted. When a step fails after some of its parallel
   activities stored results, the failed Job shows only recorded steps' usage; the retry's recorded
   step includes the stored results. This is not a billing ledger.
+- **Fixed-interval retries.** Retries use a fixed 5 s interval, not exponential backoff; the Durable
+  Python SDK serialises only the first interval and the attempt count. This also applies to the
+  preparation orchestrator's `RetryOptions`.
+- **Multi-table XLSX.** Fields are asked for every line item of every table (a cross product), so a
+  template with several line-item tables spends model calls on combinations that do not exist; their
+  answers are reported as unwritable in `Sources & Issues`. Items repeated across tables are
+  table-qualified (`Sheet!A1:D1:X-1`); extraction verifies the source identifier (`X-1`) while the
+  slot keeps the qualified key.
+- **Template-parsing timing.** `template_parsing` is recorded only on the Job (not as a step
+  record), so a later activity that reads a stale Cosmos snapshot could overwrite it; the final
+  completeness check would then fail the run, which a retry recovers.
+- **Prompt provenance labels.** Token usage names the prompt as `tender_summary:<version>` for both
+  summary prompts (`tender_extraction`, `tender_risks`), which are merged per version.
 - **Search query visibility.** Indexed chunks become searchable near-real-time; the pipeline does
   not wait for or verify visibility before the summary and extraction retrieve (a bounded
   readiness barrier is not implemented). A step that retrieved too little is not detected.
