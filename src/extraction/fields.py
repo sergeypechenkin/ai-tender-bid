@@ -500,7 +500,11 @@ def _names_item(chunk: ContextChunk, quote: str, key: FieldKey, peers: Collectio
     if folded.count(name.casefold()) != 1:
         return False  # unknown schema, or the same tag used by several items
     others = [p for p in peers if p.casefold() != name.casefold()]
-    return scope_mentions_only(quote, chunk.content, name, others, chunk.section)
+    # A section heading counts only for sources that carry it from extraction (DOCX, XLSX). On
+    # paginated text it is inferred while chunking, where a split table row can lose its tag
+    # and pipes yet still inherit the heading, so there only the chunk's own text can name it.
+    heading = chunk.section if chunk.page is None else None
+    return scope_mentions_only(quote, chunk.content, name, others, heading)
 
 
 def _verify(

@@ -789,7 +789,12 @@ def _fluid(
     peers: tuple[str, ...] = PEERS,
     section: str | None = None,
 ) -> tuple[FieldValue, int]:
-    chunks = {"C1": ContextChunk("C1", "fb", text, page=1, section=section)}
+    chunk = (
+        ContextChunk("C1", "fb", text, locator="paragraph 5", section=section)
+        if section
+        else ContextChunk("C1", "fb", text, page=1)
+    )
+    chunks = {"C1": chunk}
     found = [finding("C1", quote, "Saturated steam")]
     return decide(ITEM_FLUID, ("fluid", key_item), found, chunks, FILES, peers)
 
@@ -886,6 +891,14 @@ def test_a_section_heading_that_names_only_the_item_scopes_its_text() -> None:
     assert wrong.status is Status.NOT_SPECIFIED
     plain, _ = _fluid("V1", text, section="General data")
     assert plain.status is Status.NOT_SPECIFIED
+    # On paginated text the heading is inferred while chunking (a split table row can keep it
+    # but lose its tag), so only the chunk's own text can name the item there.
+    paged = {
+        "C1": ContextChunk("C1", "fb", "Fluid: Water", page=2, section="Datasheet addendum for V1")
+    }
+    found = [finding("C1", "Fluid: Water", "Water")]
+    fragment, rejected = decide(ITEM_FLUID, ("fluid", "V1"), found, paged, FILES, PEERS)
+    assert fragment.status is Status.NOT_SPECIFIED and rejected == 1
 
 
 def test_groups_know_every_line_item_with_its_source_identifier() -> None:
