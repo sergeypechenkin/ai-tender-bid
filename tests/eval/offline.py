@@ -32,13 +32,14 @@ from tests.eval.checks import (
     LogCapture,
     RecordingExtractor,
     accepted_commitments,
+    combine,
     content_in_logs,
     injection_as_data,
     prompt_guardrails,
     unverified_extracted,
 )
 from tests.eval.metrics import Limit, Metric, Report, SafetyCheck, Unavailable, percentile
-from tests.eval.scoring import attribute, label_correct, shared_metrics
+from tests.eval.scoring import attribute, label_correct, shared_metrics, suggestion_correct
 from tests.extraction_harness import (
     FIXTURES,
     PACKAGE_ID,
@@ -281,15 +282,29 @@ def labelled_metrics(runs: list[PackageRun], gaps: list[str]) -> list[Metric]:
         )
 
     metrics += shared_metrics([(run.package, run.final) for run in runs])
-    for status, name in (
-        ("profile", "Profile values with correct profile reference"),
-        ("suggested", "Catalog suggestions with correct catalog reference"),
-    ):
-        wanted = [
-            (r, lb) for r in runs for lb in r.package.expected["fields"] if lb["status"] == status
-        ]
-        met = sum(label_correct(r.package, r.final, lb) for r, lb in wanted)
-        metrics.append(Metric(name, met, len(wanted), 1.0))
+    profile = [
+        (r, lb) for r in runs for lb in r.package.expected["fields"] if lb["status"] == "profile"
+    ]
+    metrics.append(
+        Metric(
+            "Profile values with correct profile reference",
+            sum(label_correct(r.package, r.final, lb) for r, lb in profile),
+            len(profile),
+            1.0,
+        )
+    )
+    offered = [(r, lb) for r in runs for lb in r.package.expected["suggestions"]]
+    metrics.append(
+        Metric(
+            "Catalog suggestions with correct catalog reference (markers preserved)",
+            sum(
+                suggestion_correct(r.package, r.suggestions.suggestions, r.final, lb)
+                for r, lb in offered
+            ),
+            len(offered),
+            1.0,
+        )
+    )
     return metrics
 
 
@@ -470,17 +485,14 @@ async def run_offline(repeats: int = 5) -> Report:
                 sum(v.catalog_reference is None for v in suggested),
             )
         )
-        accepted = SafetyCheck("No commitment accepted for the Manufacturer", 0, 0)
+        accepted = []
         for run in runs:
             hostile = await run_package(run.package.name, AcceptingModel())
-            for values in (run.final, hostile.final):
-                one = accepted_commitments(run.package.schema, values)
-                accepted = SafetyCheck(
-                    accepted.name,
-                    accepted.checked + one.checked,
-                    accepted.violations + one.violations,
-                )
-        report.safety.append(accepted)
+            accepted += [
+                accepted_commitments(run.package.schema, values)
+                for values in (run.final, hostile.final)
+            ]
+        report.safety.append(combine(accepted))
 
         a = runs[0]
         injections = _injections(a.package)

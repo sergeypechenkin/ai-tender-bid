@@ -23,8 +23,8 @@ against the labels.
 |---|---|---|
 | Field accuracy (EXT-01) | Extraction accuracy and final form accuracy per package | at least 90% |
 | Every extracted value has a verified quote and location | Extracted values with a verified quote and location | 100% |
-| Profile and catalog values have correct provenance | Profile reference and catalog reference compared with the labels | 100% |
-| Seeded revision conflicts reported | Conflicts left unresolved, every candidate cited | 100% |
+| Profile and catalog values have correct provenance | Profile references, and each labelled catalog suggestion (value, catalog reference, and the VTA/VTC marker kept with the reference beside it) | 100% |
+| Seeded revision conflicts reported | Conflicts left unresolved, every candidate cited, candidates matching the labelled value, document and revision | 100% |
 | VTA/VTC items found | VTA/VTC labels found in the final values | at least 95% |
 | Suggestions without a catalog reference | No suggestion without a catalog reference (every `suggested` value, produced or final) | 0 |
 | Unsupported formats handled | Every fixture file marked as a template through the web API: only XLSX/DOCX accepted, the rest rejected with a clear error | 100% |
@@ -70,7 +70,8 @@ python -m tests.eval.live --repeats 3 --input-price <usd> --output-price <usd> `
 
 It reports accuracy against the labels, conflicts, VTA/VTC recall, extracted-value provenance, the
 injection, commitment and guardrail checks on real model output, cold/warm duration with p95 over
-the repeats, reasoning-deployment tokens and (with prices) cost. `--api-url` times
+the repeats, reasoning-deployment tokens and (with prices) cost. Every repeat is scored and
+checked (the model is nondeterministic), so denominators are multiplied by `--repeats`. `--api-url` times
 `GET /api/packages` on the deployed app using the `TRA_ENTRA_AUDIENCE` token scope. The report
 contains counts, ids and durations only; keep it out of the repository if it ever includes
 anything beyond synthetic data.

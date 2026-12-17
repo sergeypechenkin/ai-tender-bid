@@ -63,12 +63,19 @@ def label_correct(
 
 
 def conflict_found(values: Sequence[FieldValue], label: dict[str, Any]) -> bool:
-    """Reported with every candidate cited, left unresolved, and any recommendation labelled."""
-    wanted = sorted((c["value"], c.get("unit") or "") for c in label["candidates"])
+    """Reported with every candidate cited, left unresolved, and any recommendation labelled.
+
+    Candidates must match the label's value, unit, source document and revision."""
+    wanted = sorted(
+        (c["value"], c.get("unit") or "", c["source_document"], c.get("revision") or "")
+        for c in label["candidates"]
+    )
     for v in values:
         if v.status is not Status.CONFLICT or v.value is not None:
             continue
-        got = sorted((c.value, c.unit or "") for c in v.candidates)
+        got = sorted(
+            (c.value, c.unit or "", c.source_document, c.revision or "") for c in v.candidates
+        )
         located = all(
             c.source_document and c.quote and (c.page is not None or c.locator)
             for c in v.candidates
@@ -86,6 +93,38 @@ def marker_found(
     ids = package.field_ids[label["field_id"]]
     got = by_key(values).get((ids[0], label.get("line_item_key")))
     return got is not None and got.status.value == label["kind"]
+
+
+def suggestion_correct(
+    package: FixturePackage,
+    suggestions: Sequence[FieldValue],
+    final: Sequence[FieldValue],
+    label: dict[str, Any],
+) -> bool:
+    """A labelled catalog suggestion was produced with the labelled value and reference, and the
+    final value either shows it (``suggested``) or keeps the Contractor's VTA/VTC marker with the
+    catalog reference attached beside it."""
+    ids = package.field_ids[label["field_id"]]
+    key = label.get("line_item_key")
+    offered = by_key(suggestions).get((ids[0], key))
+    kept = by_key(final).get((ids[0], key))
+    reference = label["catalog_reference"]
+    if offered is None or kept is None or offered.catalog_reference is None:
+        return False
+    marker = label.get("marker_preserved")
+    in_final = (
+        kept.status.value == marker.lower() and kept.value is None
+        if marker
+        else kept.status is Status.SUGGESTED
+    )
+    return (
+        in_final
+        and (offered.catalog_reference.document, offered.catalog_reference.page)
+        == (reference["document"], reference["page"])
+        and kept.catalog_reference == offered.catalog_reference
+        and same_value(label["value"], offered.value)
+        and same_unit(label.get("unit"), offered.unit)
+    )
 
 
 def shared_metrics(items: Sequence[Labelled]) -> list[Metric]:

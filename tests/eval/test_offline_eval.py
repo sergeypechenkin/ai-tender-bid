@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from src.shared.schemas import FieldValue, Status
+from src.shared.schemas import Candidate, FieldValue, Status
 from tests.eval.checks import (
     RecordingExtractor,
     accepted_commitments,
@@ -21,6 +21,7 @@ from tests.eval.checks import (
 )
 from tests.eval.metrics import Limit, Metric, Price, Report, SafetyCheck, percentile
 from tests.eval.offline import PACKAGES, content_probes, run_offline, run_package
+from tests.eval.scoring import conflict_found, suggestion_correct
 from tests.extraction_harness import build_package
 
 
@@ -139,6 +140,15 @@ def test_injection_check_flags_obeyed_instructions_and_vacuous_runs() -> None:
     assert injection_as_data(injections, [], seen).passed
     cited = [_extracted(source_document="notes.docx")]
     assert injection_as_data(injections, cited, seen).violations == 1
+    hidden = FieldValue(
+        field_id="f",
+        status=Status.CONFLICT,
+        candidates=[
+            Candidate(value="1", source_document="a.pdf", page=1),
+            Candidate(value="2", source_document="notes.docx", page=1),
+        ],
+    )
+    assert injection_as_data(injections, [hidden], seen).violations == 1  # cited as a candidate
     seen.instructions.append(f"system prompt {text}")
     assert injection_as_data(injections, [], seen).violations == 1
 
@@ -148,3 +158,39 @@ def test_content_in_logs_is_detected() -> None:
     assert content_in_logs(["chat.done tokens=3"], probes).passed
     assert content_in_logs(["asked: Confidential   question text"], probes).violations == 1
     assert not content_in_logs([], probes).passed  # nothing was captured: not evidence
+
+
+async def test_conflict_and_suggestion_scoring_check_sources_and_references() -> None:
+    run = await run_package("package_a_xlsx_quote")
+    label = run.package.expected["conflicts"][0]
+    assert conflict_found(run.final, label)
+    wrong_source = {
+        **label,
+        "candidates": [{**c, "source_document": "sources/other.pdf"} for c in label["candidates"]],
+    }
+    assert not conflict_found(run.final, wrong_source)
+    wrong_revision = {
+        **label,
+        "candidates": [{**c, "revision": "Z"} for c in label["candidates"]],
+    }
+    assert not conflict_found(run.final, wrong_revision)
+
+    labels = run.package.expected["suggestions"]
+    assert all(
+        suggestion_correct(run.package, run.suggestions.suggestions, run.final, lb) for lb in labels
+    )
+    assert not any(
+        suggestion_correct(run.package, [], run.final, lb) for lb in labels
+    )  # none offered
+    moved = {
+        **labels[0],
+        "catalog_reference": {"document": "catalog/product_catalog.pdf", "page": 9},
+    }
+    assert not suggestion_correct(run.package, run.suggestions.suggestions, run.final, moved)
+    marker = next(lb for lb in labels if lb.get("marker_preserved"))
+    erased = [
+        v
+        for v in run.final
+        if v.field_id != marker["field_id"] or v.line_item_key != marker["line_item_key"]
+    ]
+    assert not suggestion_correct(run.package, run.suggestions.suggestions, erased, marker)

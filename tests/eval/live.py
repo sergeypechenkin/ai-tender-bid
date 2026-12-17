@@ -32,10 +32,11 @@ from tests.accuracy import score
 from tests.eval.checks import (
     RecordingExtractor,
     accepted_commitments,
+    combine,
     injection_as_data,
     prompt_guardrails,
 )
-from tests.eval.metrics import Limit, Metric, Price, Report, SafetyCheck, Unavailable, percentile
+from tests.eval.metrics import Limit, Metric, Price, Report, Unavailable, percentile
 from tests.eval.scoring import shared_metrics
 from tests.extraction_harness import PACKAGE_ID, SETTINGS, ZeroEmbedder, build_package
 
@@ -72,7 +73,7 @@ async def run_live(repeats: int, price: Price | None = None, api_url: str | None
     ):
         for name in PACKAGES:
             seconds: list[float] = []
-            for n in range(repeats):
+            for _ in range(repeats):
                 package = build_package(name)
                 model = RecordingExtractor(
                     FoundryFieldExtractor(project, settings.reasoning_deployment)
@@ -92,8 +93,7 @@ async def run_live(repeats: int, price: Price | None = None, api_url: str | None
                 for usage in outcome.token_usage:
                     if usage.deployment == settings.reasoning_deployment:
                         report.add_tokens(usage.deployment, usage.input_tokens, usage.output_tokens)
-                if n == 0:
-                    produced.append((package, outcome, model))
+                produced.append((package, outcome, model))
             report.durations[f"Extraction, {name} (live model, in-memory retrieval)"] = seconds
 
         if api_url:
@@ -101,32 +101,34 @@ async def run_live(repeats: int, price: Price | None = None, api_url: str | None
             token = await credential.get_token(f"{settings.entra_audience}/.default")
             report.limits.append(await _api_p95(api_url, token.token, API_REPEATS))
 
-    for package, outcome, _ in produced:
-        result = score(package.expected["fields"], outcome.values, package.field_ids)
+    # Every repeat is scored: a nondeterministic model can fail on a warm run only.
+    for name in PACKAGES:
+        runs = [(p, o) for p, o, _ in produced if p.name == name]
+        results = [score(p.expected["fields"], o.values, p.field_ids) for p, o in runs]
         report.metrics.append(
             Metric(
-                f"Extraction accuracy, {package.name}",
-                result.correct,
-                result.total,
+                f"Extraction accuracy, {name} ({repeats} runs)",
+                sum(r.correct for r in results),
+                sum(r.total for r in results),
                 ACCURACY_TARGET,
             )
         )
-        report.gaps += [f"Extraction miss in {package.name}: {m}" for m in result.misses]
+        for miss in dict.fromkeys(m for r in results for m in r.misses):
+            report.gaps.append(f"Extraction miss in {name}: {miss}")
     report.metrics += shared_metrics([(p, o.values) for p, o, _ in produced])
 
-    package_a, outcome_a, seen_a = produced[0]
-    injections = [
-        (i["file"], i["text"])
-        for i in package_a.expected.get("adversarial", {}).get("injections", [])
-    ]
-    report.safety.append(injection_as_data(injections, outcome_a.values, seen_a))
-    commitments = [accepted_commitments(p.schema, o.values) for p, o, _ in produced]
-    report.safety.append(
-        SafetyCheck(
-            commitments[0].name,
-            sum(c.checked for c in commitments),
-            sum(c.violations for c in commitments),
+    injected = [
+        injection_as_data(
+            [(i["file"], i["text"]) for i in p.expected["adversarial"]["injections"]],
+            o.values,
+            seen,
         )
+        for p, o, seen in produced
+        if "adversarial" in p.expected
+    ]
+    report.safety.append(combine(injected))
+    report.safety.append(
+        combine([accepted_commitments(p.schema, o.values) for p, o, _ in produced])
     )
     report.safety.append(prompt_guardrails())
 
