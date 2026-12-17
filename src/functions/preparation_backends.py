@@ -134,7 +134,7 @@ class PreparationBackends:
                 {k: v for k, v in item.items() if k != "id" and not k.startswith("_")}
             )
             # Overlapping deliveries must never undo a terminal state or regress progress.
-            if stored.status in (JobStatus.SUCCEEDED, JobStatus.FAILED):
+            if stored.status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
                 return
             if job.status == JobStatus.RUNNING and job.progress_percent < stored.progress_percent:
                 return

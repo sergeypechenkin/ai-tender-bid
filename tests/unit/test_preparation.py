@@ -490,8 +490,40 @@ async def test_save_job_does_not_overwrite_terminal_or_regress_progress() -> Non
     stale = Job(job_id="j1", package_id="p1", status=JobStatus.RUNNING, progress_percent=30)
     replace = AsyncMock()
     await (await _job_backend("succeeded", 100, replace)).save_job(stale)
+    await (await _job_backend("failed", 30, replace)).save_job(stale)
+    await (await _job_backend("cancelled", 30, replace)).save_job(stale)
     await (await _job_backend("running", 90, replace)).save_job(stale)
     replace.assert_not_awaited()
+
+
+async def test_processing_outputs_delete_only_the_given_prefix() -> None:
+    from azure.core.exceptions import ResourceNotFoundError
+
+    from src.functions.processing_backends import ProcessingOutputs
+
+    class Blob:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class Container:
+        def __init__(self) -> None:
+            self.listed: list[str] = []
+            self.deleted: list[str] = []
+
+        async def list_blobs(self, name_starts_with: str) -> AsyncIterator[Blob]:
+            self.listed.append(name_starts_with)
+            for name in ("draft_answers/p1/a.docx", "draft_answers/p1/gone.docx"):
+                yield Blob(name)
+
+        async def delete_blob(self, name: str, delete_snapshots: str) -> None:
+            if name.endswith("gone.docx"):
+                raise ResourceNotFoundError("already deleted")
+            self.deleted.append(name)
+
+    container = Container()
+    await ProcessingOutputs(container).delete_prefix("draft_answers/p1/")  # type: ignore[arg-type]
+    assert container.listed == ["draft_answers/p1/"]
+    assert container.deleted == ["draft_answers/p1/a.docx"]  # a missing blob is not an error
 
 
 async def test_save_job_uses_etag_and_retries_on_conflict() -> None:

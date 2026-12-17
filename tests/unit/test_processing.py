@@ -15,6 +15,7 @@ import logging
 import runpy
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -152,6 +153,12 @@ class FakeStructured:
         return ModelResponse(json.dumps({"proposals": proposals}), 7, 3)
 
 
+class DeletableStore(FakeStore):
+    async def delete_prefix(self, prefix: str) -> None:
+        for path in [p for p in self.blobs if p.startswith(prefix)]:
+            del self.blobs[path]
+
+
 @dataclass
 class World:
     """Everything the activities reach: Cosmos documents, blobs, search and the models."""
@@ -160,7 +167,7 @@ class World:
     prepared: dict[str, bytes]
     answers: dict[FieldKey, Any]
     jobs: dict[str, Job] = field(default_factory=dict)
-    outputs: FakeStore = field(default_factory=FakeStore)
+    outputs: DeletableStore = field(default_factory=DeletableStore)
     index: OverlapIndex = field(default_factory=OverlapIndex)
     embedder: ZeroEmbedder = field(default_factory=ZeroEmbedder)
     catalog: EmptyCatalog = field(default_factory=EmptyCatalog)
@@ -195,7 +202,11 @@ class World:
         return self.jobs[message.job_id].model_copy(deep=True)
 
     async def save_job(self, job: Job) -> None:
-        if self.jobs[job.job_id].status in (JobStatus.SUCCEEDED, JobStatus.FAILED):
+        if self.jobs[job.job_id].status in (
+            JobStatus.SUCCEEDED,
+            JobStatus.FAILED,
+            JobStatus.CANCELLED,
+        ):
             return  # the real backend never undoes a terminal state
         self.jobs[job.job_id] = job.model_copy(deep=True)
 
@@ -230,7 +241,7 @@ def build_world(name: str, *, templates: bool = True) -> World:
     ids = {e["path"]: f"{'t' if e['role'] != 'source' else 's'}{n}" for n, e in enumerate(entries)}
     files: list[PackageFile] = []
     prepared: dict[str, bytes] = {}
-    world_outputs = FakeStore()
+    world_outputs = DeletableStore()
     for entry in entries:
         path = root / entry["path"]
         data = path.read_bytes()
@@ -332,13 +343,22 @@ class Run:
     failed: bool = False
 
 
+class Interrupted(Exception):
+    """The Functions host stopped; nothing after the interrupted activity ran."""
+
+
 async def run_job(
     functions: dict[str, Any],
     world: World,
     monkeypatch: pytest.MonkeyPatch,
     job_id: str = JOB_ID,
+    after: Callable[[str, World], None] | None = None,
 ) -> Run:
-    """Run the real orchestrator; a raising activity is thrown into it like Durable does."""
+    """Run the real orchestrator; a raising activity is thrown into it like Durable does.
+
+    ``after`` runs once an activity has finished (its effects are stored, its result not yet
+    delivered): it may change the world, or raise ``Interrupted`` to stop the host mid-run.
+    """
     import src.functions.processing_backends as backends
 
     monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
@@ -346,10 +366,22 @@ async def run_job(
 
     async def execute(item: object) -> object:
         if isinstance(item, All):
-            return list(await asyncio.gather(*(execute(call) for call in item.calls)))
+            results = await asyncio.gather(
+                *(execute(call) for call in item.calls), return_exceptions=True
+            )
+            for outcome in results:  # the host stopping wins; else the first failure is thrown in
+                if isinstance(outcome, Interrupted):
+                    raise outcome
+            for outcome in results:
+                if isinstance(outcome, BaseException):
+                    raise outcome
+            return list(results)
         assert isinstance(item, Call)
         run.calls.append(item.name)
-        return await functions[item.name](item.payload)
+        result = await functions[item.name](item.payload)
+        if after is not None:
+            after(item.name, world)
+        return result
 
     generator = processing_orchestration(FakeContext({"package_id": PACKAGE_ID, "job_id": job_id}))
     try:
@@ -357,6 +389,8 @@ async def run_job(
         while True:
             try:
                 result = await execute(item)
+            except Interrupted:
+                raise
             except Exception as exc:
                 item = generator.throw(exc)
             else:
@@ -369,8 +403,10 @@ async def run_job(
 
 @pytest.fixture
 def world_run(functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Callable[..., Any]:
-    async def go(world: World, job_id: str = JOB_ID) -> Run:
-        return await run_job(functions, world, monkeypatch, job_id)
+    async def go(
+        world: World, job_id: str = JOB_ID, after: Callable[[str, World], None] | None = None
+    ) -> Run:
+        return await run_job(functions, world, monkeypatch, job_id, after)
 
     return go
 
@@ -551,6 +587,267 @@ async def test_a_retry_attempt_skips_recorded_steps_and_never_double_counts(
     assert summary_usage[0] == next(
         u for u in first.token_usage if u.prompt_version == "tender_summary:1"
     )
+
+
+# --- cancellation, retry and host interruption (ORC-04) -----------------------------------------
+
+
+def request_cancel(world: World, job_id: str = JOB_ID) -> None:
+    """What the API does: record the request on the package, which the pipeline then reads."""
+    assert world.package.processing_job_id == job_id
+    world.package.processing_cancel_requested_at = datetime(2026, 1, 2, tzinfo=UTC)
+
+
+def cancel_after(activity: str, nth: int = 1) -> Callable[[str, World], None]:
+    seen = {"count": 0}
+
+    def hook(name: str, world: World) -> None:
+        if name == activity:
+            seen["count"] += 1
+            if seen["count"] == nth:
+                request_cancel(world)
+
+    return hook
+
+
+def retry_of(world: World, old_id: str, new_id: str) -> None:
+    """What the API's Retry does: new Job with the progress, pointer moved, request cleared."""
+    world.jobs[new_id] = world.jobs[old_id].model_copy(
+        update={
+            "job_id": new_id,
+            "status": JobStatus.QUEUED,
+            "current_step": None,
+            "attempt": world.jobs[old_id].attempt + 1,
+            "cancel_requested": False,
+            "errors": [],
+        },
+        deep=True,
+    )
+    world.package.processing_job_id = new_id
+    world.package.processing_cancel_requested_at = None
+
+
+async def test_a_cancel_request_is_honoured_at_the_next_step_boundary(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    # The request arrives while the summary is being produced; that step finishes and is kept.
+    run = await world_run(world, after=cancel_after("summary_activity"))
+
+    assert run.calls[-1] == "processing_record_activity" and not run.failed
+    assert not any(
+        c in run.calls for c in ("extract_group_activity", "processing_complete_activity")
+    )
+    job = world.job
+    assert job.status is JobStatus.CANCELLED and job.cancel_requested and not job.errors
+    assert job.current_step is None
+    assert job.completed_steps == ["template_parsing", "indexing", "summary"]
+    assert step_path(PACKAGE_ID, "summary") in world.outputs.blobs  # a retry resumes from it
+    assert summary_path(PACKAGE_ID) in world.outputs.blobs
+    assert not world.output_paths()
+
+
+async def test_a_job_cancelled_before_it_started_does_no_work(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    request_cancel(world)
+    run = await world_run(world)
+    assert run.calls == ["processing_start_activity"]
+    assert world.job.status is JobStatus.CANCELLED and world.job.cancel_requested
+    assert not world.index.docs and not world.structured_model.calls and not world.output_paths()
+
+
+async def test_cancelling_while_the_outputs_are_written_removes_the_partial_outputs(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    other = f"summary_report/other-package/{REPORT_NAME}"
+    world.outputs.blobs[other] = b"another package's report"
+    written: list[set[str]] = []
+
+    def hook(name: str, w: World) -> None:
+        if name == "write_report_activity":
+            written.append(w.output_paths())
+            request_cancel(w)
+
+    run = await world_run(world, after=hook)
+
+    assert len(written[0] - {other}) == 2  # the template and the report were on disk
+    assert (
+        world.job.status is JobStatus.CANCELLED and "processing_complete_activity" not in run.calls
+    )
+    assert world.output_paths() == {other}  # only this package's deliverables are removed
+    assert world.job.completed_steps[-1] == "writing"
+
+
+async def test_a_cancel_after_the_last_step_still_wins_over_completion(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+
+    def hook(name: str, w: World) -> None:
+        if (
+            name == "processing_record_activity"
+            and step_path(PACKAGE_ID, "writing") in w.outputs.blobs
+        ):
+            request_cancel(w)
+
+    run = await world_run(world, after=hook)
+    assert run.calls[-1] == "processing_complete_activity"
+    assert world.job.status is JobStatus.CANCELLED and not world.output_paths()
+
+
+async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    cancelled = world.job
+    assert cancelled.status is JobStatus.CANCELLED
+    assert cancelled.completed_steps == [
+        "template_parsing",
+        "indexing",
+        "summary",
+        "field_extraction",
+    ]
+    docs, calls = len(world.index.docs), list(world.structured_model.calls)
+    extraction_calls = len(world.field_model.payloads)
+
+    retry_of(world, JOB_ID, "proc-2")
+    run = await world_run(world, "proc-2")
+
+    done = world.jobs["proc-2"]
+    assert (
+        done.status is JobStatus.SUCCEEDED
+        and done.attempt == 2
+        and done.completed_steps == list(STEPS)
+    )
+    assert not any(
+        c in run.calls for c in ("index_activity", "summary_activity", "extract_group_activity")
+    )
+    assert len(world.index.docs) == docs and len(world.field_model.payloads) == extraction_calls
+    assert world.structured_model.calls[: len(calls)] == calls  # nothing recorded was asked again
+    assert len(world.output_paths()) == 2  # one template and one report: no duplicates
+    assert world.jobs[JOB_ID].status is JobStatus.CANCELLED  # the earlier attempt stays as it ended
+    prompts = [u.prompt_version for u in done.token_usage]
+    assert len(prompts) == len(set(prompts))  # usage is not counted twice
+
+
+INTERRUPTION_POINTS = [
+    "processing_start_activity",
+    "index_activity",
+    "summary_activity",
+    "extract_group_activity",
+    "suggest_activity",
+    "answer_activity",
+    "write_template_activity",
+    "write_report_activity",
+    "processing_record_activity",
+    "processing_complete_activity",
+]
+
+
+@pytest.mark.parametrize("point", INTERRUPTION_POINTS)
+async def test_a_host_interruption_replays_to_the_same_result(
+    point: str, world_run: Callable[..., Any]
+) -> None:
+    baseline = build_world("package_b_docx_form")
+    await world_run(baseline)
+
+    world = build_world("package_b_docx_form")
+    fired = {"done": False}
+
+    def crash(name: str, w: World) -> None:
+        if name == point and not fired["done"]:
+            fired["done"] = True
+            raise Interrupted
+
+    with pytest.raises(Interrupted):
+        await world_run(world, after=crash)
+    # The host restarts: Durable replays the orchestration for the same Job from the beginning.
+    await world_run(world)
+
+    assert world.job.status is JobStatus.SUCCEEDED
+    assert world.job.completed_steps == baseline.job.completed_steps == list(STEPS)
+    assert world.job.token_usage == baseline.job.token_usage
+    assert snapshot(world) == snapshot(baseline)  # no extra model call, output or index entry
+
+
+async def test_a_failed_cleanup_leaves_the_job_unfinished_so_the_activity_can_be_retried(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    request_cancel(world)
+    partial = f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"
+    world.outputs.blobs[partial] = b"partial"
+    real = world.outputs.delete_prefix
+
+    async def denied(prefix: str) -> None:
+        raise RuntimeError("storage unavailable")
+
+    world.outputs.delete_prefix = denied  # type: ignore[method-assign]
+    ids = {"package_id": PACKAGE_ID, "job_id": JOB_ID}
+    with pytest.raises(RuntimeError):  # Durable retries the activity
+        await functions["processing_start_activity"](ids)
+    assert world.job.status == JobStatus.QUEUED  # cleanup comes before the state change
+
+    world.outputs.delete_prefix = real  # type: ignore[method-assign]
+    plan = await functions["processing_start_activity"](ids)
+    assert plan["stop"] is True and world.jobs[JOB_ID].status == JobStatus.CANCELLED
+    assert not world.output_paths()
+    again = await functions["processing_start_activity"](ids)  # a replay changes nothing
+    assert again["stop"] is True and world.jobs[JOB_ID].status == JobStatus.CANCELLED
+
+
+async def test_failing_a_job_removes_only_its_own_partial_outputs(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    partial = f"draft_answers/{PACKAGE_ID}/x - draft answers.docx"
+    world.outputs.blobs[partial] = b"half written"
+    world.outputs.blobs[summary_path(PACKAGE_ID)] = b"kept for the retry"
+    payload = {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "writing"}
+
+    world.package.processing_job_id = "proc-2"  # a newer run owns the outputs now
+    await functions["processing_failure_activity"](payload)
+    assert world.job.status is JobStatus.FAILED and partial in world.outputs.blobs
+
+    world.jobs[JOB_ID] = Job(job_id=JOB_ID, package_id=PACKAGE_ID)
+    world.package.processing_job_id = JOB_ID
+    await functions["processing_failure_activity"](payload)
+    assert partial not in world.outputs.blobs and summary_path(PACKAGE_ID) in world.outputs.blobs
+
+    async def denied(prefix: str) -> None:
+        raise RuntimeError("storage unavailable")
+
+    world.jobs[JOB_ID] = Job(job_id=JOB_ID, package_id=PACKAGE_ID)
+    world.outputs.delete_prefix = denied  # type: ignore[method-assign]
+    await functions["processing_failure_activity"](payload)
+    assert world.job.status is JobStatus.FAILED  # a failed cleanup never hides the failure
+
+
+async def test_a_finished_job_records_nothing_and_tells_the_orchestrator_to_stop(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    payload = {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "indexing", "results": []}
+    assert await functions["processing_record_activity"](payload) is True
+    assert step_path(PACKAGE_ID, "indexing") in world.outputs.blobs
+
+    world.outputs.blobs.clear()
+    world.jobs[JOB_ID] = world.job.model_copy(update={"status": JobStatus.CANCELLED})
+    assert await functions["processing_record_activity"](payload) is False
+    assert not world.outputs.blobs and world.job.status is JobStatus.CANCELLED
 
 
 # --- rejection and stale jobs -----------------------------------------------------------------
@@ -842,9 +1139,12 @@ def _plan(**over: Any) -> dict[str, Any]:
     }
 
 
-def orchestration_calls(plan: dict[str, Any], fail_on: str | None = None) -> list[tuple[str, Any]]:
+def orchestration_calls(
+    plan: dict[str, Any], fail_on: str | None = None, stop_at_record: int | None = None
+) -> list[tuple[str, Any]]:
     generator = processing_orchestration(FakeContext({"package_id": "p", "job_id": "j"}))
     calls: list[tuple[str, Any]] = []
+    records = 0
     item = next(generator)
     try:
         while True:
@@ -854,10 +1154,15 @@ def orchestration_calls(plan: dict[str, Any], fail_on: str | None = None) -> lis
             if fail_on and any(c.name == fail_on for c in batch):
                 item = generator.throw(RuntimeError("boom"))
                 continue
-            results: list[Any] = [
-                plan if c.name == "processing_start_activity" else {"usage": [], "seconds": 0}
-                for c in batch
-            ]
+            results: list[Any] = []
+            for c in batch:
+                if c.name == "processing_record_activity":
+                    records += 1
+                    results.append(records != stop_at_record)  # False: the Job was cancelled
+                elif c.name == "processing_start_activity":
+                    results.append(plan)
+                else:
+                    results.append({"usage": [], "seconds": 0})
             item = generator.send(results if isinstance(item, All) else results[0])
     except StopIteration:
         return calls
@@ -908,6 +1213,21 @@ def test_orchestrator_stops_on_a_stop_plan_and_reports_the_failing_step() -> Non
     calls = orchestration_calls(_plan(), fail_on="summary_activity")
     name, payload = calls[-1]
     assert name == "processing_failure_activity" and payload["step"] == "summary"
+
+
+def test_orchestrator_ends_quietly_when_a_step_record_reports_a_finished_job() -> None:
+    for stop in (1, 3, 6):
+        calls = [n for n, _ in orchestration_calls(_plan(), stop_at_record=stop)]
+        assert calls.count("processing_record_activity") == stop
+        assert calls[-1] == "processing_record_activity"  # no more steps, completion or failure
+    generator = processing_orchestration(FakeContext({"package_id": "p", "job_id": "j"}))
+    next(generator)
+    writing = generator.send(_plan(done=list(SKIPPABLE), sources=[], templates=[]))
+    assert isinstance(writing, All)
+    record = generator.send([{"usage": [], "seconds": 0}])
+    assert isinstance(record, Call) and record.name == "processing_record_activity"
+    failure = generator.send("yes")  # anything but a boolean is a protocol error
+    assert isinstance(failure, Call) and failure.name == "processing_failure_activity"
 
 
 @pytest.mark.parametrize(

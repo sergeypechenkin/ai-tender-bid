@@ -20,6 +20,7 @@ from azure.durable_functions.models.DurableOrchestrationStatus import (  # type:
 
 from src.functions.worker import hello_activity, hello_orchestration, start_hello
 from src.shared.config import Settings
+from src.shared.schemas import Job, JobStatus
 from tools.package_worker import build_package
 
 IDS = {"package_id": "synthetic-package", "job_id": "synthetic-hello-001"}
@@ -155,6 +156,41 @@ async def test_job_start_is_skipped_for_a_deleted_package_and_routed_by_job_kind
 
         await start_job(json.dumps(IDS).encode(), client, present)
         client.start_new.assert_awaited_once_with(orchestrator, IDS["job_id"], IDS)
+
+
+async def test_concurrent_deliveries_start_one_orchestration_and_real_failures_still_retry() -> (
+    None
+):
+    from src.functions.worker import start_job
+
+    async def processing(package_id: str, job_id: str) -> Any:
+        return "processing"
+
+    instances: dict[str, str] = {}
+
+    async def start_new(name: str, instance_id: str, client_input: object) -> str:
+        if instance_id in instances:
+            raise RuntimeError("An orchestration with this instance id already exists")
+        instances[instance_id] = name
+        return instance_id
+
+    # Both deliveries pass the status check before either has started the instance.
+    seen = DurableOrchestrationStatus.from_json({})
+    running = DurableOrchestrationStatus.from_json({"runtimeStatus": "Running"})
+    first = Mock(start_new=start_new, get_status=AsyncMock(return_value=seen))
+    second = Mock(start_new=start_new, get_status=AsyncMock(side_effect=[seen, running]))
+    body = json.dumps(IDS).encode()
+    await start_job(body, first, processing)
+    await start_job(body, second, processing)
+    assert instances == {IDS["job_id"]: "processing_orchestrator"}
+
+    # A start that fails while the instance still does not exist is a real failure: retry.
+    broken = Mock(
+        get_status=AsyncMock(return_value=seen),
+        start_new=AsyncMock(side_effect=RuntimeError("synthetic-service-failure")),
+    )
+    with pytest.raises(RuntimeError, match="synthetic-service-failure"):
+        await start_job(body, broken, processing)
 
 
 @pytest.mark.parametrize(
@@ -369,6 +405,7 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
     import src.functions.preparation_backends as preparation_backends
 
     stored: dict[str, Any] = {}
+    jobs: dict[str, JobStatus] = {}
 
     class Backend:
         def __init__(self, _: Settings) -> None:
@@ -384,6 +421,13 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
             if package_id not in stored:
                 raise CosmosResourceNotFoundError(message="missing")  # type: ignore[no-untyped-call]
             return stored[package_id]
+
+        async def get_job(self, message: Any) -> Any:
+            if message.job_id not in jobs:
+                raise CosmosResourceNotFoundError(message="missing")  # type: ignore[no-untyped-call]
+            return Job(
+                job_id=message.job_id, package_id=message.package_id, status=jobs[message.job_id]
+            )
 
     monkeypatch.setattr(preparation_backends, "PreparationBackends", Backend)
     # Unwrap the Durable client middleware, which would build a real client from a JSON string.
@@ -436,6 +480,15 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
         await starter(message("prep-2", "lagging"), lagging)
     lagging.start_new.assert_not_awaited()
 
+    # A finished Job that a retry has replaced is dropped; a not-yet-finished one is retried.
+    stored["retried"] = _package(id="retried", processing_job_id="proc-2")
+    jobs["old-failed"] = JobStatus.FAILED
+    jobs["old-queued"] = JobStatus.QUEUED
+    superseded = client()
+    await starter(message("old-failed", "retried"), superseded)
+    superseded.start_new.assert_not_awaited()
+    with pytest.raises(JobNotVisible):
+        await starter(message("old-queued", "retried"), client())
     malformed = client()
     with pytest.raises(ValueError):
         await starter(Mock(get_body=Mock(return_value=b"not-json")), malformed)

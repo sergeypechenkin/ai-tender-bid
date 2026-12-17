@@ -120,8 +120,10 @@ persistent production idempotency ledger after history purging.
 
 Malformed input fails with a fixed, content-free exception before Durable I/O;
 service failures propagate for normal queue retry/poison handling. Queue retry
-limits/concurrency are platform defaults. ORC-04 retry/cancel internals
-remain separate work; retention cleanup is described under
+limits/concurrency are platform defaults. Processing retry, cancellation and
+interruption handling are described under
+[Retry, cancellation and interruption](#retry-cancellation-and-interruption-orc-04);
+retention cleanup is described under
 [Retention cleanup](#retention-cleanup-ret-01).
 
 Safe application logs use the existing shared logger/exporter. Host function,
@@ -403,10 +405,8 @@ that fit no form row, and notes about the filled forms are listed in the summary
 `index_activity` stores its result per file, so a replay does not embed the chunks again.
 
 ### Known limitations (ORC-01)
-- **Cancel is not honoured.** The API records `processing_cancel_requested_at` on the package;
-  this pipeline does not read it, so a cancelled run finishes (ORC-04, #39). Likewise partial-output
-  cleanup, concurrent-start races beyond the `instance_id=job_id` check, and host-interruption
-  handling are ORC-04.
+- Cancellation, partial-output cleanup and host-interruption handling are described in the next
+  section (ORC-04); the limits that remain are listed there.
 - **Unsupported marked formats fail the Job** with a clear message (only XLSX and DOCX forms are
   filled; PDF form filling is backlog). The API already refuses such roles, so this guards against
   a stale or hand-edited package.
@@ -492,8 +492,80 @@ job IDs and counts only. `cost_estimate` is required, so the deployment names mu
 a killed worker or a duplicate queue delivery (offline tests cover the activities; to check
 live, an operator with queue and Search access can re-send the job's message with the usual tools and
 compare `package-chunks` counts for the package filter before and after, and the output listing);
-cancellation (ORC-04); private-network operation. Each run leaves one synthetic package, which the
+the ORC-04 checks below; private-network operation. Each run leaves one synthetic package, which the
 test deletes through the API (asynchronous; see [retention cleanup](#retention-cleanup-ret-01)).
+
+## Retry, cancellation and interruption (ORC-04)
+
+Functions own every Job transition; the web identity can only record requests (see
+[`src/webapp/README.md`](../../../src/webapp/README.md)). Nothing here adds a setting, a resource or a role
+(the worker already holds Blob Data Contributor on `outputs`).
+
+**Queue delivery and duplicate starts.** `package_job_starter` starts `processing_orchestrator` with
+`instance_id = job_id`, after checking the instance state. Two deliveries that pass the check
+together are safe: the second `start_new` is rejected by the host, the starter re-reads the
+state, sees the instance and acknowledges (a rejection while no instance exists still fails the
+delivery for the normal queue retry). A message for a Job that a retry has since replaced and that
+is already finished is acknowledged and dropped; a message that matches no pointer and whose Job
+is not finished is retried, because the package read may lag the API's pointer update. The web
+app's Start and Retry re-send the same Job (never a second one) after a failed enqueue.
+
+**Cancellation.** Cancel is a request recorded by the API on the package
+(`processing_cancel_requested_at`, for the current Job). It is honoured at **step boundaries**:
+`processing_start_activity` (before any work), every `processing_record_activity` (the end of each
+step) and `processing_complete_activity` (a request that arrived after the last step still wins,
+because the Job has not succeeded yet). At a boundary the Job's partial outputs are deleted and
+then the Job is saved as `cancelled` with `cancel_requested: true`; the record activity returns
+`false` and the orchestration ends. Nothing is terminated mid-step: the step in progress finishes
+(its model calls are paid for and its stored results are kept). Cleanup runs **before** the state
+change, so a failure while deleting leaves the Job unfinished and Durable retries the activity; a
+replay of a cancelled Job changes nothing. A retry moves the package pointer and clears the
+request, so an old request never stops a new attempt.
+
+**Partial outputs.** Only the downloadable files (`filled_template`, `draft_answers`,
+`summary_report` under `<kind>/<package_id>/`) are deleted, on cancellation and, best effort, when
+a Job is marked `failed` by the package's current run. Stored step results under
+`outputs/processing/<package_id>/` and index entries are kept so a retry resumes; retention
+removes them with the package. The API serves outputs only for a `succeeded` latest Job anyway.
+
+**Retry.** The API creates the next attempt as a new Job (new id, `attempt + 1`, recorded
+progress carried over) and enqueues it. The new orchestration reads the package-scoped step
+records and skips `indexing`, `summary`, `field_extraction`, `catalog_suggestions` and
+`form_answering`; model-calling activities also return their stored results, so a step interrupted
+midway only repeats the calls whose results were not stored. `writing` always runs again.
+
+**Host interruption.** Durable replays the orchestrator and re-runs any activity whose result was
+not delivered. Every activity is idempotent (stored results, deterministic chunk ids and output
+names), the Job only moves forward (a finished Job is never changed by a late save, including
+`cancelled`), and `processing_record_activity` writes nothing for a finished Job. Offline tests
+interrupt the host after each kind of activity and check that the replay reaches the same Job,
+outputs, index entries and model-call count as an uninterrupted run.
+
+**Human-run checks (not run by agents).** In an approved environment with the starter enabled and
+synthetic data: (1) start a run, request Cancel while a step runs, and confirm the Job ends
+`cancelled` at the next step, `GET .../outputs` is empty and the output container holds no
+`<kind>/<package_id>/` blobs; (2) Retry it and confirm the new Job skips the recorded steps (no
+new `package-chunks` entries, the run succeeds); (3) re-send the queue message for a running and a
+finished Job and confirm no second orchestration instance or output appears; (4) restart the
+Functions host during a run and confirm the same Job finishes without duplicates.
+
+### Known limitations (ORC-04)
+- **Cancel latency.** A request is honoured only at the next step boundary, so a long step (for
+  example a slow summary) finishes first. There is no mid-step abort and the instance is not
+  terminated. A request that reaches the package after the final boundary of a succeeded Job is
+  ignored (the API answers 409 for a finished Job).
+- **Narrow race windows remain.** A cancel recorded between the Job read and the save at a boundary
+  is honoured at the next boundary or not at all if that was the last one; a lagging package read
+  can delay the same way. When a step fails while parallel siblings are still running, a late
+  sibling can write an output after the failure cleanup (it is not served, and a retry overwrites
+  it).
+- **A Job can stay `queued`** if its orchestration instance ended without running the start
+  activity (a host-level failure before it). Re-sending the message is a no-op because the
+  instance exists, and the API's Retry only accepts failed or cancelled Jobs. This is not detected
+  automatically (demo scope); an operator must purge the instance.
+- A model call interrupted before its result was stored is repeated (see ORC-01 token accounting).
+- Cleanup of a failed Job is best effort; a failed cleanup is logged and never hides the failure.
+- Nothing here has run against Azure; see the human-run checks above.
 
 ## Retention cleanup (RET-01)
 
