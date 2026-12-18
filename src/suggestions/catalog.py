@@ -25,6 +25,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 from azure.core.exceptions import (
     ClientAuthenticationError,
@@ -450,12 +451,18 @@ class SearchCatalogIndex:
 class FoundryEmbedder:
     """Embeddings through the Foundry project client and the embeddings deployment."""
 
-    def __init__(self, project_client: Any, deployment: str) -> None:
+    def __init__(self, project_client: Any, deployment: str, project_endpoint: str) -> None:
         self._project = project_client
         self._deployment = deployment
+        endpoint = urlsplit(project_endpoint)
+        if endpoint.scheme != "https" or not endpoint.hostname:
+            raise ValueError("An HTTPS Foundry project endpoint is required")
+        # The project route supports chat but not embeddings (the service answers 403): call the
+        # account's OpenAI v1 route with the project's credential, as the package indexing does.
+        self._base_url = f"https://{endpoint.netloc}/openai/v1/"
 
     async def embed(self, texts: list[str]) -> Embeddings:
-        async with self._project.get_openai_client() as openai:
+        async with self._project.get_openai_client(base_url=self._base_url) as openai:
             response = await openai.embeddings.create(model=self._deployment, input=texts)
         ordered = sorted(response.data, key=lambda item: item.index)
         usage = getattr(response, "usage", None)
@@ -486,7 +493,9 @@ async def run_catalog_ingestion(settings: Settings) -> CatalogResult:
             index=SearchCatalogIndex(search),
             layout=DocumentIntelligenceLayout(document_intelligence),
             vision=FoundryPageTranscriber(project, settings.classifier_deployment),
-            embedder=FoundryEmbedder(project, settings.embeddings_deployment),
+            embedder=FoundryEmbedder(
+                project, settings.embeddings_deployment, settings.foundry_project_endpoint or ""
+            ),
             settings=settings,
         )
 
