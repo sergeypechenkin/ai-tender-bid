@@ -46,6 +46,7 @@ from src.shared.profile import parse_profile
 from src.shared.schemas import (
     FileRole,
     Job,
+    JobError,
     JobMessage,
     JobStatus,
     ManufacturerProfile,
@@ -225,6 +226,11 @@ class World:
             self.job_updates += 1
             change(job)
 
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None:
+        raise AssertionError("the model path should not need the raw fallback here")
+
     async def read_prepared(self, package_id: str, file_id: str) -> bytes:
         return self.prepared[file_id]
 
@@ -326,11 +332,17 @@ class All:
 
 
 class FakeContext:
+    current_utc_datetime = datetime(2026, 1, 1, tzinfo=UTC)
+    is_replaying = False
+
     def __init__(self, payload: object) -> None:
         self.payload = payload
 
     def get_input(self) -> object:
         return self.payload
+
+    def create_timer(self, fire_at: datetime) -> object:
+        return fire_at
 
     def call_activity(self, name: str, input_: object) -> object:
         return Call(name, input_)

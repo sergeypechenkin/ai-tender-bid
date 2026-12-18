@@ -21,6 +21,7 @@ from src.ingestion.extract import (
 )
 from src.ingestion.normalise import InputFile, normalise_package
 from src.shared.config import Settings
+from src.shared.failure import record_failure
 from src.shared.progress import (
     StageDef,
     ensure_stages,
@@ -73,6 +74,9 @@ class PreparationBackend(Protocol):
     async def get_job(self, message: JobMessage) -> Job: ...
     async def save_job(self, job: Job) -> None: ...
     async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None: ...
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None: ...
     async def read_upload(self, name: str) -> bytes: ...
     async def read_prepared(self, package_id: str, file_id: str) -> bytes: ...
     async def write_prepared(self, package_id: str, file_id: str, data: bytes) -> None: ...
@@ -296,6 +300,29 @@ async def classify(
 async def fail_preparation(
     message: JobMessage, backend: PreparationBackend, store: ExtractionStore | None = None
 ) -> None:
+    """End the run as failed (or succeeded, if the package was already published).
+
+    If the model path fails, for example because the stored Job or package no longer validates
+    against this version, a raw update of the fields this handler owns is made instead; if that
+    fails too, ``FailureNotRecorded`` is raised so the orchestration retries the activity.
+    """
+    await record_failure(
+        message,
+        lambda: _fail_preparation(message, backend, store),
+        lambda: backend.record_failure_raw(message, _failure_error("preparation"), package=True),
+    )
+
+
+def _failure_error(step: str) -> JobError:
+    return JobError(
+        step=step,
+        message="Preparation could not complete. Check the uploaded files and retry.",
+    )
+
+
+async def _fail_preparation(
+    message: JobMessage, backend: PreparationBackend, store: ExtractionStore | None
+) -> None:
     job = await backend.get_job(message)
     package = await backend.get_package(message.package_id)
     current = package.preparation_job_id == message.job_id
@@ -311,10 +338,7 @@ async def fail_preparation(
     now = utc_now()
     fail_running(job, now)
     finish_job(job, now)
-    error = JobError(
-        step=job.current_step or "preparation",
-        message="Preparation could not complete. Check the uploaded files and retry.",
-    )
+    error = _failure_error(job.current_step or "preparation")
     if error not in job.errors:
         job.errors.append(error)
     # Finalize the Job first so the package never becomes retryable with a Job left running.

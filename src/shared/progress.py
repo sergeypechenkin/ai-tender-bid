@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import Protocol
 
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import Job, JobMessage, StageProgress, StageStatus
+from src.shared.schemas import Job, JobMessage, JobStatus, StageProgress, StageStatus
 
 log = get_logger("progress")
 
@@ -143,6 +143,18 @@ def mark_unit(job: Job, key: str, unit: str) -> None:
 def finish_job(job: Job, now: datetime) -> None:
     if job.finished_at is None:
         job.finished_at = now
+
+
+def no_progress_minutes(job: Job, now: datetime, threshold_minutes: int) -> int | None:
+    """Whole minutes since an active Job was last written, once that reaches the threshold.
+
+    Read-time only (the web app calls it): there is no background job. A finished Job, or one
+    whose write time is unknown, is never reported.
+    """
+    if job.status not in (JobStatus.QUEUED, JobStatus.RUNNING) or job.modified_at is None:
+        return None
+    minutes = int((now - job.modified_at).total_seconds() // 60)
+    return minutes if minutes >= threshold_minutes else None
 
 
 def reset_unfinished(job: Job) -> None:

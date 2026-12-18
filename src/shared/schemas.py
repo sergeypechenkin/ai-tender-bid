@@ -7,7 +7,7 @@ from these models into ``src/shared/json_schemas/`` (see ``schema_export``).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
@@ -422,10 +422,16 @@ class Job(ContractModel):
     finished_at: datetime | None = None  # when this attempt reached a final state
     # The stages as loaded, so a save can tell what the caller changed from what others wrote.
     _stages_read: list[StageProgress] | None = PrivateAttr(default=None)
+    # When the stored item was last written (Cosmos `_ts`); never stored or serialised.
+    _modified_at: datetime | None = PrivateAttr(default=None)
 
     @property
     def stages_read(self) -> list[StageProgress] | None:
         return self._stages_read
+
+    @property
+    def modified_at(self) -> datetime | None:
+        return self._modified_at
 
     @classmethod
     def from_document(cls, item: Mapping[str, Any]) -> Job:
@@ -444,6 +450,9 @@ class Job(ContractModel):
             data.pop("stages", None)
             job = cls.model_validate(data)
         job._stages_read = [s.model_copy(deep=True) for s in job.stages]
+        stamp = item.get("_ts")
+        if isinstance(stamp, int | float) and not isinstance(stamp, bool):
+            job._modified_at = datetime.fromtimestamp(stamp, UTC)
         return job
 
 

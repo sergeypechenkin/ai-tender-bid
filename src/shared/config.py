@@ -9,6 +9,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_REGION = "swedencentral"
 DEFAULT_RETENTION_DAYS = 30
+# Pause (seconds) before each further attempt to record a failed run (ORC-06). The orchestration
+# waits this long after each failure, so a short Cosmos outage is ridden out for about 7 minutes.
+FAILURE_RETRY_DELAYS_SECONDS = (10, 30, 90, 270)
 
 
 class Settings(BaseSettings):
@@ -101,6 +104,11 @@ class Settings(BaseSettings):
     # aggregate declared upload size and total expanded size are capped well below that.
     prepare_max_input_bytes: int = Field(default=256 * 1024**2, gt=0)
     prepare_max_expanded_bytes: int = Field(default=512 * 1024**2, gt=0)
+
+    # Stuck-run detection (ORC-06), computed by the web app when it reads a Job: a queued or
+    # running Job (or the Job of a requested preparation) not written for this many minutes is
+    # shown as possibly stuck, with Retry enabled. The worker does not read it.
+    stuck_job_minutes: int = Field(default=15, gt=0)
 
     # Web app: Entra ID token validation (identifiers only), one allowed group, one admin role.
     entra_tenant_id: str | None = None

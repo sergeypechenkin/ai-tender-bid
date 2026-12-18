@@ -86,6 +86,8 @@ export interface Job {
   stages?: Stage[];
   started_at?: string | null;
   finished_at?: string | null;
+  /** Set by the API when a queued or running job has not been written for the stuck threshold. */
+  no_progress_minutes?: number | null;
 }
 
 export interface UploadResponse {

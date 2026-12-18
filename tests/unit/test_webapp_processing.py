@@ -416,3 +416,103 @@ async def test_retention_expiry_blocks_starting(env: Env) -> None:
         env.packages.items[pid] = (doc, etag + 1)
         assert (await _start(c, pid)).status_code == 409
         assert not env.jobs.items
+
+
+def _age(env: Env, job_id: str, minutes: float) -> None:
+    """Make the stored Job look as if it was last written this many minutes ago."""
+    env.jobs.items[job_id]._modified_at = datetime.now(UTC) - timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.RUNNING])
+async def test_an_active_job_is_reported_stuck_only_after_the_threshold(
+    env: Env, status: JobStatus
+) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = (await _start(c, pid)).json()["job_id"]
+        _set_job(env, job_id, status=status)
+        reads = {
+            "processing": f"/api/packages/{pid}/processing",
+            "job": f"/api/packages/{pid}/jobs/{job_id}",
+        }
+        threshold = env.settings.stuck_job_minutes
+        assert threshold == 15
+        for path in reads.values():
+            _age(env, job_id, threshold - 1)
+            assert (await c.get(path)).json()["no_progress_minutes"] is None
+            _age(env, job_id, threshold + 1)
+            assert (await c.get(path)).json()["no_progress_minutes"] == threshold + 1
+
+
+async def test_finished_or_unstamped_jobs_are_never_reported_stuck(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = (await _start(c, pid)).json()["job_id"]
+        path = f"/api/packages/{pid}/processing"
+        env.jobs.items[job_id]._modified_at = None
+        assert (await c.get(path)).json()["no_progress_minutes"] is None
+        for status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+            _set_job(env, job_id, status=status)
+            _age(env, job_id, 600)
+            assert (await c.get(path)).json()["no_progress_minutes"] is None
+
+
+async def test_a_stuck_running_job_can_be_retried_but_a_busy_one_cannot(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        first = (await _start(c, pid)).json()["job_id"]
+        _set_job(env, first, status=JobStatus.RUNNING, completed_steps=["indexing"])
+        _age(env, first, 5)
+        assert (await c.post(f"/api/packages/{pid}/jobs/{first}/retry")).status_code == 409
+
+        _age(env, first, 30)
+        r = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert r.status_code == 202
+        second = r.json()["job_id"]
+        assert second != first
+        assert r.json()["attempt"] == 2 and r.json()["no_progress_minutes"] is None
+        assert env.jobs.items[second].completed_steps == ["indexing"]
+        assert env.packages.items[pid][0].processing_job_id == second
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)
+        assert (await c.post(f"/api/packages/{pid}/jobs/{first}/retry")).status_code == 409
+
+
+async def test_a_stuck_queued_job_gets_a_new_attempt_and_a_fresh_one_is_only_resent(
+    env: Env,
+) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        first = (await _start(c, pid)).json()["job_id"]
+        _age(env, first, 2)
+        resent = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert resent.json()["job_id"] == first and len(env.jobs.items) == 1
+
+        _age(env, first, 20)
+        again = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert again.status_code == 202 and again.json()["job_id"] != first
+        assert len(env.jobs.items) == 2
+
+
+async def test_a_stuck_preparation_is_requested_again_under_a_new_job(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _package(c)
+        await c.put(f"/api/packages/{pid}/uploads?filename=rfq.zip", content=b"PK" * 10)
+        first = (await c.post(f"/api/packages/{pid}/prepare")).json()["job_id"]
+
+        _age(env, first, 3)
+        same = await c.post(f"/api/packages/{pid}/prepare")
+        assert same.json()["job_id"] == first
+        job = (await c.get(f"/api/packages/{pid}/jobs/{first}")).json()
+        assert job["no_progress_minutes"] is None
+
+        _age(env, first, 25)
+        assert (await c.get(f"/api/packages/{pid}/jobs/{first}")).json()[
+            "no_progress_minutes"
+        ] == 25
+        again = await c.post(f"/api/packages/{pid}/prepare")
+        assert again.status_code == 202
+        second = again.json()["job_id"]
+        assert second != first and env.jobs.items[second].status is JobStatus.QUEUED
+        package = env.packages.items[pid][0]
+        assert (package.preparation_status, package.preparation_job_id) == ("requested", second)
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)

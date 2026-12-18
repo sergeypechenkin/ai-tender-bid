@@ -27,7 +27,8 @@ import httpx
 import pytest
 from azure.identity.aio import AzureCliCredential
 
-from src.shared.schemas import Job, JobStatus, PreparedPackage
+from src.shared.schemas import JobStatus, PreparedPackage
+from src.webapp.models import JobView
 from tests.integration.test_preparation_live import (
     POLL_INTERVAL_SECONDS,
     PREPARATION_TIMEOUT_SECONDS,
@@ -98,7 +99,7 @@ async def test_live_start_status_cancel_outputs_and_delete(client: httpx.AsyncCl
     _expect(again, 202)
     assert again.json()["job_id"] == job_id  # a repeat re-sends the same job, never a second run
 
-    job = Job.model_validate((await client.get(f"{base}/processing")).json())
+    job = JobView.model_validate((await client.get(f"{base}/processing")).json())
     assert job.job_id == job_id and job.status in {JobStatus.QUEUED, JobStatus.RUNNING}
     _expect(await client.get(f"{base}/outputs"), 200)
     assert (await client.get(f"{base}/outputs")).json() == []  # nothing before a succeeded run

@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from src.shared.schemas import FileRole, JobStatus, PreparedPackage
+from src.shared.schemas import FileRole, Job, JobStatus, PreparedPackage
 from src.shared.schemas import UploadRecord as UploadRecord
 
 PackageDocument = PreparedPackage
@@ -41,6 +41,16 @@ class ChatRequest(_Body):
     question: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
     ]
+
+
+class JobView(Job):
+    """A Job as the page reads it: the stored Job plus a read-time stuck signal (never stored).
+
+    ``no_progress_minutes`` is set only for a queued or running Job that has not been written
+    for at least the configured threshold; the page then offers Retry.
+    """
+
+    no_progress_minutes: int | None = None
 
 
 class PrepareResponse(_Body):

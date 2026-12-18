@@ -22,7 +22,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
-from src.shared.progress import reset_unfinished
+from src.shared.progress import no_progress_minutes, reset_unfinished
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import FileRole, Job, JobMessage, JobStatus
 from src.webapp.auth import Principal, TokenVerifier, current_principal, require_admin
@@ -33,6 +33,7 @@ from src.webapp.models import (
     ChatRequest,
     CreatePackageRequest,
     DeleteResponse,
+    JobView,
     OutputFile,
     OutputKind,
     PackageDocument,
@@ -191,6 +192,18 @@ def _with_cancel_flag(package: PackageDocument, job: Job) -> Job:
     ):
         return job.model_copy(update={"cancel_requested": True})
     return job
+
+
+def _stuck(settings: Settings, job: Job) -> int | None:
+    """Minutes without progress if the Job looks stuck (read time only), else None."""
+    return no_progress_minutes(job, datetime.now(UTC), settings.stuck_job_minutes)
+
+
+def _job_view(settings: Settings, package: PackageDocument, job: Job) -> JobView:
+    job = _with_cancel_flag(package, job)
+    return JobView.model_validate(
+        {**job.model_dump(), "no_progress_minutes": _stuck(settings, job)}
+    )
 
 
 async def _create_job(request: Request, job: Job) -> None:
@@ -356,16 +369,23 @@ def create_app(
             raise HTTPException(409, "Upload at least one file first")
         if package.preparation_status == "prepared":
             raise HTTPException(409, "Package is already prepared")
-        job_id = package.preparation_job_id
-        if package.preparation_status != "requested" or not job_id:
-            job_id = uuid.uuid4().hex
+        previous = package.preparation_job_id if package.preparation_status == "requested" else None
+        job_id = previous
+        if job_id is not None:
+            recorded = await deps_.jobs.get(package_id, job_id)
+            if recorded is not None and _stuck(settings, recorded) is not None:
+                job_id = None  # the recorded run stopped making progress: start a new one
+        if job_id is None:
+            job_id = new_id = uuid.uuid4().hex
 
             def request_prep(doc: PackageDocument) -> None:
                 _reject_if_deleting(doc)
-                if doc.preparation_status in ("requested", "prepared"):
+                if doc.preparation_status == "prepared" or (
+                    doc.preparation_status == "requested" and doc.preparation_job_id != previous
+                ):
                     raise HTTPException(409, "Preparation was already requested; retry")
                 doc.preparation_status = "requested"
-                doc.preparation_job_id = job_id
+                doc.preparation_job_id = new_id
 
             await _mutate(request, package_id, request_prep)
         try:
@@ -401,12 +421,14 @@ def create_app(
         )
 
     @app.get("/api/packages/{package_id}/jobs/{job_id}")
-    async def get_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
+    async def get_job(
+        package_id: PackageId, job_id: PackageId, request: Request, _: User
+    ) -> JobView:
         package, _etag = await _load(request, package_id)
         job = await _deps(request).jobs.get(package_id, job_id)
         if job is None:
             raise HTTPException(404, "Job not found")
-        return _with_cancel_flag(package, job)
+        return _job_view(settings, package, job)
 
     @app.post("/api/packages/{package_id}/start", status_code=202)
     async def start_processing(
@@ -449,7 +471,7 @@ def create_app(
         return ProcessingResponse(package_id=package_id, job_id=job_id, status=job.status)
 
     @app.get("/api/packages/{package_id}/processing")
-    async def get_processing_job(package_id: PackageId, request: Request, _: User) -> Job:
+    async def get_processing_job(package_id: PackageId, request: Request, _: User) -> JobView:
         """The latest processing Job; 404 until processing has been started."""
         package, _etag = await _load(request, package_id)
         job = (
@@ -459,7 +481,7 @@ def create_app(
         )
         if job is None:
             raise HTTPException(404, "Processing has not been started")
-        return _with_cancel_flag(package, job)
+        return _job_view(settings, package, job)
 
     async def _current_job(
         request: Request, package_id: str, job_id: str
@@ -474,18 +496,24 @@ def create_app(
         return package, job
 
     @app.post("/api/packages/{package_id}/jobs/{job_id}/retry", status_code=202)
-    async def retry_job(package_id: PackageId, job_id: PackageId, request: Request, _: User) -> Job:
-        """Create the next attempt from a failed or cancelled Job, or re-send a queued one.
+    async def retry_job(
+        package_id: PackageId, job_id: PackageId, request: Request, _: User
+    ) -> JobView:
+        """Create the next attempt from a failed, cancelled or stuck Job, or re-send a queued one.
 
-        The new Job carries over the recorded progress (completed steps, timings, tokens and
-        cost) so the pipeline can skip finished steps; its errors start empty.
+        A queued Job that has made progress recently is only re-sent (same job id). A Job shown
+        as stuck (no write for ``stuck_job_minutes``) is superseded by a new attempt like a failed
+        one: re-sending would do nothing if its orchestration had already ended. The new Job
+        carries over the recorded progress (completed steps, timings, tokens and cost) so the
+        pipeline can skip finished steps; its errors start empty.
         """
         package, job = await _current_job(request, package_id, job_id)
-        if job.status is JobStatus.QUEUED:
+        stuck = _stuck(settings, job) is not None
+        if job.status is JobStatus.QUEUED and not stuck:
             await _enqueue(request, package_id, job_id)
-            return _with_cancel_flag(package, job)
-        if job.status not in (JobStatus.FAILED, JobStatus.CANCELLED):
-            raise HTTPException(409, "Only a failed or cancelled job can be retried")
+            return _job_view(settings, package, job)
+        if job.status not in (JobStatus.FAILED, JobStatus.CANCELLED) and not stuck:
+            raise HTTPException(409, "Only a failed, cancelled or stuck job can be retried")
         retry = job.model_copy(
             update={
                 "job_id": uuid.uuid4().hex,
@@ -514,7 +542,7 @@ def create_app(
         await _mutate(request, package_id, move)
         await _enqueue(request, package_id, retry.job_id)
         log.info("api.retry_queued", package_id=package_id, job_id=retry.job_id)
-        return retry
+        return JobView.model_validate(retry.model_dump())
 
     @app.post("/api/packages/{package_id}/jobs/{job_id}/cancel", status_code=202)
     async def cancel_job(

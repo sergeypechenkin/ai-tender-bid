@@ -159,6 +159,56 @@ describe("ProcessingPanel with stages", () => {
   });
 });
 
+describe("ProcessingPanel with a possibly stuck run", () => {
+  const base: Job = {
+    job_id: "j",
+    package_id: "p",
+    status: "running",
+    current_step: "indexing",
+    completed_steps: [],
+    progress_percent: 10,
+    attempt: 1,
+    cancel_requested: false,
+    timings: {},
+    cost_estimate: null,
+    errors: [],
+  };
+  const panel = (job: Job, onRetry = vi.fn()) =>
+    render(<ProcessingPanel job={job} busy={false} onRetry={onRetry} onCancel={vi.fn()} />);
+
+  it("explains the lack of progress and enables Retry for a running job", () => {
+    const onRetry = vi.fn();
+    panel({ ...base, no_progress_minutes: 22 }, onRetry);
+    expect(screen.getByRole("alert").textContent).toBe(
+      "No progress for 22 minutes. This may be a stuck run; you can retry.",
+    );
+    const retry = screen.getByText("Retry") as HTMLButtonElement;
+    expect(retry.disabled).toBe(false);
+    retry.click();
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Retry instead of Re-send for a stuck queued job, and Re-send for a fresh one", () => {
+    panel({ ...base, status: "queued", no_progress_minutes: 16 });
+    expect(screen.getByText("Retry")).toBeTruthy();
+    expect(screen.queryByText("Re-send to queue")).toBeNull();
+    cleanup();
+    panel({ ...base, status: "queued", no_progress_minutes: null });
+    expect(screen.getByText("Re-send to queue")).toBeTruthy();
+    expect(screen.queryByText("Retry")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows no notice for a running job without the signal or a finished one that carries it", () => {
+    panel({ ...base, no_progress_minutes: null });
+    expect(screen.queryByText(/No progress for/)).toBeNull();
+    expect(screen.queryByText("Retry")).toBeNull();
+    cleanup();
+    panel({ ...base, status: "failed", no_progress_minutes: 40 });
+    expect(screen.queryByText(/No progress for/)).toBeNull();
+  });
+});
+
 describe("format helpers", () => {
   it("formats durations and counters, and never goes negative", () => {
     expect(formatDuration(0)).toBe("0 s");

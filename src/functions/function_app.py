@@ -154,10 +154,13 @@ async def preparation_failure_activity(payload: object) -> None:
     from src.functions.preparation import fail_preparation
     from src.functions.preparation_backends import PreparationBackends
     from src.functions.worker import _message
+    from src.shared.failure import failure_surfaced
 
-    async with PreparationBackends(settings) as backend:
-        await backend.initialize_storage()
-        await fail_preparation(_message(payload), backend, backend.store)
+    message = _message(payload)
+    async with failure_surfaced(message):
+        async with PreparationBackends(settings) as backend:
+            await backend.initialize_storage()
+            await fail_preparation(message, backend, backend.store)
 
 
 @asynccontextmanager
@@ -301,13 +304,15 @@ async def processing_complete_activity(payload: object) -> None:
 @app.activity_trigger(input_name="payload")
 async def processing_failure_activity(payload: object) -> None:
     from src.functions.processing import fail_processing
+    from src.shared.failure import failure_surfaced
 
     message, fields = _fields(payload, "step")
     step = fields["step"]
     if not isinstance(step, str):
         raise ValueError("Invalid processing step summary")
-    async with _processing_backend() as backend:
-        await fail_processing(message, step, backend, settings)
+    async with failure_surfaced(message):
+        async with _processing_backend() as backend:
+            await fail_processing(message, step, backend, settings)
 
 
 @app.timer_trigger(arg_name="timer", schedule=settings.cleanup_schedule, run_on_startup=False)

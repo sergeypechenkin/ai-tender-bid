@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Job, PackageDoc, PackageFile } from "../api/types";
 import { useApi, messageOf } from "../context";
 import { usePolling } from "../hooks";
-import { daysUntil, formatBytes, formatDate, isJobActive, stageOf } from "../lib/format";
+import { daysUntil, formatBytes, formatDate, isJobActive, stageOf, stuckNotice } from "../lib/format";
 import { ChatPanel } from "./ChatPanel";
 import { Dropzone } from "./Dropzone";
 import { FileTable } from "./FileTable";
@@ -203,6 +203,11 @@ function PreparationJobStatus({ pkg }: { pkg: PackageDoc }) {
             list appears here when preparation has finished.
           </p>
           <progress value={job.data?.progress_percent ?? 0} max={100} aria-label="Preparation progress" />
+          {stuckNotice(job.data) && (
+            <p className="error" role="alert">
+              {stuckNotice(job.data)}
+            </p>
+          )}
         </>
       )}
       {stages.length > 0 && (

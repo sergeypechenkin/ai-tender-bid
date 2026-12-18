@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Api } from "./api/api";
+import type { Job } from "./api/types";
 import { MOCK_STEPS, PREPARE_SECONDS, STEP_SECONDS, mockCoreApi, mockPendingApi } from "./api/mock";
 import { PackageView } from "./components/PackageView";
 import { ApiContext } from "./context";
@@ -30,6 +31,39 @@ describe("package journey (mock API)", () => {
     fireEvent.click(await screen.findByText("Retry preparation request"));
     await waitFor(() => expect(prepare).toHaveBeenCalledWith(pkg.id));
     expect((await core.getPackage(pkg.id)).preparation_job_id).toBe(requested.job_id);
+  });
+
+  it("shows a stuck notice for a requested preparation and keeps the retry enabled", async () => {
+    const map = new Map<string, string>();
+    const store = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
+    const core = mockCoreApi(store, () => 0);
+    const pkg = await core.createPackage("Synthetic");
+    await core.uploadFile(pkg.id, new File(["x"], "source.pdf"), () => undefined);
+    const requested = await core.prepare(pkg.id);
+    const stuck: Job = {
+      job_id: requested.job_id,
+      package_id: pkg.id,
+      status: "running",
+      current_step: "extraction",
+      completed_steps: [],
+      progress_percent: 30,
+      attempt: 1,
+      cancel_requested: false,
+      timings: {},
+      cost_estimate: null,
+      errors: [],
+      no_progress_minutes: 21,
+    };
+    const api: Api = { ...core, ...mockPendingApi(store), getJob: async () => stuck };
+    render(
+      <ApiContext.Provider value={api}>
+        <PackageView id={pkg.id} onBack={() => undefined} onDeleteRequested={() => undefined} />
+      </ApiContext.Provider>,
+    );
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "No progress for 21 minutes. This may be a stuck run; you can retry.",
+    );
+    expect((screen.getByText("Retry preparation request") as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("blocks starting during a role save and role edits during start", async () => {
