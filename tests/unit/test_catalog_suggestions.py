@@ -126,7 +126,8 @@ class ScriptedModel:
                             [
                                 (k["field_id"], k["value"])
                                 for k in data["known_values"]
-                                if k["unit"] is None
+                                if k["kind"] == "designation"
+                                and k["unit"] is None
                                 and not is_number(k["value"])
                                 and names_text(entry, k["value"])
                             ],
@@ -354,12 +355,30 @@ OUTLET = FieldDef(
     per_line_item=True,
 )
 KNOWN_102: list[dict[str, str | None]] = [
-    {"field_id": "orifice", "label": "Orifice", "value": "L", "unit": None},
-    {"field_id": "inlet_size", "label": "Inlet size (inch)", "value": "4", "unit": "inch"},
+    {"field_id": "orifice", "label": "Orifice", "value": "L", "unit": None, "kind": "designation"},
+    {
+        "field_id": "inlet_size",
+        "label": "Inlet size (inch)",
+        "value": "4",
+        "unit": "inch",
+        "kind": "quantity",
+    },
 ]
 KNOWN_103: list[dict[str, str | None]] = [
-    {"field_id": "fluid", "label": "Fluid", "value": "Saturated steam", "unit": None},
-    {"field_id": "inlet_size", "label": "Inlet size (inch)", "value": "3", "unit": "inch"},
+    {
+        "field_id": "fluid",
+        "label": "Fluid",
+        "value": "Saturated steam",
+        "unit": None,
+        "kind": "designation",
+    },
+    {
+        "field_id": "inlet_size",
+        "label": "Inlet size (inch)",
+        "value": "3",
+        "unit": "inch",
+        "kind": "quantity",
+    },
 ]
 ROW_J = "Orifice J: inlet 3 inch, outlet 4 inch, maximum set pressure 40 barg."
 ROW_L = "Orifice L: inlet 4 inch, outlet 6 inch, maximum set pressure 40 barg."
@@ -450,7 +469,13 @@ def test_claims_that_are_not_established_item_attributes_are_rejected(
 def test_an_entry_naming_an_open_designation_of_the_item_is_rejected() -> None:
     known = [
         *KNOWN_103,
-        {"field_id": "body_material", "label": "Body", "value": "A216 WCB", "unit": None},
+        {
+            "field_id": "body_material",
+            "label": "Body",
+            "value": "A216 WCB",
+            "unit": None,
+            "kind": "designation",
+        },
     ]
     row = "Orifice J: outlet 4 inch, body material A216 WCB."
     finding = sug("4", "outlet 4 inch", by=[("body_material", "A216 WCB")])
@@ -492,9 +517,105 @@ def test_a_table_row_is_identified_by_its_own_row_and_header() -> None:
     finding = sug("A351 CF8M", row, None, by=[("orifice", "L")])
     assert item_verdict(BODY, finding, table, "PSV-102", KNOWN_102) is not None
     assert item_verdict(BODY, finding, table, "PSV-102", KNOWN_102, [ORIFICE]) is None
-    known_j = [{"field_id": "orifice", "label": "Orifice", "value": "J", "unit": None}]
+    known_j = [
+        {
+            "field_id": "orifice",
+            "label": "Orifice",
+            "value": "J",
+            "unit": None,
+            "kind": "designation",
+        }
+    ]
     assert item_verdict(BODY, finding, table, "PSV-101", known_j) is None  # row L, not J
     assert record_containing(row, table).startswith("Model Orifice Body material")
+
+
+def test_a_row_takes_the_header_of_its_own_table_in_the_chunk() -> None:
+    text = (
+        "| Model | Size |\n| --- | --- |\n| A | 1 |\n\n"
+        "| Tag | Orifice | Body material |\n| --- | --- | --- |\n| SV-1 | J | A216 WCB |"
+    )
+    row = "| SV-1 | J | A216 WCB |"
+    assert record_containing(row, text).startswith("Tag Orifice Body material")
+    series: list[dict[str, str | None]] = [
+        {
+            "field_id": "series",
+            "label": "Series",
+            "value": "SV-1",
+            "unit": None,
+            "kind": "designation",
+        }
+    ]
+    finding = sug("A216 WCB", row, None, by=[("series", "SV-1")])
+    assert item_verdict(BODY, finding, text, "PSV-103", series) is not None
+    assert item_verdict(BODY, finding, text, "PSV-103", series, [ORIFICE]) is None
+
+
+def test_a_quote_spanning_two_entries_is_never_matched_to_the_item() -> None:
+    both = f"{ROW_L} {ROW_J}"
+    assert record_containing(both, both) == ""
+    finding = sug("4", both, by=[("orifice", "L")])
+    assert item_verdict(OUTLET, finding, both, "PSV-102", KNOWN_102) is None
+
+
+def test_a_quantity_written_with_its_unit_never_identifies_an_entry() -> None:
+    inlet: list[dict[str, str | None]] = [
+        {
+            "field_id": "inlet_size",
+            "label": "Inlet",
+            "value": "3 inch",
+            "unit": None,
+            "kind": "quantity",
+        },
+        {"field_id": "inlet_size", "label": "Inlet", "value": "3 inch", "unit": None},  # no kind
+        {
+            "field_id": "inlet_size",
+            "label": "Inlet",
+            "value": "3 inch",
+            "unit": None,
+            "kind": "designation",
+        },
+    ]
+    finding = sug("J", "orifice J is the standard selection", None, by=[("inlet_size", "3 inch")])
+    for known in inlet:
+        assert item_verdict(ORIFICE, finding, STEAM_SENTENCE, "PSV-103", [known]) is None
+
+
+async def test_an_open_designation_in_another_section_is_still_seen() -> None:
+    fields = [
+        FieldDef(
+            field_id="series", label="Series", location="a", per_line_item=True, section_id="s1"
+        ),
+        OUTLET.model_copy(update={"location": "b", "section_id": "s1"}),
+        FieldDef(
+            field_id="orifice", label="Orifice", location="c", per_line_item=True, section_id="s2"
+        ),
+    ]
+    schema = FieldSchema(
+        template_file_id="t",
+        template_hash="h",
+        line_items=[LineItem(key="A", label="A")],
+        fields=fields,
+    )
+    values = [
+        extracted("series", "A", "SV-100"),
+        open_value("outlet_size", "A", Status.NOT_SPECIFIED),
+        open_value("orifice", "A", Status.VTA),
+    ]
+    text = "Series SV-100, orifice J: outlet 4 inch."
+    docs: list[dict[str, Any]] = [
+        {"id": "1", "source_document": "d.pdf", "page": 1, "locator": None, "content": text}
+    ]
+    model = ScriptedModel({("outlet_size", "A"): [("4", "inch", "outlet 4 inch")]})
+    outcome = await suggest_fields(
+        schema,
+        values,
+        catalog=OverlapCatalog(docs),
+        embedder=ZeroEmbedder(),
+        model=model,
+        settings=SETTINGS,
+    )
+    assert outcome.suggestions == [] and outcome.rejected_findings == 1
 
 
 # --------------------------------------------------------------------------------------
@@ -741,6 +862,7 @@ async def test_known_tender_values_steer_retrieval_but_are_not_evidence() -> Non
         "label": "Inlet size (inch)",
         "value": "3",
         "unit": "inch",
+        "kind": "quantity",
     } in payload["known_values"]
     assert any("3 inch" in q for q in catalog.queries)
     # A value that is only a known tender value is never accepted without a catalog quote.

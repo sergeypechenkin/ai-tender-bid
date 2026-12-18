@@ -86,6 +86,7 @@ _COMMERCIAL = re.compile(
     re.IGNORECASE,
 )
 _DURATION_UNIT = re.compile(r"(?:hours?|days?|weeks?|months?|years?)", re.IGNORECASE)
+_NUMBER_WITH_UNIT = re.compile(r"\s*[-+]?\d+(?:[.,]\d+)?\s+\S")  # "3 inch": a quantity as text
 
 log = get_logger("tra.suggestions.suggest")
 
@@ -289,9 +290,19 @@ def _is_quantity(field_def: FieldDef) -> bool:
 
 
 def _is_designation(known: Mapping[str, str | None]) -> bool:
-    """A known value such as an orifice, model or series. A quantity never identifies an entry."""
+    """A known value of a designation field (orifice, model, series, ...), never a quantity.
+
+    The kind comes from the template field (``_known_values``); a value that carries a unit or is
+    a number is refused whatever the field says.
+    """
     value = known.get("value") or ""
-    return bool(value) and known.get("unit") is None and not is_number(value)
+    return (
+        known.get("kind") == "designation"
+        and bool(value)
+        and known.get("unit") is None
+        and not is_number(value)
+        and not _NUMBER_WITH_UNIT.match(value)
+    )
 
 
 def _on_established_attributes(
@@ -436,10 +447,39 @@ def _known_values(
     for f in schema.fields:
         v = current.get((f.field_id, group.line_item.key))
         if f.per_line_item and v is not None and v.status is Status.EXTRACTED and v.value:
+            kind = "quantity" if _is_quantity(f) or v.unit else "designation"
             known.append(
-                {"field_id": f.field_id, "label": f.label, "value": v.value, "unit": v.unit}
+                {
+                    "field_id": f.field_id,
+                    "label": f.label,
+                    "value": v.value,
+                    "unit": v.unit,
+                    "kind": kind,
+                }
             )
     return known
+
+
+def _open_designations(
+    group: FieldGroup, schema: FieldSchema, current: Mapping[FieldKey, FieldValue]
+) -> list[FieldDef]:
+    """Every designation field of the group's whole line item the tender did not establish.
+
+    Taken from the full schema and current values, not from the batch being asked about, so an
+    open designation in another section or batch is still seen.
+    """
+    if group.line_item is None:
+        return []
+    return [
+        f
+        for f in schema.fields
+        if f.per_line_item
+        and not _is_quantity(f)
+        and not (
+            (v := current.get((f.field_id, group.line_item.key))) is not None
+            and v.status is Status.EXTRACTED
+        )
+    ]
 
 
 # --- activity bodies ------------------------------------------------------------------------
@@ -473,8 +513,12 @@ async def suggest_group(
     embedder: Embedder,
     model: FieldExtractor,
     settings: Settings,
+    unresolved: Sequence[FieldDef] | None = None,
 ) -> SuggestionOutcome:
     """Suggestions for one group; safe to re-run (activity body).
+
+    ``unresolved`` are the line item's designation fields that are not established (all of them,
+    not only this group's); by default the group's own open designations.
 
     Raises ``ModelOutputError`` on invalid model output so the activity is retried.
     """
@@ -534,8 +578,9 @@ async def suggest_group(
                 outcome.ignored_results += 1
 
     by_ref = {c.ref: c for c in chunks if c.ref not in rejected_refs}
+    pool = [g for g in group.fields if not _is_quantity(g)] if unresolved is None else unresolved
     for f in group.fields:
-        open_designations = [g for g in group.fields if g is not f and not _is_quantity(g)]
+        open_designations = [g for g in pool if g.field_id != f.field_id]
         suggestion, rejected, ambiguous = decide(
             f, group.key(f), findings[f.field_id], by_ref, known, open_designations
         )
@@ -581,6 +626,7 @@ async def suggest_fields(
                 embedder=embedder,
                 model=model,
                 settings=settings,
+                unresolved=_open_designations(group, schema, current),
             )
         )
     produced = {(s.field_id, s.line_item_key): s for s in outcome.suggestions}

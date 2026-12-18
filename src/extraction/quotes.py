@@ -214,15 +214,28 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
 
 
 def record_containing(quote: str, text: str) -> str:
-    """The sentence or table row of ``text`` that holds ``quote`` (a row comes with its table's
-    header row); the quote itself when it spans records or is not found."""
+    """The sentence or table row of ``text`` that holds ``quote``, with the header row of its own
+    table (the row before a ``---`` separator row) for a table row.
+
+    Empty when no single record holds the quote (it spans records or is not found), so a check
+    on the entry fails closed instead of mixing separate catalog entries.
+    """
     needle = normalise_text(quote)
-    records = [(normalise_text(r), table) for r, table in _records(text)]
-    header = next((r for r, table in records if table), "")
-    for record, table in records:
+    records = _records(text)
+    header = ""
+    for n, (raw, table) in enumerate(records):
+        record = normalise_text(raw)
+        if not table:
+            header = ""
+        elif n + 1 < len(records) and records[n + 1][1] and _is_separator(records[n + 1][0]):
+            header = record
         if _bounded(needle, record):
             return f"{header} {record}" if table and header and header != record else record
-    return needle
+    return ""
+
+
+def _is_separator(row: str) -> bool:
+    return bool(row.strip()) and set(row) <= set("|-: ")
 
 
 def names_text(text: str, name: str) -> bool:
