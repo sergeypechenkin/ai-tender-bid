@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final
@@ -173,6 +174,20 @@ def _not_specified(
         status=Status.NOT_SPECIFIED,
         notes=notes,
         rejected_reasons=list(reasons),
+    )
+
+
+def _with_reasons(answer: FieldValue, current: FieldValue | None) -> FieldValue:
+    """``answer`` plus the dropped-finding reason codes of the slot it replaces, so a profile,
+    summary or conflict answer still explains a rejected catalog suggestion. A code the answer
+    already carries (a catalog suggestion holds its own) is not added twice."""
+    if current is None or not current.rejected_reasons:
+        return answer
+    missing = Counter(current.rejected_reasons) - Counter(answer.rejected_reasons)
+    if not missing:
+        return answer
+    return answer.model_copy(
+        update={"rejected_reasons": [*answer.rejected_reasons, *missing.elements()]}
     )
 
 
@@ -578,11 +593,8 @@ async def answer_form(
                 answer = from_profile
             else:
                 answer = suggested.get(key) or from_profile
-        resolved[key] = answer or _not_specified(
-            key,
-            current.notes if current else None,
-            current.rejected_reasons if current else (),
-        )
+        answer = answer or _not_specified(key, current.notes if current else None)
+        resolved[key] = _with_reasons(answer, current)
 
     if rejected:
         result.issues.append(

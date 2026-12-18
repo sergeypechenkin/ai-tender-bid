@@ -87,17 +87,24 @@ def _strip_counts(needle: str) -> tuple[int, int]:
     return lead, trail
 
 
-def _bounded(needle: str, hay: str) -> bool:
-    """``needle`` occurs in ``hay`` with token boundaries; edge punctuation is not a boundary."""
+def _bounded_spans(needle: str, hay: str) -> list[tuple[int, int]]:
+    """Spans of ``needle`` in ``hay`` that begin and end on token boundaries (edge punctuation is
+    not part of the span)."""
     lead, trail = _strip_counts(needle)
     if lead + trail >= len(needle):
-        return False
+        return []
+    spans: list[tuple[int, int]] = []
     start = hay.find(needle)
     while start != -1:
         if _edges_ok(hay, start + lead, start + len(needle) - trail):
-            return True
+            spans.append((start + lead, start + len(needle) - trail))
         start = hay.find(needle, start + 1)
-    return False
+    return spans
+
+
+def _bounded(needle: str, hay: str) -> bool:
+    """``needle`` occurs in ``hay`` with token boundaries; edge punctuation is not a boundary."""
+    return bool(_bounded_spans(needle, hay))
 
 
 def quote_in_text(quote: str, text: str) -> bool:
@@ -293,19 +300,17 @@ def _claimed_in_segment(entry: str, quote: str, core: str, wanted: str) -> bool 
     intros = [
         m
         for m in re.finditer(rf"(?<!\w){re.escape(phrase)}[\s:=]+([\w][\w./-]*)", entry)
-        if m.group(1).strip(".,;:") not in _FILLER
+        if m.group(1).strip(".,;:") not in _FILLER or entry[m.end(1) :].startswith(":")
     ]
     if len({m.group(1).rstrip(".,;:") for m in intros}) < 2:
         return None
     ends = [m.start() for m in intros[1:]] + [len(entry)]
-    start = entry.find(quote)
-    while start >= 0:
+    for start, stop in _bounded_spans(quote, entry):
         for intro, end in zip(intros, ends, strict=True):
-            if intro.start() <= start and start + len(quote) <= end:
+            if intro.start() <= start and stop <= end:
                 ident = intro.group(1).rstrip(".,;:")
                 if ident == wanted and entry[intro.end(1) :].lstrip().startswith(":"):
                     return True
-        start = entry.find(quote, start + 1)
     return False
 
 
@@ -313,35 +318,52 @@ def _is_separator(row: str) -> bool:
     return bool(row.strip()) and set(row) <= set("|-: ")
 
 
-def quantity_in_table_row(
-    quote: str, text: str, label: str, synonyms: Collection[str], value: str, unit: str
-) -> bool:
-    """A table row, quoted whole, states ``value`` as a number in the column of the field, and
-    that column's header gives ``unit`` (``Outlet (inch)`` over ``6``); a row carries no unit of
-    its own.
+def _unit_annotation(head: str) -> str:
+    """The unit in the trailing parentheses or brackets of a column header, casefolded."""
+    match = re.search(r"[(\[]([^)\]]*)[)\]]\s*$", head)
+    return normalise_text(match.group(1)).casefold() if match else ""
 
-    The header (without its parenthesised unit) must consist only of words of the field's label or
-    one of its synonyms and include the label's first word, so an ``Inlet (inch)`` column is never
-    read as an outlet size. Nothing is accepted for a quote that is only part of a row.
+
+def _names_field(head: str, label: str, synonyms: Collection[str]) -> bool:
+    """The header, without its unit annotation, is made only of words of the field's label or
+    one of its synonyms and includes that name's first word."""
+    words = set(re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", head).casefold()))
+    for name in (label, *synonyms):
+        wanted = re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", name).casefold())
+        if words and words <= set(wanted) and wanted[0] in words:
+            return True
+    return False
+
+
+def quantity_in_table_row(
+    quote: str, text: str, label: str, synonyms: Collection[str], value: str, unit: str | None
+) -> bool | None:
+    """Whether a table row states ``value`` for the field in the column that is the field's own.
+
+    None when the quote is not in a table row that has a header (nothing to check). Otherwise
+    the quote must be the whole row or one cell, and the field's column (``_names_field``) must
+    hold the number: with the unit as the complete annotation of its header (``Outlet (inch)``
+    over ``6``; ``mm^2`` or ``mm/s`` is not ``mm``), or with the unit written in the cell
+    (``6 inch``). An ``Inlet`` column is never read as an outlet size.
     """
     located = _locate(quote, text)
     if located is None or not located[1] or not located[2]:
-        return False
+        return None
     raw, _, header = located
-    if normalise_text(quote) != normalise_text(raw):
-        return False
     heads = [normalise_text(c) for c in header.strip().strip("|").split("|")]
     cells = [normalise_text(c) for c in raw.strip().strip("|").split("|")]
+    if normalise_text(quote) not in (normalise_text(raw), *cells):
+        return False
     for head, cell in zip(heads, cells, strict=False):
-        if not (is_number(cell) and value_in_quote(value, cell)):
+        if not _names_field(head, label, synonyms):
             continue
-        if not any(names_text(head, name) for name in _unit_names(unit)):
-            continue
-        words = set(re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", head).casefold()))
-        for name in (label, *synonyms):
-            wanted = re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", name).casefold())
-            if words and words <= set(wanted) and wanted[0] in words:
+        if not is_number(cell):
+            if value_in_quote(value, cell, unit):
                 return True
+        elif value_in_quote(value, cell) and (
+            unit is None or _unit_annotation(head) in _unit_names(unit)
+        ):
+            return True
     return False
 
 

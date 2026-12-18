@@ -289,20 +289,21 @@ def _verify(
     if not quote_in_text(finding.quote, chunk.content):
         return RejectionReason.QUOTE_NOT_IN_CATALOG
     quote = finding.quote.strip()
-    grounded = grounded_value(field_def, finding.value, finding.unit, quote)
-    if grounded is None and _is_quantity(field_def) and is_number(finding.value.strip()):
-        # A table row has no unit of its own: it comes from the header of the column.
+    plain = grounded_value(field_def, finding.value, finding.unit, quote)
+    grounded = plain
+    if _is_quantity(field_def) and is_number(finding.value.strip()):
+        # In a table row the number must be in the field's own column; a row has no unit of its
+        # own, so it may come from the header of that column.
+        number = finding.value.strip()
         unit = (finding.unit or "").strip() or field_def.unit_hint
-        if unit and quantity_in_table_row(
-            quote,
-            chunk.content,
-            field_def.label,
-            field_def.synonyms,
-            finding.value.strip(),
-            unit,
-        ):
-            grounded = (finding.value.strip(), unit)
+        in_table = quantity_in_table_row(
+            quote, chunk.content, field_def.label, field_def.synonyms, number, unit
+        )
+        if in_table is not None:
+            grounded = (number, unit) if in_table else None
     if grounded is None:
+        if plain is not None:
+            return RejectionReason.VALUE_NOT_IN_QUOTE  # stated, but in another column
         return grounding_failure(field_def, finding.value, finding.unit, quote)
     value, unit = grounded
     if field_def.expected_type is ExpectedType.NUMBER and not is_number(value):

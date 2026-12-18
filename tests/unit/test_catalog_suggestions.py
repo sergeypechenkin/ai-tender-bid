@@ -1342,6 +1342,68 @@ def test_a_table_unit_comes_only_from_the_header_of_the_fields_own_column() -> N
     assert verdict_for("6", "L 4 6", table).value is None  # a part of a row has no column
 
 
+def test_the_fields_own_column_is_checked_even_when_cells_carry_their_unit() -> None:
+    table = "| Orifice | Inlet | Outlet |\n| --- | --- | --- |\n| L | 4 inch | 6 inch |"
+    row = "| L | 4 inch | 6 inch |"
+    key = ("outlet_size", "PSV-102")
+    outlet = decide(
+        OUTLET, key, [sug("6", row, by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert outlet.value is not None and outlet.value.value == "6"
+    inlet = decide(
+        OUTLET, key, [sug("4", row, by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert inlet.value is None and inlet.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    cell = decide(
+        OUTLET, key, [sug("4", "4 inch", by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert cell.value is None  # the quoted cell is under Inlet, not Outlet
+
+
+def test_a_header_unit_must_be_the_complete_annotation() -> None:
+    key = ("outlet_size", "PSV-102")
+    for unit in ("mm^2", "mm/s"):
+        table = f"| Orifice | Outlet ({unit}) |\n| --- | --- |\n| L | 6 |"
+        finding = sug("6", "| L | 6 |", "mm", by=[("orifice", "L")])
+        got = decide(OUTLET, key, [finding], chunks_for(table), KNOWN_102)
+        assert got.value is None, unit
+    table = "| Orifice | Outlet (mm) |\n| --- | --- |\n| L | 6 |"
+    finding = sug("6", "| L | 6 |", "mm", by=[("orifice", "L")])
+    assert decide(OUTLET, key, [finding], chunks_for(table), KNOWN_102).value is not None
+
+
+def test_the_quote_is_matched_on_token_boundaries_inside_the_claimed_entry() -> None:
+    chunks = chunks_for("Orifice L: outlet 16 inch; orifice J: outlet 6 inch.")
+    key = ("outlet_size", "A")
+    claim_l = sug("6", "6 inch", by=[("orifice", "L")])
+    got = decide(OUTLET, key, [claim_l], chunks, KNOWN_102)
+    assert got.value is None and got.reasons == [RejectionReason.DESIGNATION_NOT_BOUND]
+    claim_j = sug("6", "6 inch", by=[("orifice", "J")])
+    assert decide(OUTLET, key, [claim_j], chunks, KNOWN_J).value is not None
+
+
+def test_a_filler_looking_identifier_before_a_colon_is_an_entry() -> None:
+    chunks = chunks_for("Type A: outlet 6 inch; type B: outlet 4 inch")
+    key = ("outlet_size", "X")
+
+    def verdict_for(type_: str, value: str, quote: str) -> FieldValue | None:
+        known: list[dict[str, str | None]] = [
+            {
+                "field_id": "type",
+                "label": "Type",
+                "value": type_,
+                "unit": None,
+                "kind": "designation",
+            }
+        ]
+        return decide(OUTLET, key, [sug(value, quote, by=[("type", type_)])], chunks, known).value
+
+    assert verdict_for("A", "6", "outlet 6 inch") is not None
+    assert verdict_for("B", "4", "outlet 4 inch") is not None
+    assert verdict_for("A", "4", "outlet 4 inch") is None  # B's value is not A's
+    assert verdict_for("B", "6", "outlet 6 inch") is None
+
+
 async def test_the_real_catalog_workbook_row_selects_the_outlet_by_its_orifice() -> None:
     sheets = extract_xlsx((CATALOG / "product_catalog.xlsx").read_bytes())
     docs = build_documents(XLSX, XLSX, chunk_prefix(XLSX, "emb"), chunk_blocks(sheets), True)

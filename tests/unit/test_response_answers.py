@@ -32,6 +32,7 @@ from src.shared.schemas import (
     FieldDef,
     FieldSchema,
     FieldValue,
+    RejectionReason,
     Status,
     SummaryItem,
     TenderSummary,
@@ -371,6 +372,42 @@ async def test_unknown_or_duplicate_values_are_refused() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         await _docx_answers(FakeModel(), template, [], values=twice)
     assert parse.schema.fields
+
+
+async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_codes() -> None:
+    template = (B_DIR / "template" / "bid_form.docx").read_bytes()
+    parse = parse_docx_form(template, "bid")
+    codes = {
+        "company_name": [RejectionReason.NO_IDENTIFYING_CLAIM],
+        "contact_name": [RejectionReason.QUOTE_NOT_IN_SOURCE, RejectionReason.CATALOG_CONFLICT],
+    }
+    values = [
+        v.model_copy(update={"rejected_reasons": codes.get(v.field_id, [])})
+        for v in _not_specified(parse.schema)
+    ]
+    # A suggestion carries the catalog codes itself; only the tender's extra code is added.
+    suggestion = FieldValue(
+        field_id="contact_name",
+        value="Catalog name",
+        status=Status.SUGGESTED,
+        catalog_reference=CatalogReference(document="catalog.pdf", page=2),
+        rejected_reasons=[RejectionReason.CATALOG_CONFLICT],
+    )
+    answers = await answer_form(
+        schema=parse.schema,
+        values=values,
+        summary=_summary(),
+        drafts=[],
+        profile=PROFILE,
+        model=FakeModel({"company_name": {"profile_attribute": "legal_name"}}),
+        settings=SETTINGS,
+        suggestions=[suggestion],
+    )
+    got = _by_id(answers)
+    assert got["company_name"].status is Status.PROFILE
+    assert got["company_name"].rejected_reasons == codes["company_name"]
+    assert got["contact_name"].status is Status.SUGGESTED
+    assert sorted(got["contact_name"].rejected_reasons) == sorted(codes["contact_name"])
 
 
 async def test_xlsx_quote_every_slot_answered_and_written() -> None:
