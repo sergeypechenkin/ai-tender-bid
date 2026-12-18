@@ -1,5 +1,6 @@
 import type { Job, JobStatus } from "../api/types";
 import { formatCost, isJobActive, stepLabel } from "../lib/format";
+import { StageList, undisplayedErrors } from "./StageList";
 
 const STATUS_TEXT: Record<JobStatus, string> = {
   queued: "Queued",
@@ -21,6 +22,9 @@ export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
   const failedSteps = new Set(job.errors.map((e) => e.step));
   const steps = [...job.completed_steps];
   for (const s of [job.current_step, ...failedSteps]) if (s && !steps.includes(s)) steps.push(s);
+  const stages = job.stages ?? [];
+  // With a stage list, an error is shown on its failed stage; any other error stays in the list.
+  const otherErrors = stages.length ? undisplayedErrors(stages, job.errors) : job.errors;
 
   return (
     <section aria-labelledby="progress-title">
@@ -32,27 +36,37 @@ export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
       </p>
       <progress value={job.progress_percent} max={100} aria-label="Overall progress" />{" "}
       <span>{job.progress_percent}%</span>
-      <ol className="steps">
-        {steps.map((step) => {
-          const state = failedSteps.has(step)
-            ? "failed"
-            : job.completed_steps.includes(step)
-              ? "done"
-              : "current";
-          return (
-            <li key={step} className={state}>
-              {state === "done" ? "Done" : state === "failed" ? "Failed" : "In progress"}:{" "}
-              {stepLabel(step)}
-              {job.timings[step] !== undefined && (
-                <span className="muted"> ({job.timings[step].toFixed(0)} s)</span>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-      {job.errors.length > 0 && (
+      {stages.length > 0 ? (
+        <StageList
+          stages={stages}
+          active={active}
+          startedAt={job.started_at}
+          finishedAt={job.finished_at}
+          errors={job.errors}
+        />
+      ) : (
+        <ol className="steps">
+          {steps.map((step) => {
+            const state = failedSteps.has(step)
+              ? "failed"
+              : job.completed_steps.includes(step)
+                ? "done"
+                : "current";
+            return (
+              <li key={step} className={state}>
+                {state === "done" ? "Done" : state === "failed" ? "Failed" : "In progress"}:{" "}
+                {stepLabel(step)}
+                {job.timings[step] !== undefined && (
+                  <span className="muted"> ({job.timings[step].toFixed(0)} s)</span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {otherErrors.length > 0 && (
         <ul className="errors" role="alert">
-          {job.errors.map((e, i) => (
+          {otherErrors.map((e, i) => (
             <li key={i}>
               <strong>{stepLabel(e.step)}:</strong> {e.message}
             </li>

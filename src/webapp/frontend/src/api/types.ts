@@ -54,6 +54,22 @@ export interface JobError {
   message: string;
 }
 
+export type StageStatus = "pending" | "running" | "done" | "failed" | "skipped";
+
+/** One visible stage of a preparation or processing run: fixed label, counts and timing only. */
+export interface Stage {
+  key: string;
+  label: string;
+  status: StageStatus;
+  /** What `done` and `total` count, for example "files". */
+  unit?: string | null;
+  done?: number;
+  total?: number | null;
+  started_at?: string | null;
+  /** Set once the stage has ended. */
+  duration_seconds?: number | null;
+}
+
 export interface Job {
   job_id: string;
   package_id: string;
@@ -66,6 +82,10 @@ export interface Job {
   timings: Record<string, number>;
   cost_estimate: number | null;
   errors: JobError[];
+  /** Absent from jobs written before live progress existed; the page then shows the step list. */
+  stages?: Stage[];
+  started_at?: string | null;
+  finished_at?: string | null;
 }
 
 export interface UploadResponse {

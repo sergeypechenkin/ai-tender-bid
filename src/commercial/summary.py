@@ -27,7 +27,7 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, Protocol
 
@@ -724,8 +724,12 @@ async def build_tender_summary(
     outputs: OutputReader,
     model: StructuredModel,
     settings: Settings,
+    on_group_done: Callable[[str], Awaitable[None]] | None = None,
 ) -> CommercialAnalysis:
-    """Populate a ``TenderSummary`` and draft deviations for one package (activity body)."""
+    """Populate a ``TenderSummary`` and draft deviations for one package (activity body).
+
+    ``on_group_done`` is told the key of each field group once it has been read (progress only).
+    """
     started = time.monotonic()
     run = _Run(
         package_id=package_id,
@@ -749,7 +753,11 @@ async def build_tender_summary(
 
     # A passage can be accepted in one request and rejected in another; once excluded, nothing
     # derived from it may stay, so every result is collected before any is used.
-    gathered = [(group, await run.extract_group(extraction_prompt, group)) for group in GROUPS]
+    gathered = []
+    for group in GROUPS:
+        gathered.append((group, await run.extract_group(extraction_prompt, group)))
+        if on_group_done is not None:
+            await on_group_done(group.key)
     risk_results = await run.find_risks(risk_prompt)
     markers = await run.scan_markers()
     gathered = [

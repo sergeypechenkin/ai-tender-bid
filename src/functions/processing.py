@@ -27,7 +27,7 @@ import asyncio
 import re
 import time
 from collections import Counter
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol
@@ -35,7 +35,7 @@ from typing import Final, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.commercial.model import StructuredModel
-from src.commercial.summary import SummaryIssue, build_tender_summary
+from src.commercial.summary import GROUPS, SummaryIssue, build_tender_summary
 from src.extraction.fields import (
     FieldExtractor,
     FieldGroup,
@@ -53,6 +53,20 @@ from src.response.answers import answer_form
 from src.response.deviations import docx_row_headers
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, error_code, http_status
+from src.shared.progress import (
+    StageDef,
+    ensure_stages,
+    fail_running,
+    finish_job,
+    finish_stage,
+    record_unit,
+    reset_running,
+    reset_stage,
+    restart_stage,
+    set_total,
+    start_stage,
+    utc_now,
+)
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import (
     DraftDeviation,
@@ -99,6 +113,17 @@ STEP_LABELS: Final = {
     "writing": "output writing",
 }
 TERMINAL: Final = (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)
+# The stages the page shows, one per step (same keys as ``steps.STEPS``). Labels are fixed text;
+# the page adds the counts ("3 of 6 files") and the timing.
+STAGES: Final = (
+    StageDef("template_parsing", "Reading the marked templates"),
+    StageDef("indexing", "Indexing source files", "files"),
+    StageDef("summary", "Analysing the tender summary and risks", "summary groups"),
+    StageDef("field_extraction", "Extracting values for the template fields", "field groups"),
+    StageDef("catalog_suggestions", "Adding catalog suggestions", "templates"),
+    StageDef("form_answering", "Drafting answers in the Contractor's forms", "templates"),
+    StageDef("writing", "Writing the output files", "files"),
+)
 
 # Output layout served by the web API: ``outputs/<kind>/<package_id>/<name>`` (see
 # ``webapp.models.OutputKind``; a test keeps these in step). XLSX quote templates become filled
@@ -109,6 +134,7 @@ KIND_SUMMARY_REPORT: Final = "summary_report"
 OUTPUT_KINDS: Final = (KIND_FILLED_TEMPLATE, KIND_DRAFT_ANSWERS, KIND_SUMMARY_REPORT)
 REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
+_SUGGEST: Final = "catalog_suggestions"
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._() -]+")
@@ -200,6 +226,7 @@ class ProcessingBackend(Protocol):
     async def get_package(self, package_id: str) -> PreparedPackage: ...
     async def get_job(self, message: JobMessage) -> Job: ...
     async def save_job(self, job: Job) -> None: ...
+    async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None: ...
     async def read_prepared(self, package_id: str, file_id: str) -> bytes: ...
     async def load_profile(self) -> ManufacturerProfile: ...
 
@@ -563,12 +590,23 @@ def _advance(job: Job, step: str) -> None:
     job.current_step = next((s for s in STEPS if s not in job.completed_steps), None)
 
 
+def _move_stages(job: Job, finished: str) -> None:
+    """End the finished step's stage and start the next one (both are safe to repeat)."""
+    now = utc_now()
+    finish_stage(job, finished, now)
+    if job.current_step is not None:
+        start_stage(job, job.current_step, now)
+
+
 async def _reject(backend: ProcessingBackend, job: Job, step: str, text: str) -> Plan:
     job.status = JobStatus.FAILED
     job.current_step = step
     error = JobError(step=step, message=text)
     if error not in job.errors:
         job.errors.append(error)
+    now = utc_now()
+    fail_running(job, now)
+    finish_job(job, now)
     await backend.save_job(job)
     log.info("processing.rejected", job_id=job.job_id, package_id=job.package_id, step=step)
     return Plan(stop=True)
@@ -597,7 +635,10 @@ async def _cancel(backend: ProcessingBackend, job: Job) -> None:
     await _remove_outputs(backend, job.package_id)
     if "writing" in job.completed_steps:  # its files are gone; the timing and usage stay
         job.completed_steps.remove("writing")
+        reset_stage(job, "writing")
+    reset_running(job)  # a stage started at this boundary never ran
     job.status, job.cancel_requested, job.current_step = JobStatus.CANCELLED, True, None
+    finish_job(job, utc_now())
     await backend.save_job(job)
     log.info("processing.cancelled", package_id=job.package_id, job_id=job.job_id)
 
@@ -630,6 +671,19 @@ async def start_processing(
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
             return Plan(stop=True)
+        records = await _records(backend.outputs, package.id)
+        _sync(job, records, settings, _job_issues(package, records))
+        # A retry carries the earlier attempt's list; its writing is done only once written again.
+        if "writing" in job.completed_steps:
+            job.completed_steps.remove("writing")
+        now = utc_now()
+        # A re-delivered start for a Job that is already running keeps its clock, stages and counts.
+        if job.status is JobStatus.QUEUED or not job.stages:
+            job.started_at, job.finished_at = now, None
+            ensure_stages(job, STAGES, now)
+            restart_stage(job, "template_parsing", now)
+        set_total(job, "indexing", len(_sources(package)))
+        set_total(job, "summary", len(GROUPS))
         if package.preparation_status != "prepared":
             return await _reject(
                 backend, job, "template_parsing", "Prepare the package before processing it."
@@ -661,13 +715,13 @@ async def start_processing(
                 )
             refs.append(TemplateRef(id=file.id, groups=len(template_groups(template))))
 
-        records = await _records(backend.outputs, package.id)
-        _sync(job, records, settings, _job_issues(package, records))
-        # A retry carries the earlier attempt's list; its writing is done only once written again.
-        if "writing" in job.completed_steps:
-            job.completed_steps.remove("writing")
+        set_total(job, "field_extraction", sum(ref.groups for ref in refs))
+        set_total(job, "catalog_suggestions", len(refs))
+        set_total(job, "form_answering", len(refs))
+        set_total(job, "writing", len(refs) + 1)  # each template plus the summary report
         job.timings["template_parsing"] = time.monotonic() - started
         _advance(job, "template_parsing")
+        _move_stages(job, "template_parsing")
         # A cancel that arrived while the templates were read is honoured at this boundary.
         if _cancel_requested(await backend.get_package(message.package_id), message.job_id):
             await _cancel(backend, job)
@@ -699,6 +753,7 @@ async def index_source(
         path = indexed_path(package.id, file_id)
         cached = await _read(backend.outputs, path, StepUsage)
         if cached is not None:
+            await record_unit(backend, message, "indexing", file_id, step="indexing")
             return cached
         outcome = await index_file(
             package_id=package.id,
@@ -721,6 +776,7 @@ async def index_source(
         )
         result = StepUsage(usage=usage, seconds=outcome.duration_seconds)
         await _write(backend.outputs, path, result)
+        await record_unit(backend, message, "indexing", file_id, step="indexing")
         return result
 
 
@@ -735,6 +791,10 @@ async def summarise(
         if cached is not None:
             return _usage_of(cached)
         started = time.monotonic()
+
+        async def group_done(key: str) -> None:
+            await record_unit(backend, message, "summary", key, step="summary")
+
         analysis = await build_tender_summary(
             package_id=package.id,
             files=list(_sources(package).values()),
@@ -743,6 +803,7 @@ async def summarise(
             outputs=backend.outputs,
             model=backend.structured_model,
             settings=settings,
+            on_group_done=group_done,
         )
         artifact = SummaryArtifact(
             summary=analysis.summary,
@@ -767,8 +828,10 @@ async def extract_template_group(
     with _guard("field_extraction", message):
         package = await _require_current(backend, message)
         path = group_path(package.id, file_id, group_no)
+        unit = f"{file_id}:{group_no}"
         cached = await _read(backend.outputs, path, GroupArtifact)
         if cached is not None:
+            await record_unit(backend, message, "field_extraction", unit, step="field_extraction")
             return _usage_of(cached)
         groups = template_groups(await _load_template(backend, package, file_id))
         if not 0 <= group_no < len(groups):
@@ -790,6 +853,7 @@ async def extract_template_group(
             issues=_excluded_issues("field_extraction", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)
+        await record_unit(backend, message, "field_extraction", unit, step="field_extraction")
         return _usage_of(artifact)
 
 
@@ -802,6 +866,7 @@ async def suggest_template(
         path = suggestions_path(package.id, file_id)
         cached = await _read(backend.outputs, path, SuggestionArtifact)
         if cached is not None:
+            await record_unit(backend, message, _SUGGEST, file_id, step=_SUGGEST)
             return _usage_of(cached)
         template = await _load_template(backend, package, file_id)
         groups = [
@@ -825,6 +890,7 @@ async def suggest_template(
             issues=_excluded_issues("catalog_suggestions", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)
+        await record_unit(backend, message, _SUGGEST, file_id, step=_SUGGEST)
         return _usage_of(artifact)
 
 
@@ -837,6 +903,7 @@ async def answer_template(
         path = answers_path(package.id, file_id)
         cached = await _read(backend.outputs, path, AnswerArtifact)
         if cached is not None:
+            await record_unit(backend, message, "form_answering", file_id, step="form_answering")
             return _usage_of(cached)
         started = time.monotonic()
         template = await _load_template(backend, package, file_id)
@@ -870,6 +937,7 @@ async def answer_template(
             ],
         )
         await _write(backend.outputs, path, artifact)
+        await record_unit(backend, message, "form_answering", file_id, step="form_answering")
         log.info(
             "processing.form_answered",
             package_id=package.id,
@@ -902,6 +970,7 @@ async def write_template(
             raise ValueError("Unsupported template format")
         kind, name = output_names(package.files)[file_id]
         await backend.outputs.write(output_path(package.id, kind, name), content)
+        await record_unit(backend, message, "writing", file_id, step="writing")
         return StepUsage(seconds=time.monotonic() - started)
 
 
@@ -939,6 +1008,7 @@ async def write_report(
         await backend.outputs.write(
             output_path(package.id, KIND_SUMMARY_REPORT, REPORT_NAME), content
         )
+        await record_unit(backend, message, "writing", "report", step="writing")
         return StepUsage(seconds=time.monotonic() - started)
 
 
@@ -975,6 +1045,7 @@ async def record_step(
         records = await _records(backend.outputs, package.id)
         _sync(job, records, settings, _job_issues(package, records))
         _advance(job, step)
+        _move_stages(job, step)
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
             return False
@@ -1015,6 +1086,10 @@ async def complete_processing(
             await _cancel(backend, job)
             return
         job.status, job.progress_percent, job.current_step = JobStatus.SUCCEEDED, 100, None
+        now = utc_now()
+        for stage in STAGES:  # every step is recorded (checked above): close any stage left open
+            finish_stage(job, stage.key, now)
+        finish_job(job, now)
         await backend.save_job(job)
         log.info(
             "processing.succeeded",
@@ -1044,6 +1119,9 @@ async def fail_processing(
     if error not in job.errors:
         job.errors.append(error)
     job.status = JobStatus.FAILED
+    now = utc_now()
+    fail_running(job, now)
+    finish_job(job, now)
     try:
         _sync(job, await _records(backend.outputs, message.package_id), settings)
     except Exception as exc:

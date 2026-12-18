@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import random
+from collections.abc import Callable
 from contextlib import AsyncExitStack
 from typing import Any, Self
 
@@ -15,6 +18,7 @@ from src.ingestion.extract import (
 )
 from src.shared import clients
 from src.shared.config import Settings
+from src.shared.progress import merge_stages
 from src.shared.schemas import (
     Job,
     JobMessage,
@@ -23,6 +27,18 @@ from src.shared.schemas import (
     PreparationIssue,
     PreparedPackage,
 )
+
+UPDATE_ATTEMPTS = 8
+
+
+def _job_body(job: Job, stored: dict[str, Any]) -> dict[str, Any]:
+    """The Job to write, keeping top-level fields a newer writer added that this version drops."""
+    unknown = {
+        k: v
+        for k, v in stored.items()
+        if k not in Job.model_fields and k != "id" and not k.startswith("_")
+    }
+    return {**unknown, **job.model_dump(mode="json"), "id": job.job_id}
 
 
 class PreparationBackends:
@@ -121,27 +137,58 @@ class PreparationBackends:
 
     async def get_job(self, message: JobMessage) -> Job:
         item = await self.jobs.read_item(item=message.job_id, partition_key=message.package_id)
-        return Job.model_validate(
-            {k: v for k, v in item.items() if k != "id" and not k.startswith("_")}
-        )
+        return Job.from_document({k: v for k, v in item.items() if k != "id"})
+
+    async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None:
+        """Read-modify-write one Job under its ETag, for the parallel activities' counters.
+
+        ``change`` must be idempotent and touch only what the caller owns. A finished Job is never
+        changed, and a change that alters nothing is not written.
+        """
+        for attempt in range(UPDATE_ATTEMPTS):
+            item: dict[str, Any] = await self.jobs.read_item(
+                item=message.job_id, partition_key=message.package_id
+            )
+            job = Job.from_document({k: v for k, v in item.items() if k != "id"})
+            if job.status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+                return
+            before = job.model_dump(mode="json")
+            change(job)
+            if job.model_dump(mode="json") == before:
+                return
+            try:
+                await self.jobs.replace_item(
+                    item=job.job_id,
+                    body=_job_body(job, item),
+                    etag=str(item["_etag"]),
+                    match_condition=MatchConditions.IfNotModified,
+                )
+                return
+            except CosmosAccessConditionFailedError:
+                await asyncio.sleep(random.uniform(0.05, 0.05 * (attempt + 2)))
+        raise RuntimeError("Job update conflicted")
 
     async def save_job(self, job: Job) -> None:
         for _ in range(5):
             item: dict[str, Any] = await self.jobs.read_item(
                 item=job.job_id, partition_key=job.package_id
             )
-            stored = Job.model_validate(
-                {k: v for k, v in item.items() if k != "id" and not k.startswith("_")}
-            )
+            stored = Job.from_document({k: v for k, v in item.items() if k != "id"})
             # Overlapping deliveries must never undo a terminal state or regress progress.
             if stored.status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
                 return
             if job.status == JobStatus.RUNNING and job.progress_percent < stored.progress_percent:
                 return
+            # Apply only this caller's stage changes to what is stored now (see merge_stages).
+            write = job
+            if job.stages_read is not None:
+                write = job.model_copy(
+                    update={"stages": merge_stages(job.stages_read, job.stages, stored.stages)}
+                )
             try:
                 await self.jobs.replace_item(
                     item=job.job_id,
-                    body={**job.model_dump(mode="json"), "id": job.job_id},
+                    body=_job_body(write, item),
                     etag=str(item["_etag"]),
                     match_condition=MatchConditions.IfNotModified,
                 )

@@ -8,6 +8,7 @@ import { Dropzone } from "./Dropzone";
 import { FileTable } from "./FileTable";
 import { OutputsPanel } from "./OutputsPanel";
 import { ProcessingPanel } from "./ProcessingPanel";
+import { StageList, undisplayedErrors } from "./StageList";
 
 interface Props {
   id: string;
@@ -191,26 +192,61 @@ function PreparationJobStatus({ pkg }: { pkg: PackageDoc }) {
     () => requested,
     [pkg.id, pkg.preparation_job_id, pkg.preparation_status],
   );
+  const stages = job.data?.stages ?? [];
+  const errors = job.data?.errors ?? [];
   return (
-    <div role={requested ? "status" : undefined}>
+    <div>
       {requested && (
         <>
-          <p>
+          <p role="status">
             <strong>Preparing the package.</strong> You can close the browser and come back; the file
             list appears here when preparation has finished.
           </p>
           <progress value={job.data?.progress_percent ?? 0} max={100} aria-label="Preparation progress" />
         </>
       )}
+      {stages.length > 0 && (
+        <StageList
+          stages={stages}
+          active={requested}
+          startedAt={job.data?.started_at}
+          finishedAt={job.data?.finished_at}
+          errors={errors}
+        />
+      )}
       {job.error && (
         <p className="error" role="alert">
           Could not load the preparation job: {job.error}
         </p>
       )}
-      {job.data?.errors.map((e, i) => (
+      {undisplayedErrors(stages, errors).map((e, i) => (
         <p key={i} className="error" role="alert">{e.message}</p>
       ))}
     </div>
+  );
+}
+
+/** What preparation did and how long each stage took; it stays available once the package is prepared. */
+function PreparationSummary({ pkg }: { pkg: PackageDoc }) {
+  const api = useApi();
+  // The package is published before the worker's final Job save, so poll until the Job has ended.
+  const job = usePolling<Job | null>(
+    () => (pkg.preparation_job_id ? api.getJob(pkg.id, pkg.preparation_job_id) : Promise.resolve(null)),
+    (current) => current !== null && isJobActive(current),
+    [pkg.id, pkg.preparation_job_id],
+  );
+  const stages = job.data?.stages ?? [];
+  if (stages.length === 0) return null;
+  return (
+    <details>
+      <summary>Preparation details</summary>
+      <StageList
+        stages={stages}
+        active={isJobActive(job.data)}
+        startedAt={job.data?.started_at}
+        finishedAt={job.data?.finished_at}
+      />
+    </details>
   );
 }
 
@@ -263,6 +299,7 @@ function Prepared({
     <>
       <section aria-labelledby="roles-title">
         <h3 id="roles-title">2. Choose templates</h3>
+        <PreparationSummary pkg={pkg} />
         <p className="muted">
           Mark the forms the Manufacturer should fill. Only XLSX and DOCX forms are supported; all
           other files are read as sources.

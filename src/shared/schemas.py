@@ -6,11 +6,12 @@ from these models into ``src/shared/json_schemas/`` (see ``schema_export``).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Final, Literal
+from typing import Annotated, Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 SCHEMA_VERSION: Final = 1
 SchemaVersion = Literal[1]
@@ -363,6 +364,42 @@ class JobError(ContractModel):
     message: str  # user-readable; never document content
 
 
+class StageStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    SKIPPED = "skipped"  # nothing to do in this stage (for example no templates are marked)
+
+
+class StageProgress(BaseModel):
+    """One visible stage of a preparation or processing run: fixed label, counts and timing.
+
+    Content-free by construction: ``label`` and ``unit`` are fixed worker strings, ``done_units``
+    holds opaque IDs (file ids, ``<file id>:<group number>``) so a replayed activity cannot count
+    a unit twice, and ``done`` never exceeds ``total``. Unknown fields are kept (not rejected), so
+    a reader or writer that is older than the other side still loads and rewrites the Job intact.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    key: str
+    label: str
+    status: StageStatus = StageStatus.PENDING
+    unit: str | None = None  # what ``done``/``total`` count, for example "files"
+    done: int = Field(default=0, ge=0)
+    total: int | None = Field(default=None, ge=0)
+    done_units: list[str] = Field(default_factory=list)
+    started_at: datetime | None = None
+    duration_seconds: float | None = Field(default=None, ge=0)  # set once the stage has ended
+
+    @model_validator(mode="after")
+    def _within_total(self) -> StageProgress:
+        if self.total is not None and self.done > self.total:
+            raise ValueError("done must not exceed total")
+        return self
+
+
 class Job(ContractModel):
     job_id: str
     package_id: str
@@ -379,6 +416,35 @@ class Job(ContractModel):
     # Findings that do not fail the Job, for example passages excluded after a content-filter
     # rejection (code `passage_excluded`). Never document text.
     issues: list[PreparationIssue] = Field(default_factory=list)
+    # Live, content-free progress (UX-01). All optional so older documents and writers still load.
+    stages: list[StageProgress] = Field(default_factory=list)
+    started_at: datetime | None = None  # when this attempt started work
+    finished_at: datetime | None = None  # when this attempt reached a final state
+    # The stages as loaded, so a save can tell what the caller changed from what others wrote.
+    _stages_read: list[StageProgress] | None = PrivateAttr(default=None)
+
+    @property
+    def stages_read(self) -> list[StageProgress] | None:
+        return self._stages_read
+
+    @classmethod
+    def from_document(cls, item: Mapping[str, Any]) -> Job:
+        """Load a stored Job, tolerating fields this version does not know yet.
+
+        The web app and the worker share this schema but are published separately: a document
+        written by a newer side must not make the older side reject the whole Job. Unknown
+        top-level fields are dropped (the worker's writes keep them), and stage data this version
+        cannot read, for example an unknown stage status, is dropped too: only the stage display
+        resets, and the page shows the plain step list.
+        """
+        data = {k: v for k, v in item.items() if k in cls.model_fields}
+        try:
+            job = cls.model_validate(data)
+        except ValueError:
+            data.pop("stages", None)
+            job = cls.model_validate(data)
+        job._stages_read = [s.model_copy(deep=True) for s in job.stages]
+        return job
 
 
 class JobMessage(ContractModel):
