@@ -129,6 +129,18 @@ describe("ProcessingPanel with stages", () => {
     expect(screen.getByText("Retry")).toBeTruthy();
   });
 
+  it("keeps an error visible when its stage is not the failed one (a retry that failed early)", () => {
+    const failed: Job = {
+      ...job,
+      status: "failed",
+      stages: [stage({ key: "template_parsing", label: "Reading the marked templates", status: "done", started_at: iso(0), duration_seconds: 3 })],
+      errors: [{ step: "template_parsing", message: "Template could not be read." }],
+    };
+    render(<ProcessingPanel job={failed} busy={false} onRetry={vi.fn()} onCancel={vi.fn()} />);
+    expect(screen.getAllByText(/Template could not be read\./)).toHaveLength(1);
+    expect(screen.getByRole("alert").textContent).toContain("Template could not be read.");
+  });
+
   it("falls back to the step list for a job without stage data", () => {
     const { stages: _omitted, started_at: _s, finished_at: _f, ...older } = job;
     void _omitted; void _s; void _f;

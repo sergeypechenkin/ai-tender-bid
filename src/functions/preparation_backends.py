@@ -30,6 +30,16 @@ from src.shared.schemas import (
 UPDATE_ATTEMPTS = 8
 
 
+def _job_body(job: Job, stored: dict[str, Any]) -> dict[str, Any]:
+    """The Job to write, keeping top-level fields a newer writer added that this version drops."""
+    unknown = {
+        k: v
+        for k, v in stored.items()
+        if k not in Job.model_fields and k != "id" and not k.startswith("_")
+    }
+    return {**unknown, **job.model_dump(mode="json"), "id": job.job_id}
+
+
 class PreparationBackends:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -148,7 +158,7 @@ class PreparationBackends:
             try:
                 await self.jobs.replace_item(
                     item=job.job_id,
-                    body={**job.model_dump(mode="json"), "id": job.job_id},
+                    body=_job_body(job, item),
                     etag=str(item["_etag"]),
                     match_condition=MatchConditions.IfNotModified,
                 )
@@ -171,7 +181,7 @@ class PreparationBackends:
             try:
                 await self.jobs.replace_item(
                     item=job.job_id,
-                    body={**job.model_dump(mode="json"), "id": job.job_id},
+                    body=_job_body(job, item),
                     etag=str(item["_etag"]),
                     match_condition=MatchConditions.IfNotModified,
                 )

@@ -86,7 +86,8 @@
       "type": "object"
     },
     "StageProgress": {
-      "description": "One visible stage of a preparation or processing run: fixed label, counts and timing.\n\nContent-free by construction: ``label`` and ``unit`` are fixed worker strings, ``done_units``\nholds opaque IDs (file ids, ``<file id>:<group number>``) so a replayed activity cannot count\na unit twice, and ``done`` never exceeds ``total``. Unknown fields are ignored so a reader\nthat is older than the writer still loads the Job.",
+      "additionalProperties": true,
+      "description": "One visible stage of a preparation or processing run: fixed label, counts and timing.\n\nContent-free by construction: ``label`` and ``unit`` are fixed worker strings, ``done_units``\nholds opaque IDs (file ids, ``<file id>:<group number>``) so a replayed activity cannot count\na unit twice, and ``done`` never exceeds ``total``. Unknown fields are kept (not rejected), so\na reader or writer that is older than the other side still loads and rewrites the Job intact.",
       "properties": {
         "done": {
           "default": 0,

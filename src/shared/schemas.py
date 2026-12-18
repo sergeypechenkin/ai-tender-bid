@@ -377,11 +377,11 @@ class StageProgress(BaseModel):
 
     Content-free by construction: ``label`` and ``unit`` are fixed worker strings, ``done_units``
     holds opaque IDs (file ids, ``<file id>:<group number>``) so a replayed activity cannot count
-    a unit twice, and ``done`` never exceeds ``total``. Unknown fields are ignored so a reader
-    that is older than the writer still loads the Job.
+    a unit twice, and ``done`` never exceeds ``total``. Unknown fields are kept (not rejected), so
+    a reader or writer that is older than the other side still loads and rewrites the Job intact.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="allow")
 
     key: str
     label: str

@@ -33,6 +33,16 @@ function timeText(stage: Stage, now: number): string | null {
   return null;
 }
 
+/** Errors the stage list does not show: a failed stage shows the first error recorded for its step. */
+export function undisplayedErrors(stages: Stage[], errors: JobError[]): JobError[] {
+  const shown = new Set<JobError>();
+  for (const stage of stages) {
+    const error = stage.status === "failed" ? errors.find((e) => e.step === stage.key) : undefined;
+    if (error) shown.add(error);
+  }
+  return errors.filter((e) => !shown.has(e));
+}
+
 /** Compact stage list: label, counter and time per stage; the running one ticks live. */
 export function StageList({ stages, active, startedAt, finishedAt, errors }: Props) {
   const running = stages.find((s) => s.status === "running");

@@ -1,6 +1,6 @@
 import type { Job, JobStatus } from "../api/types";
 import { formatCost, isJobActive, stepLabel } from "../lib/format";
-import { StageList } from "./StageList";
+import { StageList, undisplayedErrors } from "./StageList";
 
 const STATUS_TEXT: Record<JobStatus, string> = {
   queued: "Queued",
@@ -23,9 +23,8 @@ export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
   const steps = [...job.completed_steps];
   for (const s of [job.current_step, ...failedSteps]) if (s && !steps.includes(s)) steps.push(s);
   const stages = job.stages ?? [];
-  const stageKeys = new Set(stages.map((s) => s.key));
-  // With a stage list, an error that belongs to a stage is shown on that stage.
-  const otherErrors = stages.length ? job.errors.filter((e) => !stageKeys.has(e.step)) : job.errors;
+  // With a stage list, an error is shown on its failed stage; any other error stays in the list.
+  const otherErrors = stages.length ? undisplayedErrors(stages, job.errors) : job.errors;
 
   return (
     <section aria-labelledby="progress-title">

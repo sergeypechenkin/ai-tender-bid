@@ -145,6 +145,12 @@ async def test_replayed_activities_do_not_double_count(
     indexing = stages(world.job)["indexing"]
     assert indexing.status is StageStatus.RUNNING
     assert indexing.done == indexing.total == len(plan["sources"])
+    # A re-delivered start keeps the attempt clock, the running stage and its counts.
+    clock_before, indexing_before = world.job.started_at, indexing.model_copy(deep=True)
+    await functions["processing_start_activity"](ids)
+    assert world.job.started_at == clock_before
+    assert stages(world.job)["indexing"] == indexing_before
+    assert stages(world.job)["template_parsing"].status is StageStatus.DONE
     # Recording the step twice keeps the first duration and starts the next stage once.
     results = [{"usage": [], "seconds": 0.0, "rejections": {}, "issues": []}] * len(plan["sources"])
     for _ in range(2):
@@ -364,6 +370,58 @@ def test_a_job_with_unknown_or_unreadable_stage_data_still_loads() -> None:
     assert Job.from_document(stored).stages == []
     old = Job.from_document({"job_id": "j", "package_id": "p"})  # written before stages existed
     assert old.stages == [] and old.started_at is None and old.finished_at is None
+
+
+async def test_worker_writes_keep_fields_a_newer_writer_added() -> None:
+    from azure.core import MatchConditions
+
+    from src.functions.preparation_backends import PreparationBackends
+
+    class Container:
+        def __init__(self) -> None:
+            self.item: dict[str, Any] = {
+                "id": "j",
+                "_etag": "e1",
+                "job_id": "j",
+                "package_id": "p",
+                "status": "running",
+                "added_later": {"keep": True},
+                "stages": [
+                    {
+                        "key": "a",
+                        "label": "A",
+                        "status": "running",
+                        "unit": "files",
+                        "total": 2,
+                        "stage_added_later": 7,
+                    }
+                ],
+            }
+            self.written: list[dict[str, Any]] = []
+
+        async def read_item(self, item: str, partition_key: str) -> dict[str, Any]:
+            return dict(self.item)
+
+        async def replace_item(self, **kwargs: Any) -> None:
+            assert (
+                kwargs["etag"] == "e1"
+                and kwargs["match_condition"] is MatchConditions.IfNotModified
+            )
+            self.written.append(kwargs["body"])
+
+    container = Container()
+    backend = PreparationBackends.__new__(PreparationBackends)
+    backend.jobs = container  # type: ignore[assignment]
+    message = JobMessage(job_id="j", package_id="p")
+    await backend.update_job(message, lambda job: mark_unit(job, "a", "f1"))
+    job = await backend.get_job(message)
+    job.progress_percent = 40
+    await backend.save_job(job)
+    for body in container.written:
+        assert body["added_later"] == {"keep": True}
+        assert body["stages"][0]["stage_added_later"] == 7
+    assert container.written[0]["stages"][0]["done_units"] == ["f1"]
+    assert len(container.written) == 2
 
 
 async def test_the_web_job_store_reads_documents_from_a_newer_worker() -> None:

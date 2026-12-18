@@ -677,11 +677,13 @@ async def start_processing(
         if "writing" in job.completed_steps:
             job.completed_steps.remove("writing")
         now = utc_now()
-        job.started_at, job.finished_at = now, None
-        ensure_stages(job, STAGES, now)
+        # A re-delivered start for a Job that is already running keeps its clock, stages and counts.
+        if job.status is JobStatus.QUEUED or not job.stages:
+            job.started_at, job.finished_at = now, None
+            ensure_stages(job, STAGES, now)
+            restart_stage(job, "template_parsing", now)
         set_total(job, "indexing", len(_sources(package)))
         set_total(job, "summary", len(GROUPS))
-        restart_stage(job, "template_parsing", now)
         if package.preparation_status != "prepared":
             return await _reject(
                 backend, job, "template_parsing", "Prepare the package before processing it."
