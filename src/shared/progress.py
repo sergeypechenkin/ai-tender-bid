@@ -152,6 +152,46 @@ def reset_unfinished(job: Job) -> None:
             _clear(stage)
 
 
+def merge_stages(
+    read: Sequence[StageProgress], mine: Sequence[StageProgress], fresh: Sequence[StageProgress]
+) -> list[StageProgress]:
+    """Three-way merge of a caller's stage changes onto the stages stored right now.
+
+    ``read`` is what the caller loaded, ``mine`` what it wants to save, ``fresh`` what is stored
+    at save time. A stage the caller did not change keeps its stored (possibly newer) state, so an
+    older snapshot never erases counted units, start times or durations written by an overlapping
+    delivery. A stage only the caller changed is taken as it is; where both changed, an ended
+    stored stage wins and a running one keeps the units of both sides and the earlier start.
+    """
+    before = {s.key: s for s in read}
+    stored = {s.key: s for s in fresh}
+    merged: list[StageProgress] = []
+    for stage in mine:
+        base, now = before.get(stage.key), stored.get(stage.key)
+        if now is None or base is None or now == base:
+            merged.append(stage)
+        elif stage == base:
+            merged.append(now)
+        elif now.status in ENDED:
+            merged.append(now)
+        else:
+            units = [*stage.done_units, *(u for u in now.done_units if u not in stage.done_units)]
+            if stage.total is not None:
+                units = units[: stage.total]
+            starts = [t for t in (stage.started_at, now.started_at) if t is not None]
+            merged.append(
+                stage.model_copy(
+                    update={
+                        "done_units": units,
+                        "done": len(units),
+                        "started_at": min(starts) if starts else None,
+                    },
+                    deep=True,
+                )
+            )
+    return merged
+
+
 async def record_unit(
     backend: JobUpdater, message: JobMessage, key: str, unit: str, *, step: str
 ) -> None:

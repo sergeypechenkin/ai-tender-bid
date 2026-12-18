@@ -11,7 +11,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 SCHEMA_VERSION: Final = 1
 SchemaVersion = Literal[1]
@@ -420,6 +420,12 @@ class Job(ContractModel):
     stages: list[StageProgress] = Field(default_factory=list)
     started_at: datetime | None = None  # when this attempt started work
     finished_at: datetime | None = None  # when this attempt reached a final state
+    # The stages as loaded, so a save can tell what the caller changed from what others wrote.
+    _stages_read: list[StageProgress] | None = PrivateAttr(default=None)
+
+    @property
+    def stages_read(self) -> list[StageProgress] | None:
+        return self._stages_read
 
     @classmethod
     def from_document(cls, item: Mapping[str, Any]) -> Job:
@@ -427,15 +433,18 @@ class Job(ContractModel):
 
         The web app and the worker share this schema but are published separately: a document
         written by a newer side must not make the older side reject the whole Job. Unknown
-        top-level fields are dropped, and stage data this version cannot read is dropped too
-        (the page then shows the plain step list).
+        top-level fields are dropped (the worker's writes keep them), and stage data this version
+        cannot read, for example an unknown stage status, is dropped too: only the stage display
+        resets, and the page shows the plain step list.
         """
         data = {k: v for k, v in item.items() if k in cls.model_fields}
         try:
-            return cls.model_validate(data)
+            job = cls.model_validate(data)
         except ValueError:
             data.pop("stages", None)
-            return cls.model_validate(data)
+            job = cls.model_validate(data)
+        job._stages_read = [s.model_copy(deep=True) for s in job.stages]
+        return job
 
 
 class JobMessage(ContractModel):

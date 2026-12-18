@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { renderToString } from "react-dom/server";
 import type { Job, Stage } from "./api/types";
 import { ProcessingPanel } from "./components/ProcessingPanel";
 import { StageList } from "./components/StageList";
@@ -73,6 +74,14 @@ describe("StageList", () => {
     });
     expect(screen.getByText("42 s")).toBeTruthy(); // total time is fixed once finished
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("renders the live region empty first and fills it once mounted, so the first stage is announced", () => {
+    const first = renderToString(<StageList stages={stages} active startedAt={iso(0)} />);
+    expect(first).toContain('aria-live="polite"');
+    expect(first).not.toContain("Indexing source files.");
+    const { container } = render(<StageList stages={stages} active startedAt={iso(0)} />);
+    expect(container.querySelector("[aria-live]")?.textContent).toBe("Indexing source files.");
   });
 
   it("announces only the running stage's label, never the timer", () => {
@@ -155,7 +164,8 @@ describe("format helpers", () => {
     expect(formatDuration(0)).toBe("0 s");
     expect(formatDuration(59.9)).toBe("59 s");
     expect(formatDuration(125)).toBe("2 min 05 s");
-    expect(formatDuration(3720)).toBe("1 h 02 min");
+    expect(formatDuration(3725)).toBe("1 h 02 min 05 s");
+    expect(formatDuration(3720)).toBe("1 h 02 min 00 s");
     expect(formatDuration(-4)).toBe("0 s");
     expect(elapsedSeconds(iso(10), START)).toBe(0); // a start in the future (clock skew)
     expect(elapsedSeconds(null, START)).toBeNull();

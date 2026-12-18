@@ -83,7 +83,9 @@ be left behind; it is inert (its message is skipped for a missing package) and C
   computes elapsed time in the browser from `started_at`, so a browser clock that differs from the
   server's makes the timers read slightly off (never negative). The web app loads Jobs with
   `Job.from_document`, which ignores unknown fields; publish the web app and the worker together when
-  a shared schema changes ([runbook](../../docs/runbook.md#4-publish-worker-code)).
+  a shared schema changes ([runbook](../../docs/runbook.md#4-publish-worker-code)). A stored stage
+  with a status this version does not know resets the stage display only: the page falls back to the
+  plain step list, and the next worker save rebuilds the stages from the recorded steps.
 - **Pipeline implemented, not live-accepted.** The Durable pipeline (ORC-01, #37) writes outputs and
   advances the Job once the worker's starter is enabled (see the
   [worker runbook](../../infra/modules/worker/README.md#processing-pipeline-orc-01)); while the starter is

@@ -23,8 +23,10 @@ from src.functions.steps import STEPS
 from src.shared.progress import (
     StageDef,
     ensure_stages,
+    fail_running,
     finish_stage,
     mark_unit,
+    merge_stages,
     reset_unfinished,
     set_total,
     start_stage,
@@ -370,6 +372,88 @@ def test_a_job_with_unknown_or_unreadable_stage_data_still_loads() -> None:
     assert Job.from_document(stored).stages == []
     old = Job.from_document({"job_id": "j", "package_id": "p"})  # written before stages existed
     assert old.stages == [] and old.started_at is None and old.finished_at is None
+
+
+async def test_a_stale_snapshot_never_overwrites_newer_stage_state() -> None:
+    from src.functions.preparation_backends import PreparationBackends
+
+    class Container:
+        def __init__(self) -> None:
+            self.item: dict[str, Any] = {
+                "id": "j",
+                "_etag": "e0",
+                "job_id": "j",
+                "package_id": "p",
+                "status": "running",
+                "stages": [
+                    {
+                        "key": "indexing",
+                        "label": "I",
+                        "status": "running",
+                        "unit": "files",
+                        "total": 3,
+                        "started_at": T0.isoformat(),
+                    },
+                    {"key": "summary", "label": "S", "status": "pending"},
+                ],
+            }
+            self.version = 0
+
+        async def read_item(self, item: str, partition_key: str) -> dict[str, Any]:
+            copy: dict[str, Any] = json.loads(json.dumps(self.item))
+            return copy
+
+        async def replace_item(self, **kwargs: Any) -> None:
+            assert kwargs["etag"] == self.item["_etag"]
+            self.version += 1
+            self.item = {**kwargs["body"], "_etag": f"e{self.version}"}
+
+    container = Container()
+    backend = PreparationBackends.__new__(PreparationBackends)
+    backend.jobs = container  # type: ignore[assignment]
+    message = JobMessage(job_id="j", package_id="p")
+
+    # A sequential activity loads the Job; overlapping deliveries then count two files.
+    snapshot = await backend.get_job(message)
+
+    def count_two(j: Job) -> None:
+        mark_unit(j, "indexing", "f1")
+        mark_unit(j, "indexing", "f2")
+
+    await backend.update_job(message, count_two)
+    start_stage(snapshot, "summary", T0 + timedelta(seconds=5))
+    snapshot.progress_percent = 30
+    await backend.save_job(snapshot)
+    saved = stages(Job.from_document(container.item))
+    assert saved["indexing"].done_units == ["f1", "f2"] and saved["indexing"].done == 2
+    assert saved["indexing"].started_at == T0
+    assert saved["summary"].status is StageStatus.RUNNING
+    assert saved["summary"].started_at == T0 + timedelta(seconds=5)
+
+    # Another delivery finishes indexing meanwhile; a stale caller must not reopen or rewrite it.
+    stale = await backend.get_job(message)
+    await backend.update_job(
+        message, lambda j: finish_stage(j, "indexing", T0 + timedelta(seconds=7))
+    )
+    fail_running(stale, T0 + timedelta(seconds=99))
+    await backend.save_job(stale)
+    saved = stages(Job.from_document(container.item))
+    assert saved["indexing"].status is StageStatus.DONE
+    assert saved["indexing"].duration_seconds == 7
+    assert saved["summary"].status is StageStatus.FAILED  # the caller's own change still lands
+
+
+def test_merging_stage_changes_keeps_units_of_both_sides_and_the_earlier_start() -> None:
+    def stage(**over: Any) -> StageProgress:
+        return StageProgress(key="a", label="A", status=StageStatus.RUNNING, total=5, **over)
+
+    read = [stage(started_at=T0)]
+    mine = [stage(started_at=T0 + timedelta(seconds=3), done_units=["x"], done=1)]
+    fresh = [stage(started_at=T0, done_units=["y", "x"], done=2)]
+    (merged,) = merge_stages(read, mine, fresh)
+    assert merged.done_units == ["x", "y"] and merged.done == 2 and merged.started_at == T0
+    assert merge_stages(read, read, fresh) == fresh  # an unchanged stage keeps the stored state
+    assert merge_stages(read, mine, read) == mine  # nobody else changed it
 
 
 async def test_worker_writes_keep_fields_a_newer_writer_added() -> None:

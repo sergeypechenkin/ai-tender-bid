@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { JobError, Stage, StageStatus } from "../api/types";
 import { useNow } from "../hooks";
 import { elapsedSeconds, formatDuration, stageCounter } from "../lib/format";
@@ -47,6 +48,11 @@ export function undisplayedErrors(stages: Stage[], errors: JobError[]): JobError
 export function StageList({ stages, active, startedAt, finishedAt, errors }: Props) {
   const running = stages.find((s) => s.status === "running");
   const now = useNow(active);
+  // The live region is rendered empty first and filled after it is mounted, so even the first
+  // running stage is announced (a region inserted already populated is usually not read out).
+  const label = running ? `${running.label}.` : "";
+  const [announced, setAnnounced] = useState("");
+  useEffect(() => setAnnounced(label), [label]);
   const total = finishedAt
     ? elapsedSeconds(startedAt, Date.parse(finishedAt))
     : active
@@ -57,7 +63,7 @@ export function StageList({ stages, active, startedAt, finishedAt, errors }: Pro
     <div className="stage-list">
       {/* Only a change of the running stage is announced; the timers are not live regions. */}
       <p className="sr-only" aria-live="polite" aria-atomic="true">
-        {running ? `${running.label}.` : ""}
+        {announced}
       </p>
       {total !== null && (
         <p>

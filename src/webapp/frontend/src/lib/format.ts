@@ -41,14 +41,14 @@ export function isJobActive(job: Job | null): boolean {
   return job !== null && (job.status === "queued" || job.status === "running");
 }
 
-/** "45 s", "2 min 05 s", "1 h 02 min": whole seconds, never negative. */
+/** "45 s", "2 min 05 s", "1 h 02 min 05 s": whole seconds (so a live timer visibly ticks), never negative. */
 export function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   const two = (n: number) => String(n).padStart(2, "0");
-  if (h > 0) return `${h} h ${two(m)} min`;
+  if (h > 0) return `${h} h ${two(m)} min ${two(s)} s`;
   if (m > 0) return `${m} min ${two(s)} s`;
   return `${s} s`;
 }

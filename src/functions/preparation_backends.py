@@ -18,6 +18,7 @@ from src.ingestion.extract import (
 )
 from src.shared import clients
 from src.shared.config import Settings
+from src.shared.progress import merge_stages
 from src.shared.schemas import (
     Job,
     JobMessage,
@@ -178,10 +179,16 @@ class PreparationBackends:
                 return
             if job.status == JobStatus.RUNNING and job.progress_percent < stored.progress_percent:
                 return
+            # Apply only this caller's stage changes to what is stored now (see merge_stages).
+            write = job
+            if job.stages_read is not None:
+                write = job.model_copy(
+                    update={"stages": merge_stages(job.stages_read, job.stages, stored.stages)}
+                )
             try:
                 await self.jobs.replace_item(
                     item=job.job_id,
-                    body=_job_body(job, item),
+                    body=_job_body(write, item),
                     etag=str(item["_etag"]),
                     match_condition=MatchConditions.IfNotModified,
                 )
