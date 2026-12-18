@@ -50,6 +50,7 @@ from tests.extraction_harness import (
     build_package,
 )
 from tests.unit.test_catalog_suggestions import (
+    MISATTRIBUTED,
     OUTLET_L,
     STEAM,
     fixture_catalog,
@@ -83,11 +84,13 @@ API_REPEATS = 30
 CHAT_QUESTION = "Confidential question text about delivery"
 FILLABLE = (".xlsx", ".docx")
 
-# What a faithful model reports from the synthetic catalog: only the labelled suggestions.
+# What a model reports from the synthetic catalog: the labelled suggestions plus the PSV-103
+# values it once matched on a secondary attribute (SUG-04); code must not let those through.
 CATALOG_ANSWERS: dict[str, dict[tuple[str, str | None], list[tuple[str, str | None, str]]]] = {
     "package_a_xlsx_quote": {
         ("outlet_size", "PSV-102"): [("6", "inch", OUTLET_L)],
         ("orifice", "PSV-103"): [("J", None, STEAM)],
+        **MISATTRIBUTED,
     },
     "package_b_docx_form": {},
 }

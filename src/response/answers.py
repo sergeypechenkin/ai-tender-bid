@@ -15,7 +15,9 @@ one ``FieldValue`` whose status is decided here, in code:
   *points* to a summary item or a profile attribute; the value, its source and its status are
   decided in code. A summary value is used only if it occurs in that item's quote (verified by
   COM-01 against the document), otherwise the slot stays ``not_specified``. Profile data never
-  overrides package data; an unknown profile value stays ``[TBD]`` as ``manufacturer_decision``.
+  overrides package data and wins over a catalog suggestion (a suggestion is used only when the
+  profile has no value for the field); an unknown profile value stays ``[TBD]`` as
+  ``manufacturer_decision`` unless a suggestion exists.
 * Everything else is ``not_specified``. Missing information is a valid result.
 
 Document content, quotes and completions are never logged.
@@ -567,9 +569,15 @@ async def answer_form(
             answer = _from_summary(fd, key, proposal, source) if proposal and source else None
             rejected += answer is None
         else:
-            answer = suggested.get(key)
-            if answer is None and proposal is not None:
-                answer = _from_profile(profile, fd, key, proposal.profile_attribute)
+            # Static Manufacturer profile data beats a catalog suggestion; a [TBD] profile value
+            # is no value, so the suggestion (or else the [TBD] decision) stands.
+            from_profile = (
+                _from_profile(profile, fd, key, proposal.profile_attribute) if proposal else None
+            )
+            if from_profile is not None and from_profile.status is Status.PROFILE:
+                answer = from_profile
+            else:
+                answer = suggested.get(key) or from_profile
         resolved[key] = answer or _not_specified(
             key,
             current.notes if current else None,

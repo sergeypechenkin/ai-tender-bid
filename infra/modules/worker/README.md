@@ -314,7 +314,7 @@ cleanup, which deletes every top-level prefix for the package).
   differ between attempts.
 
 **Accounting and tracing.** Each step's usage is recorded per deployment and prompt
-(`field_extraction:1`, `tender_summary:1`, `catalog_suggestion:1`, `form_answering:1`, embeddings)
+(`field_extraction:1`, `tender_summary:1`, `catalog_suggestion:2`, `form_answering:1`, embeddings)
 with a `cost_estimate` from `model_prices` in `src/shared/config.py` (unknown deployment price gives
 `null`). `timings` hold cumulative worker seconds per step (parallel activities add up; not
 wall-clock). Logs carry IDs, counts, durations, tokens and cost only; activities raise a fixed
