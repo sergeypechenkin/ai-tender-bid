@@ -85,6 +85,104 @@
       "title": "PreparationIssue",
       "type": "object"
     },
+    "StageProgress": {
+      "description": "One visible stage of a preparation or processing run: fixed label, counts and timing.\n\nContent-free by construction: ``label`` and ``unit`` are fixed worker strings, ``done_units``\nholds opaque IDs (file ids, ``<file id>:<group number>``) so a replayed activity cannot count\na unit twice, and ``done`` never exceeds ``total``. Unknown fields are ignored so a reader\nthat is older than the writer still loads the Job.",
+      "properties": {
+        "done": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Done",
+          "type": "integer"
+        },
+        "done_units": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Done Units",
+          "type": "array"
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Seconds"
+        },
+        "key": {
+          "title": "Key",
+          "type": "string"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Started At"
+        },
+        "status": {
+          "$ref": "#/$defs/StageStatus",
+          "default": "pending"
+        },
+        "total": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Total"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        }
+      },
+      "required": [
+        "key",
+        "label"
+      ],
+      "title": "StageProgress",
+      "type": "object"
+    },
+    "StageStatus": {
+      "enum": [
+        "pending",
+        "running",
+        "done",
+        "failed",
+        "skipped"
+      ],
+      "title": "StageStatus",
+      "type": "string"
+    },
     "TokenUsage": {
       "additionalProperties": false,
       "properties": {
@@ -182,6 +280,19 @@
       "title": "Errors",
       "type": "array"
     },
+    "finished_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Finished At"
+    },
     "issues": {
       "items": {
         "$ref": "#/$defs/PreparationIssue"
@@ -209,6 +320,26 @@
       "default": 1,
       "title": "Schema Version",
       "type": "integer"
+    },
+    "stages": {
+      "items": {
+        "$ref": "#/$defs/StageProgress"
+      },
+      "title": "Stages",
+      "type": "array"
+    },
+    "started_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Started At"
     },
     "status": {
       "$ref": "#/$defs/JobStatus",

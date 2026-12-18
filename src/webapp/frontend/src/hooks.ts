@@ -64,3 +64,18 @@ export function usePolling<T>(
 
   return { data, error, loading, refresh };
 }
+
+/**
+ * The current time, re-read every second while `enabled`. It only drives the live elapsed timers
+ * (computed from recorded start times in the browser); it never causes a request.
+ */
+export function useNow(enabled: boolean, intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), intervalMs);
+    return () => clearInterval(timer);
+  }, [enabled, intervalMs]);
+  return now;
+}

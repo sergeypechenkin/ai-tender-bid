@@ -8,6 +8,7 @@ import { Dropzone } from "./Dropzone";
 import { FileTable } from "./FileTable";
 import { OutputsPanel } from "./OutputsPanel";
 import { ProcessingPanel } from "./ProcessingPanel";
+import { StageList } from "./StageList";
 
 interface Props {
   id: string;
@@ -191,25 +192,39 @@ function PreparationJobStatus({ pkg }: { pkg: PackageDoc }) {
     () => requested,
     [pkg.id, pkg.preparation_job_id, pkg.preparation_status],
   );
+  const stages = job.data?.stages ?? [];
+  const stageKeys = new Set(stages.map((s) => s.key));
+  const errors = job.data?.errors ?? [];
   return (
-    <div role={requested ? "status" : undefined}>
+    <div>
       {requested && (
         <>
-          <p>
+          <p role="status">
             <strong>Preparing the package.</strong> You can close the browser and come back; the file
             list appears here when preparation has finished.
           </p>
           <progress value={job.data?.progress_percent ?? 0} max={100} aria-label="Preparation progress" />
         </>
       )}
+      {stages.length > 0 && (
+        <StageList
+          stages={stages}
+          active={requested}
+          startedAt={job.data?.started_at}
+          finishedAt={job.data?.finished_at}
+          errors={errors}
+        />
+      )}
       {job.error && (
         <p className="error" role="alert">
           Could not load the preparation job: {job.error}
         </p>
       )}
-      {job.data?.errors.map((e, i) => (
-        <p key={i} className="error" role="alert">{e.message}</p>
-      ))}
+      {errors
+        .filter((e) => !stageKeys.has(e.step))
+        .map((e, i) => (
+          <p key={i} className="error" role="alert">{e.message}</p>
+        ))}
     </div>
   );
 }

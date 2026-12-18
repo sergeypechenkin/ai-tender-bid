@@ -41,6 +41,15 @@ th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid #e1e4e8; 
 .steps { list-style: none; padding: 0; }
 .steps .failed { color: #a4262c; }
 .steps .done { color: #107c10; }
+.stages { list-style: none; padding: 0; }
+.stages .stage { padding: 2px 0; }
+.stages .stage.pending, .stages .stage.skipped { color: #5b6370; }
+.stages .stage.running { font-weight: 600; }
+.stages .stage.running .muted { font-weight: 400; }
+.stages .stage.done .stage-state { color: #107c10; }
+.stages .stage.failed { color: #a4262c; }
+.stage-time { font-variant-numeric: tabular-nums; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .legend { list-style: none; padding: 0; }
 .legend li { display: flex; gap: 8px; align-items: center; padding: 2px 0; }
 .swatch { width: 18px; height: 18px; border: 1px solid #8a8f98; display: inline-block; }

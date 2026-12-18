@@ -37,6 +37,19 @@ describe("mockJob", () => {
     expect(end.cost_estimate).toBeGreaterThan(0);
   });
 
+  it("records one stage per step with the running stage's start time", () => {
+    const mid = mockJob("p", run(), 3 * STEP_SECONDS * 1000 + 100);
+    expect(mid.stages?.map((s) => s.status)).toEqual([
+      ...Array(3).fill("done"),
+      "running",
+      ...Array(MOCK_STEPS.length - 4).fill("pending"),
+    ]);
+    expect(mid.stages?.[3].started_at).toBe(new Date(3 * STEP_SECONDS * 1000).toISOString());
+    const failed = mockJob("p", run({ failAt: "extract_values" }), 60_000);
+    expect(failed.stages?.some((s) => s.status === "running")).toBe(false);
+    expect(failed.stages?.filter((s) => s.status === "failed")).toHaveLength(1);
+  });
+
   it("reports a readable failure at the configured step", () => {
     const job = mockJob("p", run({ failAt: "extract_values" }), 60_000);
     expect(job.status).toBe("failed");

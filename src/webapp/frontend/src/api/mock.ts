@@ -12,9 +12,10 @@ import type {
   OutputFile,
   PackageDoc,
   PackageFile,
+  Stage,
   UploadRecord,
 } from "./types";
-import { isFillable } from "../lib/format";
+import { isFillable, stepLabel } from "../lib/format";
 import { saveBlob } from "../lib/download";
 
 export const MOCK_STEPS = [
@@ -56,6 +57,16 @@ export function mockJob(packageId: string, run: MockRun, now: number): Job {
   const base = { job_id: run.jobId, package_id: packageId, attempt: run.attempt, timings: {} };
   const steps = (n: number) => MOCK_STEPS.slice(0, n) as string[];
   const cost = (n: number) => Math.round(n * COST_PER_STEP * 100) / 100;
+  // `open` is the stage that is running (or failed) after `n` finished ones; null when none is.
+  const stagesAt = (n: number, open: Stage["status"] | null): Stage[] =>
+    MOCK_STEPS.map((key, i) => {
+      const startedAt = run.startedAt + i * STEP_SECONDS * 1000;
+      const stage: Stage = { key, label: stepLabel(key), status: "pending" };
+      if (i < n) return { ...stage, status: "done", started_at: new Date(startedAt).toISOString(), duration_seconds: STEP_SECONDS };
+      if (i === n && open) return { ...stage, status: open, started_at: new Date(startedAt).toISOString(), duration_seconds: open === "failed" ? 1 : null };
+      return stage;
+    });
+  const startedIso = new Date(run.startedAt).toISOString();
 
   if (run.cancelledAt !== null) {
     const n = Math.min(done, Math.floor((run.cancelledAt - run.startedAt) / 1000 / STEP_SECONDS));
@@ -68,6 +79,9 @@ export function mockJob(packageId: string, run: MockRun, now: number): Job {
       cancel_requested: true,
       cost_estimate: cost(n),
       errors: [],
+      stages: stagesAt(n, null),
+      started_at: startedIso,
+      finished_at: new Date(run.cancelledAt).toISOString(),
     };
   }
   if (failIndex >= 0 && done >= failIndex) {
@@ -80,18 +94,25 @@ export function mockJob(packageId: string, run: MockRun, now: number): Job {
       cancel_requested: false,
       cost_estimate: cost(failIndex),
       errors: [{ step: MOCK_STEPS[failIndex], message: "Synthetic failure for the mock run." }],
+      stages: stagesAt(failIndex, "failed"),
+      started_at: startedIso,
+      finished_at: new Date(run.startedAt + failIndex * STEP_SECONDS * 1000 + 1000).toISOString(),
     };
   }
   const finished = done >= MOCK_STEPS.length;
+  const status = finished ? "succeeded" : elapsed < 0.5 ? "queued" : "running";
   return {
     ...base,
-    status: finished ? "succeeded" : elapsed < 0.5 ? "queued" : "running",
+    status,
     current_step: finished ? null : MOCK_STEPS[done],
     completed_steps: steps(done),
     progress_percent: Math.round((done / MOCK_STEPS.length) * 100),
     cancel_requested: false,
     cost_estimate: cost(done),
     errors: [],
+    stages: stagesAt(done, finished || status === "queued" ? null : "running"),
+    started_at: status === "queued" ? null : startedIso,
+    finished_at: finished ? new Date(run.startedAt + MOCK_STEPS.length * STEP_SECONDS * 1000).toISOString() : null,
   };
 }
 
@@ -348,6 +369,14 @@ export function mockCoreApi(store: KeyValueStore, now: () => number = Date.now):
       const pkg = get(id);
       const requestedFor = (now() - (pkg._requestedAt ?? 0)) / 1000;
       const finished = pkg.preparation_status === "prepared";
+      const startedAt = new Date(pkg._requestedAt ?? now()).toISOString();
+      const stage: Stage = {
+        key: "extraction",
+        label: "Reading files (text and OCR)",
+        status: finished ? "done" : "running",
+        started_at: startedAt,
+        duration_seconds: finished ? PREPARE_SECONDS : null,
+      };
       return {
         job_id: jobId,
         package_id: id,
@@ -360,6 +389,9 @@ export function mockCoreApi(store: KeyValueStore, now: () => number = Date.now):
         timings: {},
         cost_estimate: null,
         errors: [],
+        stages: [stage],
+        started_at: startedAt,
+        finished_at: finished ? new Date((pkg._requestedAt ?? now()) + PREPARE_SECONDS * 1000).toISOString() : null,
       };
     },
     async setRole(id, fileId, role: FileRole) {

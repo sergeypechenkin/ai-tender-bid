@@ -1,0 +1,81 @@
+import type { JobError, Stage, StageStatus } from "../api/types";
+import { useNow } from "../hooks";
+import { elapsedSeconds, formatDuration, stageCounter } from "../lib/format";
+
+const STATE_TEXT: Record<StageStatus, string> = {
+  pending: "Pending",
+  running: "Running",
+  done: "Done",
+  failed: "Failed",
+  skipped: "Skipped",
+};
+
+interface Props {
+  stages: Stage[];
+  /** True while the run is queued or running: the timers tick only then. */
+  active: boolean;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  /** When given, a failed stage shows the fixed error text recorded for its step. */
+  errors?: JobError[];
+}
+
+function timeText(stage: Stage, now: number): string | null {
+  if (stage.status === "running") {
+    const elapsed = elapsedSeconds(stage.started_at, now);
+    return elapsed === null ? null : `${formatDuration(elapsed)} elapsed`;
+  }
+  if (stage.status === "done" || stage.status === "failed") {
+    return stage.duration_seconds === undefined || stage.duration_seconds === null
+      ? null
+      : formatDuration(stage.duration_seconds);
+  }
+  return null;
+}
+
+/** Compact stage list: label, counter and time per stage; the running one ticks live. */
+export function StageList({ stages, active, startedAt, finishedAt, errors }: Props) {
+  const running = stages.find((s) => s.status === "running");
+  const now = useNow(active);
+  const total = finishedAt
+    ? elapsedSeconds(startedAt, Date.parse(finishedAt))
+    : active
+      ? elapsedSeconds(startedAt, now)
+      : null;
+
+  return (
+    <div className="stage-list">
+      {/* Only a change of the running stage is announced; the timers are not live regions. */}
+      <p className="sr-only" aria-live="polite" aria-atomic="true">
+        {running ? `${running.label}.` : ""}
+      </p>
+      {total !== null && (
+        <p>
+          Total time: <strong>{formatDuration(total)}</strong>
+        </p>
+      )}
+      <ol className="stages">
+        {stages.map((stage) => {
+          const counter = stage.status === "pending" ? null : stageCounter(stage);
+          const time = timeText(stage, now);
+          const error = stage.status === "failed" ? errors?.find((e) => e.step === stage.key) : undefined;
+          return (
+            <li key={stage.key} className={`stage ${stage.status}`} data-status={stage.status}>
+              <span className="stage-state">{STATE_TEXT[stage.status]}</span>:{" "}
+              <span className="stage-label">{stage.label}</span>
+              {counter && <span className="stage-counter"> - {counter}</span>}
+              {time && <span className="muted stage-time"> ({time})</span>}
+              {stage.status === "skipped" && <span className="muted"> (nothing to do)</span>}
+              {error && (
+                <span className="error stage-error" role="alert">
+                  {" "}
+                  {error.message}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}

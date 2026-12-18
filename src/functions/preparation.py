@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
+from datetime import datetime
 from time import perf_counter
 from typing import Protocol, TypedDict
 
@@ -19,6 +21,17 @@ from src.ingestion.extract import (
 )
 from src.ingestion.normalise import InputFile, normalise_package
 from src.shared.config import Settings
+from src.shared.progress import (
+    StageDef,
+    ensure_stages,
+    fail_running,
+    finish_job,
+    finish_stage,
+    record_unit,
+    set_total,
+    start_stage,
+    utc_now,
+)
 from src.shared.schemas import (
     Job,
     JobError,
@@ -31,6 +44,13 @@ from src.shared.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The stages the page shows for a preparation run; keys are the Job step names.
+STAGES = (
+    StageDef("normalisation", "Unpacking archives, normalising files and finding duplicates"),
+    StageDef("extraction", "Reading files (text and OCR)", "files"),
+    StageDef("classification", "Classifying documents and comparing revisions"),
+)
 
 
 class Manifest(BaseModel):
@@ -52,6 +72,7 @@ class PreparationBackend(Protocol):
     async def fail_package(self, message: JobMessage, issues: list[PreparationIssue]) -> None: ...
     async def get_job(self, message: JobMessage) -> Job: ...
     async def save_job(self, job: Job) -> None: ...
+    async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None: ...
     async def read_upload(self, name: str) -> bytes: ...
     async def read_prepared(self, package_id: str, file_id: str) -> bytes: ...
     async def write_prepared(self, package_id: str, file_id: str, data: bytes) -> None: ...
@@ -79,6 +100,30 @@ async def _current(backend: PreparationBackend, message: JobMessage) -> Prepared
     return package
 
 
+def _begin(job: Job, now: datetime) -> None:
+    """Open the run: stage list and start time (kept when the activity runs again)."""
+    if job.started_at is None:
+        job.started_at = now
+    if not job.stages:
+        ensure_stages(job, STAGES, now)
+    start_stage(job, "normalisation", now)
+
+
+def _normalised(job: Job, files: int, now: datetime) -> None:
+    start_stage(job, "normalisation", now)
+    finish_stage(job, "normalisation", now)
+    set_total(job, "extraction", files)
+    start_stage(job, "extraction", now)
+
+
+def _finish_stages(job: Job) -> None:
+    now = utc_now()
+    for stage in STAGES:
+        start_stage(job, stage.key, now)
+        finish_stage(job, stage.key, now)
+    finish_job(job, now)
+
+
 async def normalise(
     message: JobMessage,
     backend: PreparationBackend,
@@ -90,16 +135,21 @@ async def normalise(
     existing = await store.read(_manifest_path(message))
     if existing is not None:
         job = await backend.get_job(message)
+        file_ids = [file.id for file in Manifest.model_validate_json(existing).files]
         if job.status == JobStatus.SUCCEEDED:
-            return [file.id for file in Manifest.model_validate_json(existing).files]
+            return file_ids
         if "normalisation" not in job.completed_steps:
             job.completed_steps.append("normalisation")
         job.timings.setdefault("normalisation", perf_counter() - started)
         job.status, job.progress_percent, job.current_step = JobStatus.RUNNING, 30, "extraction"
+        now = utc_now()
+        _begin(job, now)
+        _normalised(job, len(file_ids), now)
         await backend.save_job(job)
-        return [file.id for file in Manifest.model_validate_json(existing).files]
+        return file_ids
     job = await backend.get_job(message)
     job.status, job.current_step = JobStatus.RUNNING, "normalisation"
+    _begin(job, utc_now())
     await backend.save_job(job)
     try:
         limits = settings or Settings()
@@ -127,6 +177,7 @@ async def normalise(
             job.completed_steps.append("normalisation")
         job.timings["normalisation"] = perf_counter() - started
         job.progress_percent, job.current_step = 30, "extraction"
+        _normalised(job, len(manifest.files), utc_now())
         await backend.save_job(job)
         return [file.id for file in manifest.files]
     except Exception:
@@ -158,6 +209,7 @@ async def extract(
             vision=vision,
             settings=settings,
         )
+        await record_unit(backend, message, "extraction", file_id, step="extraction")
         return {
             "input_tokens": outcome.usage.input_tokens,
             "output_tokens": outcome.usage.output_tokens,
@@ -193,6 +245,9 @@ async def classify(
             job.completed_steps.append("extraction")
         job.timings["extraction"] = extraction_seconds
         job.progress_percent, job.current_step = 90, "classification"
+        now = utc_now()
+        finish_stage(job, "extraction", now)
+        start_stage(job, "classification", now)
         await backend.save_job(job)
         manifest = await _manifest(store, message)
         texts: dict[str, str] = {}
@@ -234,6 +289,7 @@ async def classify(
             job.completed_steps.append(step)
     job.timings.setdefault("classification", perf_counter() - started)
     job.progress_percent, job.current_step, job.status = 100, None, JobStatus.SUCCEEDED
+    _finish_stages(job)
     await backend.save_job(job)
 
 
@@ -248,9 +304,13 @@ async def fail_preparation(
         for step in ("normalisation", "extraction", "classification"):
             if step not in job.completed_steps:
                 job.completed_steps.append(step)
+        _finish_stages(job)
         await backend.save_job(job)
         return
     job.status = JobStatus.FAILED
+    now = utc_now()
+    fail_running(job, now)
+    finish_job(job, now)
     error = JobError(
         step=job.current_step or "preparation",
         message="Preparation could not complete. Check the uploaded files and retry.",

@@ -12,7 +12,7 @@ Drag and drop any mix of PDF, DOCX, XLSX, images or ZIP. ZIPs are expanded in th
 Each file is either a **source** (read for information) or a **template to fill** (a Contractor form). Toggle "template to fill" for forms. Supported templates: XLSX and DOCX. Other formats (including PDF forms) cannot be marked and are rejected with a clear message. Roles are locked once processing starts. Then start processing.
 
 ## 4. Follow progress
-Each step shows progress and errors. A cost estimate and the retention date (30 days by default) are shown. Results stay available after you close the browser.
+Each step shows progress and errors. Preparation and processing show a stage list: what each stage is doing (for example "Indexing source files - 3 of 6 files"), a live elapsed timer for the running stage, the duration of finished stages and the total time of the run. A failed stage shows its fixed error text, and a stage with nothing to do is marked as skipped. The timers tick in your browser from the recorded start time; the stage list is stored with the Job, so it survives a reload and a Retry. A cost estimate and the retention date (30 days by default) are shown. Results stay available after you close the browser.
 - **Retry** after a failed run keeps the steps already completed.
 - **Re-send to queue** appears when a started run stays queued because the request may not have reached the queue; it is safe to use.
 - **Cancel** takes effect at the next step boundary (the step in progress finishes first); the run then shows `cancelled` and partial outputs are removed. Retry resumes from the completed steps.

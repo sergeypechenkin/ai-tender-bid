@@ -22,6 +22,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.shared.config import Settings
+from src.shared.progress import reset_unfinished
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import FileRole, Job, JobMessage, JobStatus
 from src.webapp.auth import Principal, TokenVerifier, current_principal, require_admin
@@ -493,9 +494,12 @@ def create_app(
                 "attempt": job.attempt + 1,
                 "cancel_requested": False,
                 "errors": [],
+                "started_at": None,
+                "finished_at": None,
             },
             deep=True,
         )
+        reset_unfinished(retry)
         # The Job exists before the package points at it; one that is never claimed is inert
         # (nothing is enqueued for it) and is removed with the package.
         await _create_job(request, retry)

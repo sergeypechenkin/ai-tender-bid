@@ -1,4 +1,4 @@
-import type { Job, PackageDoc, PackageFile } from "../api/types";
+import type { Job, PackageDoc, PackageFile, Stage } from "../api/types";
 
 /** Only XLSX and DOCX forms can be filled in the MVP (webapp instructions). */
 export const FILLABLE_EXTENSIONS = [".xlsx", ".docx"];
@@ -39,6 +39,31 @@ export function stepLabel(step: string): string {
 
 export function isJobActive(job: Job | null): boolean {
   return job !== null && (job.status === "queued" || job.status === "running");
+}
+
+/** "45 s", "2 min 05 s", "1 h 02 min": whole seconds, never negative. */
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const two = (n: number) => String(n).padStart(2, "0");
+  if (h > 0) return `${h} h ${two(m)} min`;
+  if (m > 0) return `${m} min ${two(s)} s`;
+  return `${s} s`;
+}
+
+/** Seconds between a recorded start time and `now` (ms); null when there is no valid start. */
+export function elapsedSeconds(startedAt: string | null | undefined, now: number): number | null {
+  if (!startedAt) return null;
+  const start = Date.parse(startedAt);
+  return Number.isNaN(start) ? null : Math.max(0, (now - start) / 1000);
+}
+
+/** "3 of 6 files", or null when the stage has no countable work. */
+export function stageCounter(stage: Stage): string | null {
+  if (stage.total === undefined || stage.total === null || !stage.unit) return null;
+  return `${Math.min(stage.done ?? 0, stage.total)} of ${stage.total} ${stage.unit}`;
 }
 
 export function fileLabel(files: PackageFile[], id: string): string {

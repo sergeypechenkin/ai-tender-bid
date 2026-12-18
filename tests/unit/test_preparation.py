@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock
 from zipfile import ZipFile
@@ -97,6 +97,11 @@ class Backend:
 
     async def save_job(self, job: Job) -> None:
         self.env.jobs.items[job.job_id] = job.model_copy(deep=True)
+
+    async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None:
+        job = self.env.jobs.items[message.job_id]
+        if job.status not in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+            change(job)
 
     async def read_upload(self, name: str) -> bytes:
         return self.blobs.data["packages", name]

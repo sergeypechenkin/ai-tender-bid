@@ -183,6 +183,7 @@ class World:
     structured_model: FakeStructured = field(default_factory=FakeStructured)
     services_started: int = 0
     stale_reads: int = 0  # package reads that still show an older processing job
+    job_updates: int = 0  # counter writes made by parallel activities
 
     def __post_init__(self) -> None:
         self.field_model = CountingFieldModel(self.answers)
@@ -217,6 +218,12 @@ class World:
         ):
             return  # the real backend never undoes a terminal state
         self.jobs[job.job_id] = job.model_copy(deep=True)
+
+    async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None:
+        job = self.jobs[message.job_id]
+        if job.status not in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+            self.job_updates += 1
+            change(job)
 
     async def read_prepared(self, package_id: str, file_id: str) -> bytes:
         return self.prepared[file_id]
