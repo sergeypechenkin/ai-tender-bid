@@ -364,9 +364,23 @@ async def test_foundry_embedder_orders_vectors_and_reports_tokens() -> None:
                 ]
                 return SimpleNamespace(data=data, usage=SimpleNamespace(prompt_tokens=7))
 
-    project = SimpleNamespace(get_openai_client=lambda: Openai())
-    embedded = await FoundryEmbedder(project, "emb").embed(["a", "b"])
+    calls: list[str] = []
+
+    def open_client(base_url: str) -> Openai:
+        calls.append(base_url)
+        return Openai()
+
+    project = SimpleNamespace(get_openai_client=open_client)
+    embedder = FoundryEmbedder(project, "emb", "https://acct.services.ai.azure.com/api/projects/p")
+    embedded = await embedder.embed(["a", "b"])
     assert embedded.vectors == [[1.0], [2.0]] and embedded.input_tokens == 7
+    # The project route does not serve embeddings; the account's OpenAI v1 route must be used.
+    assert calls == ["https://acct.services.ai.azure.com/openai/v1/"]
+
+
+def test_foundry_embedder_requires_an_https_project_endpoint() -> None:
+    with pytest.raises(ValueError):
+        FoundryEmbedder(SimpleNamespace(), "emb", "http://acct.services.ai.azure.com/api")
 
 
 async def test_search_adapter_fails_visibly_when_a_chunk_is_rejected() -> None:
