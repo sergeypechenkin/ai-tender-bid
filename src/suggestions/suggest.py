@@ -9,6 +9,11 @@ stated in them. Every status is decided in code:
   (``quotes.quote_in_text``, ``fields.grounded_value``). Anything else is dropped and counted.
 * A suggestion is a ``suggested`` ``FieldValue`` with a ``catalog_reference`` (document and page or
   locator of the passage). Without a verified catalog source there is no suggestion.
+* A value for a line item is suggested only from the catalog entry the item's own established
+  attributes select (SUG-04): the entry must be identified by a designation (orifice, model,
+  series, ...) the tender stated for that item, and it must not depend on a designation that is
+  itself still ``vta``, ``vtc`` or ``not_specified``. Only that open designation itself (for
+  example the orifice next to its ``VTA`` marker) may be suggested from such a passage.
 * No match, an empty catalog or catalog passages that disagree produce no suggestion; the original
   value stays as it was.
 * Commitment and price fields, and Yes/No or choice fields, are never suggested: nothing is
@@ -46,7 +51,13 @@ from src.extraction.fields import (
     load_prompt,
     schema_keys,
 )
-from src.extraction.quotes import is_number, quote_in_text
+from src.extraction.quotes import (
+    is_number,
+    names_text,
+    normalise_text,
+    quote_in_text,
+    record_containing,
+)
 from src.ingestion.index import SEMANTIC_CONFIGURATION, Embedder
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -82,6 +93,13 @@ log = get_logger("tra.suggestions.suggest")
 # --- structured output (JSON Schema is generated from these models) -------------------------
 
 
+class Identifier(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    field_id: str
+    value: str
+
+
 class Suggestion(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -89,6 +107,7 @@ class Suggestion(BaseModel):
     unit: str | None
     source_ref: str
     quote: str
+    identified_by: list[Identifier]
 
 
 class SuggestionFieldResult(BaseModel):
@@ -265,16 +284,69 @@ def _verify(
     return _Verified(chunk, value, unit, quote)
 
 
+def _is_quantity(field_def: FieldDef) -> bool:
+    return field_def.expected_type is ExpectedType.NUMBER or bool(field_def.unit_hint)
+
+
+def _is_designation(known: Mapping[str, str | None]) -> bool:
+    """A known value such as an orifice, model or series. A quantity never identifies an entry."""
+    value = known.get("value") or ""
+    return bool(value) and known.get("unit") is None and not is_number(value)
+
+
+def _on_established_attributes(
+    finding: Suggestion,
+    verified: _Verified,
+    target: FieldDef,
+    known: Sequence[Mapping[str, str | None]],
+    unresolved: Sequence[FieldDef],
+) -> bool:
+    """SUG-04: a line item's value comes only from the catalog entry its own attributes select.
+
+    The entry is the sentence or table row (with its header) that holds the quote. It must be
+    identified by at least one designation (orifice, model, series, ...) that the tender
+    established for this item: the model's claim has to equal the extracted value and occur in
+    the entry. An entry that names another designation of the item that is still open (``vta``,
+    ``vtc`` or ``not_specified``) is rejected, so no value that depends on an unresolved
+    parameter is suggested; the open parameter itself (``target``) is exempt.
+    """
+    entry = record_containing(verified.quote, verified.chunk.content)
+    for other in unresolved:
+        core = re.sub(r"\([^)]*\)", " ", other.label)
+        if any(names_text(entry, name) for name in (core, *other.synonyms)):
+            return False
+    designations = {k["field_id"]: k["value"] or "" for k in known if _is_designation(k)}
+    claimed = [i for i in finding.identified_by if i.field_id != target.field_id]
+    return bool(claimed) and all(
+        i.field_id in designations
+        and normalise_text(designations[i.field_id]).casefold()
+        == normalise_text(i.value).casefold()
+        and names_text(entry, i.value)
+        for i in claimed
+    )
+
+
 def decide(
     field_def: FieldDef,
     key: FieldKey,
     findings: Sequence[Suggestion],
     chunks: Mapping[str, CatalogChunk],
+    known: Sequence[Mapping[str, str | None]] = (),
+    unresolved: Sequence[FieldDef] = (),
 ) -> tuple[FieldValue | None, int, bool]:
-    """The suggestion for one field and line item (or None), rejected count, and ambiguity."""
+    """The suggestion for one field and line item (or None), rejected count, and ambiguity.
+
+    ``known`` are the item's extracted tender values and ``unresolved`` its other open fields;
+    for a line item a suggestion also needs ``_on_established_attributes``.
+    """
     if not suggestable_field(field_def):  # also guards direct per-group calls
         return None, len(findings), False
-    verified = [v for f in findings if (v := _verify(f, field_def, chunks)) is not None]
+    verified = [
+        v
+        for f in findings
+        if (v := _verify(f, field_def, chunks)) is not None
+        and (key[1] is None or _on_established_attributes(f, v, field_def, known, unresolved))
+    ]
     rejected = len(findings) - len(verified)
     if not verified:
         return None, rejected, False
@@ -364,7 +436,9 @@ def _known_values(
     for f in schema.fields:
         v = current.get((f.field_id, group.line_item.key))
         if f.per_line_item and v is not None and v.status is Status.EXTRACTED and v.value:
-            known.append({"label": f.label, "value": v.value, "unit": v.unit})
+            known.append(
+                {"field_id": f.field_id, "label": f.label, "value": v.value, "unit": v.unit}
+            )
     return known
 
 
@@ -461,7 +535,10 @@ async def suggest_group(
 
     by_ref = {c.ref: c for c in chunks if c.ref not in rejected_refs}
     for f in group.fields:
-        suggestion, rejected, ambiguous = decide(f, group.key(f), findings[f.field_id], by_ref)
+        open_designations = [g for g in group.fields if g is not f and not _is_quantity(g)]
+        suggestion, rejected, ambiguous = decide(
+            f, group.key(f), findings[f.field_id], by_ref, known, open_designations
+        )
         outcome.rejected_findings += rejected
         outcome.ambiguous += int(ambiguous)
         if suggestion is not None:

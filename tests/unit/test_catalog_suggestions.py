@@ -21,7 +21,7 @@ from src.extraction.fields import (
     ModelReply,
     load_prompt,
 )
-from src.extraction.quotes import quote_in_text
+from src.extraction.quotes import is_number, names_text, quote_in_text, record_containing
 from src.ingestion.extract import Block, extract_xlsx
 from src.shared.schemas import (
     ExpectedType,
@@ -37,6 +37,7 @@ from src.suggestions.suggest import (
     PROMPT_PATH,
     AzureCatalogRetriever,
     CatalogChunk,
+    Identifier,
     Suggestion,
     SuggestionOutcome,
     SuggestionResult,
@@ -89,12 +90,22 @@ def fixture_catalog() -> OverlapCatalog:
 
 
 class ScriptedModel:
-    """Answers like a careful model: a suggestion only where its quote is in a context excerpt."""
+    """Answers like a careful model: a suggestion only where its quote is in a context excerpt.
+
+    For a line item it declares, as the prompt asks, the item's known designations (no unit, not
+    a number) that appear in the sentence or table row of the quote. ``claims`` overrides that
+    per field and line item, to play a model that claims something else.
+    """
 
     deployment = "fake-reasoning"
 
-    def __init__(self, answers: dict[tuple[str, str | None], list[tuple[str, str | None, str]]]):
+    def __init__(
+        self,
+        answers: dict[tuple[str, str | None], list[tuple[str, str | None, str]]],
+        claims: dict[tuple[str, str | None], list[tuple[str, str]]] | None = None,
+    ):
         self.answers = answers
+        self.claims: dict[tuple[str, str | None], list[tuple[str, str]]] = claims or {}
         self.payloads: list[dict[str, Any]] = []
         self.instructions: list[str] = []
 
@@ -109,8 +120,25 @@ class ScriptedModel:
             for value, unit, quote in self.answers.get((f["field_id"], item), []):
                 for c in data["context"]:
                     if quote_in_text(quote, c["text"]):
+                        entry = record_containing(quote, c["text"])
+                        claimed = self.claims.get(
+                            (f["field_id"], item),
+                            [
+                                (k["field_id"], k["value"])
+                                for k in data["known_values"]
+                                if k["unit"] is None
+                                and not is_number(k["value"])
+                                and names_text(entry, k["value"])
+                            ],
+                        )
                         found.append(
-                            {"value": value, "unit": unit, "source_ref": c["ref"], "quote": quote}
+                            {
+                                "value": value,
+                                "unit": unit,
+                                "source_ref": c["ref"],
+                                "quote": quote,
+                                "identified_by": [{"field_id": i, "value": v} for i, v in claimed],
+                            }
                         )
             results.append({"field_id": f["field_id"], "suggestions": found})
         return ModelReply(json.dumps({"results": results}), 100, 20)
@@ -131,7 +159,13 @@ class FabricatingModel:
 
     async def complete(self, *, instructions: str, payload: str) -> ModelReply:
         data = json.loads(payload)
-        made_up = {"value": "42", "unit": None, "source_ref": "C1", "quote": "The value is 42."}
+        made_up: dict[str, Any] = {
+            "value": "42",
+            "unit": None,
+            "source_ref": "C1",
+            "quote": "The value is 42.",
+            "identified_by": [],
+        }
         results = [{"field_id": f["field_id"], "suggestions": [made_up]} for f in data["fields"]]
         return ModelReply(json.dumps({"results": results}))
 
@@ -152,6 +186,14 @@ def extracted(field_id: str, item: str | None, value: str, unit: str | None = No
 
 def open_value(field_id: str, item: str | None, status: Status) -> FieldValue:
     return FieldValue(field_id=field_id, line_item_key=item, status=status)
+
+
+# What package A's extraction yields for the fields the catalog rule looks at.
+PACKAGE_A_TEXT: dict[tuple[str, str | None], str] = {
+    ("orifice", "PSV-101"): "J",
+    ("orifice", "PSV-102"): "L",
+    ("fluid", "PSV-103"): "Saturated steam",
+}
 
 
 def package_a_values() -> list[FieldValue]:
@@ -178,7 +220,8 @@ def package_a_values() -> list[FieldValue]:
             out.append(open_value(key[0], key[1], open_status[key]))
         else:
             unit = "inch" if key[0] in ("inlet_size", "outlet_size") else None
-            out.append(extracted(key[0], key[1], "3" if unit else "x", unit))
+            default = "3" if unit else "x"
+            out.append(extracted(key[0], key[1], PACKAGE_A_TEXT.get(key, default), unit))
     return out
 
 
@@ -186,6 +229,11 @@ Answers = dict[tuple[str, str | None], list[tuple[str, str | None, str]]]
 GOOD: Answers = {
     ("outlet_size", "PSV-102"): [("6", "inch", OUTLET_L)],
     ("orifice", "PSV-103"): [("J", None, STEAM)],
+}
+# Found in the catalog and verbatim, but matched on a secondary attribute (the inlet size) while
+# PSV-103's orifice is still VTA, or not tied to the item at all.
+MISATTRIBUTED: Answers = {
+    ("outlet_size", "PSV-103"): [("4", "inch", "Orifice J: inlet 3 inch, outlet 4 inch")],
     ("body_material", "PSV-103"): [("A351 CF8M", None, "Optional body material: A351 CF8M.")],
 }
 
@@ -237,10 +285,11 @@ async def test_suggestions_carry_a_catalog_reference_and_markers_survive() -> No
 
     merged = by_key(apply_suggestions(values, outcome.suggestions))
     assert merged[("outlet_size", "PSV-102")].status is Status.SUGGESTED
-    for key, marker in (("orifice", Status.VTA), ("body_material", Status.VTC)):
-        kept = merged[(key, "PSV-103")]
-        assert kept.status is marker and kept.value is None and kept.catalog_reference is None
-        assert "not applied" in (kept.notes or "") and marker.value.upper() in (kept.notes or "")
+    kept = merged[("orifice", "PSV-103")]  # marker kept, suggestion recorded next to it
+    assert kept.status is Status.VTA and kept.value is None and kept.catalog_reference is None
+    assert "not applied" in (kept.notes or "") and "VTA" in (kept.notes or "")
+    assert "J" in (kept.notes or "") and PDF in (kept.notes or "")
+    assert merged[("body_material", "PSV-103")].status is Status.VTC  # nothing offered: unchanged
     assert merged[("outlet_size", "PSV-103")].status is Status.NOT_SPECIFIED  # no match: unchanged
     assert len(merged) == len(values)
 
@@ -291,6 +340,164 @@ async def test_no_match_and_empty_catalog_produce_nothing_and_keep_markers() -> 
 
 
 # --------------------------------------------------------------------------------------
+# SUG-04: a line item's value comes only from the entry its own established attributes select
+# --------------------------------------------------------------------------------------
+
+ORIFICE = FieldDef(field_id="orifice", label="Orifice", location="x", per_line_item=True)
+BODY = FieldDef(field_id="body_material", label="Body material", location="x", per_line_item=True)
+OUTLET = FieldDef(
+    field_id="outlet_size",
+    label="Outlet size (inch)",
+    location="x",
+    expected_type=ExpectedType.NUMBER,
+    unit_hint="inch",
+    per_line_item=True,
+)
+KNOWN_102: list[dict[str, str | None]] = [
+    {"field_id": "orifice", "label": "Orifice", "value": "L", "unit": None},
+    {"field_id": "inlet_size", "label": "Inlet size (inch)", "value": "4", "unit": "inch"},
+]
+KNOWN_103: list[dict[str, str | None]] = [
+    {"field_id": "fluid", "label": "Fluid", "value": "Saturated steam", "unit": None},
+    {"field_id": "inlet_size", "label": "Inlet size (inch)", "value": "3", "unit": "inch"},
+]
+ROW_J = "Orifice J: inlet 3 inch, outlet 4 inch, maximum set pressure 40 barg."
+ROW_L = "Orifice L: inlet 4 inch, outlet 6 inch, maximum set pressure 40 barg."
+STEAM_SENTENCE = (
+    "Steam service: for saturated steam up to 10 barg with a 3 inch inlet, "
+    "orifice J is the standard selection."
+)
+
+
+def item_verdict(
+    target: FieldDef,
+    finding: Suggestion,
+    passage: str,
+    item: str,
+    known: Sequence[dict[str, str | None]],
+    open_fields: Sequence[FieldDef] = (),
+) -> FieldValue | None:
+    return decide(
+        target, (target.field_id, item), [finding], chunks_for(passage), known, open_fields
+    )[0]
+
+
+async def test_psv_103_outlet_is_not_suggested_from_a_secondary_attribute() -> None:
+    values = package_a_values()
+    # A faithful model finds "Orifice J ... outlet 4 inch" for PSV-103 (inlet 3 inch fits).
+    outcome = await run(ScriptedModel({**GOOD, **MISATTRIBUTED}), values)
+    suggested = by_key(outcome.suggestions)
+    assert set(suggested) == set(GOOD)  # PSV-102 outlet and PSV-103 orifice only
+    assert ("outlet_size", "PSV-103") not in suggested
+    assert ("body_material", "PSV-103") not in suggested  # not tied to the item at all
+    assert outcome.rejected_findings >= 2
+    merged = by_key(apply_suggestions(values, outcome.suggestions))
+    assert merged[("outlet_size", "PSV-103")].status is Status.NOT_SPECIFIED
+    assert merged[("outlet_size", "PSV-103")].value is None
+    assert merged[("orifice", "PSV-103")].status is Status.VTA  # marker preserved
+
+
+async def test_a_known_orifice_still_selects_the_outlet_and_the_open_orifice_is_offered() -> None:
+    outcome = await run(ScriptedModel(GOOD), package_a_values())
+    suggested = by_key(outcome.suggestions)
+    assert (
+        suggested[("outlet_size", "PSV-102")].value,
+        suggested[("outlet_size", "PSV-102")].unit,
+    ) == (
+        "6",
+        "inch",
+    )
+    assert suggested[("orifice", "PSV-103")].value == "J"
+    assert outcome.rejected_findings == 0
+
+
+async def test_non_line_item_suggestions_need_no_item_attributes() -> None:
+    iso = FieldDef(field_id="iso_9001_certificate", label="ISO 9001 certificate", location="x")
+    quote = "Quality system: ISO 9001:2015."
+    docs = [d for d in fixture_catalog().docs if quote in d["content"] and d["page"] == 2]
+    model = ScriptedModel({("iso_9001_certificate", None): [("ISO 9001:2015", None, quote)]})
+    outcome = await suggest_group(
+        FieldGroup(None, (iso,)),
+        [],
+        catalog=OverlapCatalog(docs),
+        embedder=ZeroEmbedder(),
+        model=model,
+        settings=SETTINGS,
+    )
+    (suggestion,) = outcome.suggestions
+    assert suggestion.status is Status.SUGGESTED and suggestion.value == "ISO 9001:2015"
+    assert suggestion.catalog_reference is not None and suggestion.catalog_reference.page == 2
+
+
+@pytest.mark.parametrize(
+    ("claimed", "why"),
+    [
+        ([], "no identifying parameter at all"),
+        ([("orifice", "J")], "the item's orifice is not established"),
+        ([("inlet_size", "3")], "a quantity never identifies an entry"),
+        ([("fluid", "Saturated steam")], "the claim does not occur in the entry"),
+        ([("fluid", "Saturated steam"), ("orifice", "J")], "one unestablished claim spoils it"),
+        ([("outlet_size", "4")], "not an established attribute of the item"),
+    ],
+)
+def test_claims_that_are_not_established_item_attributes_are_rejected(
+    claimed: list[tuple[str, str]], why: str
+) -> None:
+    finding = sug("4", "outlet 4 inch", by=claimed)
+    assert item_verdict(OUTLET, finding, ROW_J, "PSV-103", KNOWN_103, [ORIFICE]) is None, why
+
+
+def test_an_entry_naming_an_open_designation_of_the_item_is_rejected() -> None:
+    known = [
+        *KNOWN_103,
+        {"field_id": "body_material", "label": "Body", "value": "A216 WCB", "unit": None},
+    ]
+    row = "Orifice J: outlet 4 inch, body material A216 WCB."
+    finding = sug("4", "outlet 4 inch", by=[("body_material", "A216 WCB")])
+    assert item_verdict(OUTLET, finding, row, "PSV-103", known) is not None  # nothing open
+    assert item_verdict(OUTLET, finding, row, "PSV-103", known, [ORIFICE]) is None  # orifice open
+    other = [FieldDef(field_id="o", label="Size code", location="x", synonyms=["Orifice"])]
+    assert item_verdict(OUTLET, finding, row, "PSV-103", known, other) is None  # by synonym
+
+
+def test_the_entry_must_match_the_items_own_designation() -> None:
+    right = sug("6", "outlet 6 inch", by=[("orifice", "L")])
+    assert item_verdict(OUTLET, right, ROW_L, "PSV-102", KNOWN_102) is not None
+    wrong_row = sug("4", "outlet 4 inch", by=[("orifice", "J")])  # PSV-102 has orifice L
+    assert item_verdict(OUTLET, wrong_row, ROW_J, "PSV-102", KNOWN_102) is None
+    lying = sug("4", "outlet 4 inch", by=[("orifice", "L")])  # claims L, entry says J
+    assert item_verdict(OUTLET, lying, ROW_J, "PSV-102", KNOWN_102) is None
+    both = f"{ROW_J} {ROW_L}"  # two entries in one chunk: the quote's own sentence decides
+    assert item_verdict(OUTLET, lying, both, "PSV-102", KNOWN_102) is None
+
+
+def test_the_open_designation_itself_is_offered_beside_its_marker() -> None:
+    quote = "orifice J is the standard selection"
+    steam = sug("J", quote, None, by=[("fluid", "saturated steam")])
+    got = item_verdict(ORIFICE, steam, STEAM_SENTENCE, "PSV-103", KNOWN_103, [BODY])
+    assert got is not None and got.status is Status.SUGGESTED and got.value == "J"
+    marker = FieldValue(field_id="orifice", line_item_key="PSV-103", status=Status.VTA, value=None)
+    (kept,) = apply_suggestions([marker], [got])
+    assert kept.status is Status.VTA and kept.value is None
+    unselected = sug("J", quote, None)
+    assert item_verdict(ORIFICE, unselected, STEAM_SENTENCE, "PSV-103", KNOWN_103) is None
+
+
+def test_a_table_row_is_identified_by_its_own_row_and_header() -> None:
+    table = (
+        "| Model | Orifice | Body material |\n| --- | --- | --- |\n"
+        "| SV-100-J | J | A216 WCB |\n| SV-100-L | L | A351 CF8M |"
+    )
+    row = "| SV-100-L | L | A351 CF8M |"
+    finding = sug("A351 CF8M", row, None, by=[("orifice", "L")])
+    assert item_verdict(BODY, finding, table, "PSV-102", KNOWN_102) is not None
+    assert item_verdict(BODY, finding, table, "PSV-102", KNOWN_102, [ORIFICE]) is None
+    known_j = [{"field_id": "orifice", "label": "Orifice", "value": "J", "unit": None}]
+    assert item_verdict(BODY, finding, table, "PSV-101", known_j) is None  # row L, not J
+    assert record_containing(row, table).startswith("Model Orifice Body material")
+
+
+# --------------------------------------------------------------------------------------
 # Verification in code: nothing is suggested without a verified catalog source
 # --------------------------------------------------------------------------------------
 
@@ -326,8 +533,20 @@ def verdict(
     return decide(field_def, (field_def.field_id, None), findings, chunks)
 
 
-def sug(value: str, quote: str, unit: str | None = "inch", ref: str = "C1") -> Suggestion:
-    return Suggestion(value=value, unit=unit, source_ref=ref, quote=quote)
+def sug(
+    value: str,
+    quote: str,
+    unit: str | None = "inch",
+    ref: str = "C1",
+    by: Sequence[tuple[str, str]] = (),
+) -> Suggestion:
+    return Suggestion(
+        value=value,
+        unit=unit,
+        source_ref=ref,
+        quote=quote,
+        identified_by=[Identifier(field_id=i, value=v) for i, v in by],
+    )
 
 
 def test_a_verified_suggestion_cites_the_chunk_it_came_from() -> None:
@@ -517,7 +736,12 @@ async def test_known_tender_values_steer_retrieval_but_are_not_evidence() -> Non
     payload = next(
         p for p in model.payloads if p["line_item"] and p["line_item"]["key"] == "PSV-102"
     )
-    assert {"label": "Inlet size (inch)", "value": "3", "unit": "inch"} in payload["known_values"]
+    assert {
+        "field_id": "inlet_size",
+        "label": "Inlet size (inch)",
+        "value": "3",
+        "unit": "inch",
+    } in payload["known_values"]
     assert any("3 inch" in q for q in catalog.queries)
     # A value that is only a known tender value is never accepted without a catalog quote.
     model = ScriptedModel({("outlet_size", "PSV-102"): [("3", "inch", "Inlet size 3 inch")]})

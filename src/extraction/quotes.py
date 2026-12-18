@@ -213,6 +213,24 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
     )
 
 
+def record_containing(quote: str, text: str) -> str:
+    """The sentence or table row of ``text`` that holds ``quote`` (a row comes with its table's
+    header row); the quote itself when it spans records or is not found."""
+    needle = normalise_text(quote)
+    records = [(normalise_text(r), table) for r, table in _records(text)]
+    header = next((r for r, table in records if table), "")
+    for record, table in records:
+        if _bounded(needle, record):
+            return f"{header} {record}" if table and header and header != record else record
+    return needle
+
+
+def names_text(text: str, name: str) -> bool:
+    """``name`` occurs in ``text`` on token boundaries, ignoring case."""
+    needle = normalise_text(name).casefold()
+    return bool(needle) and _bounded(needle, normalise_text(text).casefold())
+
+
 _TABLE_MARKUP = re.compile(r"\||</?(?:table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
 
 
