@@ -52,6 +52,7 @@ from src.extraction.fields import (
     schema_keys,
 )
 from src.extraction.quotes import (
+    designation_bound,
     is_number,
     names_text,
     normalise_text,
@@ -316,23 +317,30 @@ def _on_established_attributes(
 
     The entry is the sentence or table row (with its header) that holds the quote. It must be
     identified by at least one designation (orifice, model, series, ...) that the tender
-    established for this item: the model's claim has to equal the extracted value and occur in
-    the entry. An entry that names another designation of the item that is still open (``vta``,
-    ``vtc`` or ``not_specified``) is rejected, so no value that depends on an unresolved
-    parameter is suggested; the open parameter itself (``target``) is exempt.
+    established for this item: the model's claim has to equal the extracted value and be stated
+    in the entry as that very attribute (``designation_bound``: the matching table column, or not
+    following another attribute's name), as a whole identifier. An entry that names another
+    designation of the item that is still open (``vta``, ``vtc`` or ``not_specified``) is
+    rejected, so no value that depends on an unresolved parameter is suggested; the open
+    parameter itself (``target``) is exempt.
     """
     entry = record_containing(verified.quote, verified.chunk.content)
     for other in unresolved:
         core = re.sub(r"\([^)]*\)", " ", other.label)
         if any(names_text(entry, name) for name in (core, *other.synonyms)):
             return False
-    designations = {k["field_id"]: k["value"] or "" for k in known if _is_designation(k)}
+    designations = {k["field_id"]: k for k in known if _is_designation(k)}
     claimed = [i for i in finding.identified_by if i.field_id != target.field_id]
     return bool(claimed) and all(
         i.field_id in designations
-        and normalise_text(designations[i.field_id]).casefold()
+        and normalise_text(designations[i.field_id]["value"] or "").casefold()
         == normalise_text(i.value).casefold()
-        and names_text(entry, i.value)
+        and designation_bound(
+            verified.quote,
+            verified.chunk.content,
+            designations[i.field_id]["label"] or "",
+            i.value,
+        )
         for i in claimed
     )
 

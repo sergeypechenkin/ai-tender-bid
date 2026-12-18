@@ -471,7 +471,7 @@ def test_an_entry_naming_an_open_designation_of_the_item_is_rejected() -> None:
         *KNOWN_103,
         {
             "field_id": "body_material",
-            "label": "Body",
+            "label": "Body material",
             "value": "A216 WCB",
             "unit": None,
             "kind": "designation",
@@ -540,7 +540,7 @@ def test_a_row_takes_the_header_of_its_own_table_in_the_chunk() -> None:
     series: list[dict[str, str | None]] = [
         {
             "field_id": "series",
-            "label": "Series",
+            "label": "Tag",
             "value": "SV-1",
             "unit": None,
             "kind": "designation",
@@ -556,6 +556,36 @@ def test_a_quote_spanning_two_entries_is_never_matched_to_the_item() -> None:
     assert record_containing(both, both) == ""
     finding = sug("4", both, by=[("orifice", "L")])
     assert item_verdict(OUTLET, finding, both, "PSV-102", KNOWN_102) is None
+
+
+def test_a_claimed_value_must_be_the_items_own_attribute_in_the_entry() -> None:
+    other_attribute = "Model L, Orifice J: outlet 4 inch, maximum set pressure 40 barg."
+    claim = sug("4", "outlet 4 inch", by=[("orifice", "L")])  # PSV-102 has orifice L
+    assert item_verdict(OUTLET, claim, other_attribute, "PSV-102", KNOWN_102) is None
+    same_attribute = "Model SV-100, Orifice L: outlet 6 inch, maximum set pressure 40 barg."
+    right = sug("6", "outlet 6 inch", by=[("orifice", "L")])
+    assert item_verdict(OUTLET, right, same_attribute, "PSV-102", KNOWN_102) is not None
+    table = "| Model | Orifice | Body material |\n| --- | --- | --- |\n| L | J | A216 WCB |"
+    row = "| L | J | A216 WCB |"
+    claim_body = sug("A216 WCB", row, None, by=[("orifice", "L")])  # L is under Model
+    assert item_verdict(BODY, claim_body, table, "PSV-102", KNOWN_102) is None
+
+
+def test_a_claimed_designation_must_be_a_whole_identifier_in_the_entry() -> None:
+    known: list[dict[str, str | None]] = [
+        {
+            "field_id": "model",
+            "label": "Model",
+            "value": "SV-A",
+            "unit": None,
+            "kind": "designation",
+        }
+    ]
+    claim = sug("4", "outlet 4 inch", by=[("model", "SV-A")])
+    embedded = "Model X-SV-A: outlet 4 inch."
+    assert item_verdict(OUTLET, claim, embedded, "PSV-1", known) is None
+    assert item_verdict(OUTLET, claim, "Model SV-A: outlet 4 inch.", "PSV-1", known) is not None
+    assert item_verdict(OUTLET, claim, "Model SV-A/2: outlet 4 inch.", "PSV-1", known) is None
 
 
 def test_a_quantity_written_with_its_unit_never_identifies_an_entry() -> None:

@@ -213,6 +213,22 @@ def record_mentions(quote: str, text: str, name: str) -> bool:
     )
 
 
+def _locate(quote: str, text: str) -> tuple[str, bool, str] | None:
+    """The single record of ``text`` holding ``quote`` as (record, is a table row, header row of
+    its own table or ""); None when no single record holds it (spans records or not found)."""
+    needle = normalise_text(quote)
+    records = _records(text)
+    header = ""
+    for n, (raw, table) in enumerate(records):
+        if not table:
+            header = ""
+        elif n + 1 < len(records) and records[n + 1][1] and _is_separator(records[n + 1][0]):
+            header = raw
+        if _bounded(needle, normalise_text(raw)):
+            return raw, table, header if table and header != raw else ""
+    return None
+
+
 def record_containing(quote: str, text: str) -> str:
     """The sentence or table row of ``text`` that holds ``quote``, with the header row of its own
     table (the row before a ``---`` separator row) for a table row.
@@ -220,18 +236,43 @@ def record_containing(quote: str, text: str) -> str:
     Empty when no single record holds the quote (it spans records or is not found), so a check
     on the entry fails closed instead of mixing separate catalog entries.
     """
-    needle = normalise_text(quote)
-    records = _records(text)
-    header = ""
-    for n, (raw, table) in enumerate(records):
-        record = normalise_text(raw)
-        if not table:
-            header = ""
-        elif n + 1 < len(records) and records[n + 1][1] and _is_separator(records[n + 1][0]):
-            header = record
-        if _bounded(needle, record):
-            return f"{header} {record}" if table and header and header != record else record
-    return ""
+    located = _locate(quote, text)
+    if located is None:
+        return ""
+    raw, _, header = located
+    return normalise_text(f"{header} {raw}" if header else raw)
+
+
+_FILLER = frozenset("for of in with and the a an to by on at up or is are".split())
+
+
+def designation_bound(quote: str, text: str, label: str, value: str) -> bool:
+    """``value`` is stated, as a whole identifier, as the ``label`` attribute of the entry.
+
+    In a table row the value must sit in the column whose header names ``label``. In a sentence
+    it must not follow another attribute's name (``Model L, Orifice J``: ``L`` is the model, not
+    the orifice); a value that follows no name at all (``for saturated steam``) is accepted.
+    """
+    located = _locate(quote, text)
+    wanted = normalise_text(value).casefold()
+    if located is None or not wanted:
+        return False
+    raw, table, header = located
+    core = re.sub(r"\([^)]*\)", " ", label)
+    if table:
+        heads = [normalise_text(c) for c in header.strip().strip("|").split("|")]
+        cells = [normalise_text(c).casefold() for c in raw.strip().strip("|").split("|")]
+        return any(
+            names_text(h, core) and _names_identifier(c, wanted)
+            for h, c in zip(heads, cells, strict=False)
+        )
+    entry = normalise_text(raw).casefold()
+    names = set(re.findall(r"\w+", core.casefold()))
+    for start in _identifier_starts(entry, wanted):
+        previous = re.search(r"([\w-]+)[\s:=]*$", entry[:start])
+        if previous is None or previous.group(1) in names | _FILLER:
+            return True
+    return False
 
 
 def _is_separator(row: str) -> bool:
@@ -247,12 +288,11 @@ def names_text(text: str, name: str) -> bool:
 _TABLE_MARKUP = re.compile(r"\||</?(?:table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
 
 
-def _names_identifier(text: str, ident: str) -> bool:
-    """``ident`` occurs in ``text`` as a whole tag: not inside a longer tag (``X-PSV-101``)."""
+def _identifier_starts(text: str, ident: str) -> list[int]:
+    """Offsets where ``ident`` occurs in the (casefolded) ``text`` as a whole tag."""
     wanted = ident.casefold()
-    if not wanted:
-        return False
-    start = text.find(wanted)
+    found: list[int] = []
+    start = text.find(wanted) if wanted else -1
     while start != -1:
         end = start + len(wanted)
         before = text[start - 1] if start else " "
@@ -262,9 +302,14 @@ def _names_identifier(text: str, ident: str) -> bool:
         glued_before = before.isalnum() or before == "_" or (before in "-./" and before2.isalnum())
         glued_after = after.isalnum() or after == "_" or (after in "-./" and after2.isalnum())
         if not glued_before and not glued_after:
-            return True
+            found.append(start)
         start = text.find(wanted, start + 1)
-    return False
+    return found
+
+
+def _names_identifier(text: str, ident: str) -> bool:
+    """``ident`` occurs in ``text`` as a whole tag: not inside a longer tag (``X-PSV-101``)."""
+    return bool(_identifier_starts(text, ident))
 
 
 def scope_mentions_only(
