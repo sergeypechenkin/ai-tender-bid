@@ -7,7 +7,7 @@ from these models into ``src/shared/json_schemas/`` (see ``schema_export``).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Final, Literal
 
@@ -422,13 +422,19 @@ class Job(ContractModel):
     finished_at: datetime | None = None  # when this attempt reached a final state
     # The stages as loaded, so a save can tell what the caller changed from what others wrote.
     _stages_read: list[StageProgress] | None = PrivateAttr(default=None)
+    # When the stored item was last written (Cosmos `_ts`); never stored or serialised.
+    _modified_at: datetime | None = PrivateAttr(default=None)
 
     @property
     def stages_read(self) -> list[StageProgress] | None:
         return self._stages_read
 
+    @property
+    def modified_at(self) -> datetime | None:
+        return self._modified_at
+
     @classmethod
-    def from_document(cls, item: Mapping[str, Any]) -> Job:
+    def from_document(cls, item: Mapping[str, Any], *, lenient: bool = False) -> Job:
         """Load a stored Job, tolerating fields this version does not know yet.
 
         The web app and the worker share this schema but are published separately: a document
@@ -436,14 +442,34 @@ class Job(ContractModel):
         top-level fields are dropped (the worker's writes keep them), and stage data this version
         cannot read, for example an unknown stage status, is dropped too: only the stage display
         resets, and the page shows the plain step list.
+
+        ``lenient`` is for read-only callers (the web app's status page): a field that still does
+        not validate, for example a newer ``schema_version``, is skipped (its default is shown) so
+        a Job the failure handler recorded as failed can be displayed and retried. Never write a
+        lenient Job back; the worker's model path stays strict so it falls back to the raw update.
         """
         data = {k: v for k, v in item.items() if k in cls.model_fields}
         try:
             job = cls.model_validate(data)
         except ValueError:
             data.pop("stages", None)
-            job = cls.model_validate(data)
+            try:
+                job = cls.model_validate(data)
+            except ValueError:
+                if not lenient:
+                    raise
+                keep: dict[str, Any] = {k: data[k] for k in ("job_id", "package_id") if k in data}
+                for key, value in data.items():
+                    try:
+                        cls.model_validate({**keep, key: value})
+                    except ValueError:
+                        continue
+                    keep[key] = value
+                job = cls.model_validate(keep)
         job._stages_read = [s.model_copy(deep=True) for s in job.stages]
+        stamp = item.get("_ts")
+        if isinstance(stamp, int | float) and not isinstance(stamp, bool):
+            job._modified_at = datetime.fromtimestamp(stamp, UTC)
         return job
 
 

@@ -46,6 +46,7 @@ from src.shared.profile import parse_profile
 from src.shared.schemas import (
     FileRole,
     Job,
+    JobError,
     JobMessage,
     JobStatus,
     ManufacturerProfile,
@@ -225,6 +226,11 @@ class World:
             self.job_updates += 1
             change(job)
 
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None:
+        raise AssertionError("the model path should not need the raw fallback here")
+
     async def read_prepared(self, package_id: str, file_id: str) -> bytes:
         return self.prepared[file_id]
 
@@ -326,11 +332,17 @@ class All:
 
 
 class FakeContext:
+    current_utc_datetime = datetime(2026, 1, 1, tzinfo=UTC)
+    is_replaying = False
+
     def __init__(self, payload: object) -> None:
         self.payload = payload
 
     def get_input(self) -> object:
         return self.payload
+
+    def create_timer(self, fire_at: datetime) -> object:
+        return fire_at
 
     def call_activity(self, name: str, input_: object) -> object:
         return Call(name, input_)
@@ -1513,6 +1525,24 @@ async def test_failing_a_job_does_not_depend_on_reading_outputs(
     )
     assert world.job.status is JobStatus.FAILED and world.job.errors[0].step == "summary"
     assert world.job.token_usage == [known]  # unknown usage is kept, not reset to zero
+
+
+async def test_failing_a_job_does_not_need_the_blob_client(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+
+    async def no_blobs() -> None:
+        raise RuntimeError("TRA_STORAGE_BLOB_ENDPOINT is missing")
+
+    world.initialize_storage = no_blobs  # type: ignore[method-assign]
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["processing_failure_activity"](
+        {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "summary"}
+    )
+    assert world.job.status is JobStatus.FAILED and world.job.errors[0].step == "summary"
 
 
 def test_guard_logs_http_status_and_error_code_but_never_the_message(

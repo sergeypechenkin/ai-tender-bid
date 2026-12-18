@@ -106,6 +106,48 @@ async def test_registered_activities_initialize_only_required_backends(
     assert (created[-1].storage_calls, created[-1].extraction_calls) == (1, 0)
 
 
+async def test_preparation_failure_activity_needs_only_cosmos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.shared.failure import FailureNotRecorded
+
+    settings = Settings(managed_identity_client_id="synthetic-worker-client-id")
+    monkeypatch.setattr("src.shared.config.get_settings", lambda: settings)
+    monkeypatch.setattr("src.shared.safe_logging.configure_logging", Mock())
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", Mock())
+    monkeypatch.setattr("src.shared.telemetry.configure_telemetry", Mock())
+
+    import src.functions.preparation as preparation
+    import src.functions.preparation_backends as preparation_backends
+
+    class Backend:
+        opens = True
+
+        async def __aenter__(self) -> Backend:
+            if not self.opens:
+                raise ConnectionError("synthetic cosmos outage")
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        async def initialize_storage(self) -> None:
+            raise RuntimeError("TRA_STORAGE_BLOB_ENDPOINT is missing")
+
+    backend = Backend()
+    monkeypatch.setattr(preparation_backends, "PreparationBackends", lambda _: backend)
+    fail = AsyncMock()
+    monkeypatch.setattr(preparation, "fail_preparation", fail)
+    module = runpy.run_path(str(ROOT / "src" / "functions" / "function_app.py"))
+
+    await module["preparation_failure_activity"](IDS)
+    assert fail.await_args is not None and fail.await_args.args[2] is None  # no diagnostics store
+
+    backend.opens = False  # even Cosmos cannot be opened: the distinct, retryable error
+    with pytest.raises(FailureNotRecorded):
+        await module["preparation_failure_activity"](IDS)
+
+
 @pytest.mark.parametrize("status", ["Running", "Pending", "Completed", "Failed", "Terminated"])
 async def test_redelivery_does_not_restart_even_terminal_instances(status: str) -> None:
     client = Mock(
@@ -425,7 +467,7 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
         async def __aexit__(self, *exc: object) -> None:
             return None
 
-        async def get_package(self, package_id: str) -> Any:
+        async def get_pointers(self, package_id: str) -> Any:
             if package_id not in stored:
                 raise CosmosResourceNotFoundError(message="missing")  # type: ignore[no-untyped-call]
             return stored[package_id]

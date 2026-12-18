@@ -53,6 +53,7 @@ from src.response.answers import answer_form
 from src.response.deviations import docx_row_headers
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, error_code, http_status
+from src.shared.failure import record_failure
 from src.shared.progress import (
     StageDef,
     ensure_stages,
@@ -227,6 +228,9 @@ class ProcessingBackend(Protocol):
     async def get_job(self, message: JobMessage) -> Job: ...
     async def save_job(self, job: Job) -> None: ...
     async def update_job(self, message: JobMessage, change: Callable[[Job], None]) -> None: ...
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None: ...
     async def read_prepared(self, package_id: str, file_id: str) -> bytes: ...
     async def load_profile(self) -> ManufacturerProfile: ...
 
@@ -1104,10 +1108,12 @@ async def complete_processing(
 async def fail_processing(
     message: JobMessage, step: str, backend: ProcessingBackend, settings: Settings
 ) -> None:
-    """Mark the Job failed with a readable reason; a finished Job is left as it is."""
-    job = await backend.get_job(message)
-    if job.status in TERMINAL:
-        return
+    """Mark the Job failed with a readable reason; a finished Job is left as it is.
+
+    If the model path fails (for example the stored Job no longer validates against this
+    version), a raw update of the fields this handler owns is made instead; if that fails too,
+    ``FailureNotRecorded`` is raised so the orchestration retries the activity.
+    """
     known = step if step in STEPS else "processing"
     error = JobError(
         step=known,
@@ -1116,6 +1122,23 @@ async def fail_processing(
             "Check the uploaded files and retry."
         ),
     )
+    await record_failure(
+        message,
+        lambda: _fail_processing(message, known, error, backend, settings),
+        lambda: backend.record_failure_raw(message, error, package=False),
+    )
+
+
+async def _fail_processing(
+    message: JobMessage,
+    known: str,
+    error: JobError,
+    backend: ProcessingBackend,
+    settings: Settings,
+) -> None:
+    job = await backend.get_job(message)
+    if job.status in TERMINAL:
+        return
     if error not in job.errors:
         job.errors.append(error)
     job.status = JobStatus.FAILED
@@ -1129,8 +1152,9 @@ async def fail_processing(
         log.warning(
             "processing.records_unreadable", job_id=message.job_id, error_type=type(exc).__name__
         )
-    # Clean up while the Job is still active: a Retry is only accepted for a finished Job, so it
-    # cannot have started writing outputs that this cleanup would then delete.
+    # Clean up while the Job is still active: a Retry of this run (accepted once it has finished
+    # or is shown as stuck) moves the package to a new Job, so it cannot have started writing
+    # outputs that this cleanup would then delete.
     try:
         # Only the package's current run owns the outputs; a superseded Job must not delete them.
         if (await backend.get_package(message.package_id)).processing_job_id == message.job_id:

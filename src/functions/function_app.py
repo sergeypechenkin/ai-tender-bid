@@ -50,7 +50,7 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
 
         async def route(package_id: str, job_id: str) -> Route | None:
             try:
-                package = await backend.get_package(package_id)
+                package = await backend.get_pointers(package_id)
             except CosmosResourceNotFoundError:
                 return None
             status = None
@@ -154,20 +154,38 @@ async def preparation_failure_activity(payload: object) -> None:
     from src.functions.preparation import fail_preparation
     from src.functions.preparation_backends import PreparationBackends
     from src.functions.worker import _message
+    from src.shared.failure import failure_surfaced
 
-    async with PreparationBackends(settings) as backend:
-        await backend.initialize_storage()
-        await fail_preparation(_message(payload), backend, backend.store)
+    message = _message(payload)
+    async with failure_surfaced(message):
+        async with PreparationBackends(settings) as backend:
+            store = None
+            try:
+                await backend.initialize_storage()
+                store = backend.store
+            except Exception:  # blobs only add diagnostics: the Cosmos update must not need them
+                pass
+            await fail_preparation(message, backend, store)
 
 
 @asynccontextmanager
-async def _processing_backend(services: bool = False) -> AsyncIterator["ProcessingBackends"]:
-    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry."""
+async def _processing_backend(
+    services: bool = False, blobs_required: bool = True
+) -> AsyncIterator["ProcessingBackends"]:
+    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry.
+
+    With `blobs_required=False` a Blob client that cannot be opened is skipped: the failure
+    handler needs only Cosmos, and its Blob reads and cleanup are best effort.
+    """
     from src.functions.processing_backends import ProcessingBackends
 
     async with ProcessingBackends(settings) as backend:
-        await backend.initialize_storage()
-        await backend.initialize_outputs()
+        try:
+            await backend.initialize_storage()
+            await backend.initialize_outputs()
+        except Exception:
+            if blobs_required:
+                raise
         if services:
             await backend.initialize_services()
         yield backend
@@ -301,13 +319,15 @@ async def processing_complete_activity(payload: object) -> None:
 @app.activity_trigger(input_name="payload")
 async def processing_failure_activity(payload: object) -> None:
     from src.functions.processing import fail_processing
+    from src.shared.failure import failure_surfaced
 
     message, fields = _fields(payload, "step")
     step = fields["step"]
     if not isinstance(step, str):
         raise ValueError("Invalid processing step summary")
-    async with _processing_backend() as backend:
-        await fail_processing(message, step, backend, settings)
+    async with failure_surfaced(message):
+        async with _processing_backend(blobs_required=False) as backend:
+            await fail_processing(message, step, backend, settings)
 
 
 @app.timer_trigger(arg_name="timer", schedule=settings.cleanup_schedule, run_on_startup=False)

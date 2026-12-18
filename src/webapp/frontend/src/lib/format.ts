@@ -41,6 +41,13 @@ export function isJobActive(job: Job | null): boolean {
   return job !== null && (job.status === "queued" || job.status === "running");
 }
 
+/** The page's wording for a run the API reports as possibly stuck; null when it is not. */
+export function stuckNotice(job: Job | null | undefined): string | null {
+  const minutes = job?.no_progress_minutes;
+  if (!job || !isJobActive(job) || minutes === undefined || minutes === null) return null;
+  return `No progress for ${minutes} minute${minutes === 1 ? "" : "s"}. This may be a stuck run; you can retry.`;
+}
+
 /** "45 s", "2 min 05 s", "1 h 02 min 05 s": whole seconds (so a live timer visibly ticks), never negative. */
 export function formatDuration(seconds: number): string {
   const total = Math.max(0, Math.floor(seconds));

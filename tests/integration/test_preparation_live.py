@@ -16,7 +16,8 @@ import httpx
 import pytest
 from azure.identity.aio import AzureCliCredential
 
-from src.shared.schemas import FileRole, Job, JobStatus, PreparedPackage
+from src.shared.schemas import FileRole, JobStatus, PreparedPackage
+from src.webapp.models import JobView
 
 pytestmark = pytest.mark.integration
 
@@ -149,13 +150,13 @@ async def _start(client: httpx.AsyncClient, package_id: str, record: RecordEvide
 
 async def _wait_for_job(
     client: httpx.AsyncClient, package_id: str, job_id: str, expected: JobStatus
-) -> Job:
+) -> JobView:
     deadline = time.monotonic() + PREPARATION_TIMEOUT_SECONDS
     previous_progress = 0
     while True:
         response = await client.get(f"/api/packages/{package_id}/jobs/{job_id}")
         _expect(response, 200)
-        job = Job.model_validate(response.json())
+        job = JobView.model_validate(response.json())
         assert job.package_id == package_id and job.job_id == job_id
         assert job.progress_percent >= previous_progress
         previous_progress = job.progress_percent

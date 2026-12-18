@@ -10,6 +10,7 @@ import asyncio
 import statistics
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -416,3 +417,198 @@ async def test_retention_expiry_blocks_starting(env: Env) -> None:
         env.packages.items[pid] = (doc, etag + 1)
         assert (await _start(c, pid)).status_code == 409
         assert not env.jobs.items
+
+
+def _age(env: Env, job_id: str, minutes: float) -> None:
+    """Make the stored Job look as if it was last written this many minutes ago."""
+    env.jobs.items[job_id]._modified_at = datetime.now(UTC) - timedelta(minutes=minutes)
+
+
+@pytest.mark.parametrize("status", [JobStatus.QUEUED, JobStatus.RUNNING])
+async def test_an_active_job_is_reported_stuck_only_after_the_threshold(
+    env: Env, status: JobStatus
+) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = (await _start(c, pid)).json()["job_id"]
+        _set_job(env, job_id, status=status)
+        reads = {
+            "processing": f"/api/packages/{pid}/processing",
+            "job": f"/api/packages/{pid}/jobs/{job_id}",
+        }
+        threshold = env.settings.stuck_job_minutes
+        assert threshold == 15
+        for path in reads.values():
+            _age(env, job_id, threshold - 1)
+            assert (await c.get(path)).json()["no_progress_minutes"] is None
+            _age(env, job_id, threshold + 1)
+            assert (await c.get(path)).json()["no_progress_minutes"] == threshold + 1
+
+
+async def test_finished_or_unstamped_jobs_are_never_reported_stuck(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = (await _start(c, pid)).json()["job_id"]
+        path = f"/api/packages/{pid}/processing"
+        env.jobs.items[job_id]._modified_at = None
+        assert (await c.get(path)).json()["no_progress_minutes"] is None
+        for status in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
+            _set_job(env, job_id, status=status)
+            _age(env, job_id, 600)
+            assert (await c.get(path)).json()["no_progress_minutes"] is None
+
+
+async def test_a_stuck_running_job_can_be_retried_but_a_busy_one_cannot(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        first = (await _start(c, pid)).json()["job_id"]
+        _set_job(env, first, status=JobStatus.RUNNING, completed_steps=["indexing"])
+        _age(env, first, 5)
+        assert (await c.post(f"/api/packages/{pid}/jobs/{first}/retry")).status_code == 409
+
+        _age(env, first, 30)
+        r = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert r.status_code == 202
+        second = r.json()["job_id"]
+        assert second != first
+        assert r.json()["attempt"] == 2 and r.json()["no_progress_minutes"] is None
+        assert env.jobs.items[second].completed_steps == ["indexing"]
+        assert env.packages.items[pid][0].processing_job_id == second
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)
+        assert (await c.post(f"/api/packages/{pid}/jobs/{first}/retry")).status_code == 409
+
+
+async def test_a_stuck_queued_job_gets_a_new_attempt_and_a_fresh_one_is_only_resent(
+    env: Env,
+) -> None:
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        first = (await _start(c, pid)).json()["job_id"]
+        _age(env, first, 2)
+        resent = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert resent.json()["job_id"] == first and len(env.jobs.items) == 1
+
+        _age(env, first, 20)
+        again = await c.post(f"/api/packages/{pid}/jobs/{first}/retry")
+        assert again.status_code == 202 and again.json()["job_id"] != first
+        assert len(env.jobs.items) == 2
+
+
+async def test_a_stuck_preparation_is_requested_again_under_a_new_job(env: Env) -> None:
+    async with env.client() as c:
+        pid = await _package(c)
+        await c.put(f"/api/packages/{pid}/uploads?filename=rfq.zip", content=b"PK" * 10)
+        first = (await c.post(f"/api/packages/{pid}/prepare")).json()["job_id"]
+
+        _age(env, first, 3)
+        same = await c.post(f"/api/packages/{pid}/prepare")
+        assert same.json()["job_id"] == first
+        job = (await c.get(f"/api/packages/{pid}/jobs/{first}")).json()
+        assert job["no_progress_minutes"] is None
+
+        _age(env, first, 25)
+        assert (await c.get(f"/api/packages/{pid}/jobs/{first}")).json()[
+            "no_progress_minutes"
+        ] == 25
+        again = await c.post(f"/api/packages/{pid}/prepare")
+        assert again.status_code == 202
+        second = again.json()["job_id"]
+        assert second != first and env.jobs.items[second].status is JobStatus.QUEUED
+        package = env.packages.items[pid][0]
+        assert (package.preparation_status, package.preparation_job_id) == ("requested", second)
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)
+
+
+class RawJobs:
+    """A Cosmos jobs container holding raw documents, for the web app's real ``CosmosJobs``."""
+
+    def __init__(self, *documents: dict[str, Any]) -> None:
+        self.items = {
+            d["id"]: {**d, "_etag": "1", "_ts": int(time.time()) - 3600} for d in documents
+        }
+
+    async def read_item(self, item: str, partition_key: str) -> dict[str, Any]:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+
+        if item not in self.items:
+            raise CosmosResourceNotFoundError(message="gone")  # type: ignore[no-untyped-call]
+        return dict(self.items[item])
+
+    async def create_item(self, body: dict[str, Any]) -> None:
+        self.items[body["id"]] = {**body, "_etag": "1", "_ts": int(time.time())}
+
+
+async def test_a_job_the_failure_handler_recorded_raw_can_be_read_and_retried(env: Env) -> None:
+    from src.webapp.azure_backends import CosmosJobs
+
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = "j-drift"
+        doc, etag = env.packages.items[pid]
+        doc.processing_job_id = job_id
+        env.packages.items[pid] = (doc, etag + 1)
+        raw = RawJobs(
+            {
+                **Job(job_id=job_id, package_id=pid, completed_steps=["indexing"]).model_dump(
+                    mode="json"
+                ),
+                "id": job_id,
+                "schema_version": 2,  # a version this build cannot read
+                "stages": [{"key": "indexing", "label": "L", "status": "paused"}],
+                "future_field": 1,
+                "status": "failed",
+                "errors": [{"step": "summary", "message": "Processing could not complete."}],
+            }
+        )
+        env.app.state.deps.jobs = CosmosJobs(raw)
+
+        shown = await c.get(f"/api/packages/{pid}/processing")
+        assert shown.status_code == 200
+        body = shown.json()
+        assert body["status"] == "failed" and body["errors"][0]["step"] == "summary"
+        assert body["completed_steps"] == ["indexing"] and body["no_progress_minutes"] is None
+        assert (await c.get(f"/api/packages/{pid}/jobs/{job_id}")).status_code == 200
+
+        retried = await c.post(f"/api/packages/{pid}/jobs/{job_id}/retry")
+        assert retried.status_code == 202 and retried.json()["job_id"] != job_id
+        assert retried.json()["completed_steps"] == ["indexing"]
+        assert env.packages.items[pid][0].processing_job_id == retried.json()["job_id"]
+        assert env.queue.messages[-1].job_id == retried.json()["job_id"]
+        assert raw.items[job_id]["future_field"] == 1  # the old document is untouched
+
+
+async def test_a_queued_job_with_unreadable_fields_is_shown_stuck_and_retried(env: Env) -> None:
+    from src.webapp.azure_backends import CosmosJobs
+
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        doc, etag = env.packages.items[pid]
+        doc.processing_job_id = "j-old"
+        env.packages.items[pid] = (doc, etag + 1)
+        raw = RawJobs(
+            {
+                **Job(job_id="j-old", package_id=pid).model_dump(mode="json"),
+                "id": "j-old",
+                "schema_version": 2,
+            }
+        )
+        env.app.state.deps.jobs = CosmosJobs(raw)
+        shown = (await c.get(f"/api/packages/{pid}/processing")).json()
+        assert shown["status"] == "queued" and shown["no_progress_minutes"] >= 60
+        retried = await c.post(f"/api/packages/{pid}/jobs/j-old/retry")
+        assert retried.status_code == 202 and retried.json()["job_id"] != "j-old"
+
+
+async def test_a_requested_preparation_whose_job_already_failed_is_requested_again(
+    env: Env,
+) -> None:
+    async with env.client() as c:
+        pid = await _package(c)
+        await c.put(f"/api/packages/{pid}/uploads?filename=rfq.zip", content=b"PK" * 10)
+        first = (await c.post(f"/api/packages/{pid}/prepare")).json()["job_id"]
+        _set_job(env, first, status=JobStatus.FAILED)  # the package update was lost
+        again = await c.post(f"/api/packages/{pid}/prepare")
+        second = again.json()["job_id"]
+        assert again.status_code == 202 and second != first
+        assert env.packages.items[pid][0].preparation_job_id == second
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)

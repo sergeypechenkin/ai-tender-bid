@@ -6,10 +6,11 @@ import asyncio
 import random
 from collections.abc import Callable
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from typing import Any, Self
 
 from azure.core import MatchConditions
-from azure.cosmos.exceptions import CosmosAccessConditionFailedError
+from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosResourceNotFoundError
 
 from src.ingestion.extract import (
     BlobExtractionStore,
@@ -18,9 +19,11 @@ from src.ingestion.extract import (
 )
 from src.shared import clients
 from src.shared.config import Settings
-from src.shared.progress import merge_stages
+from src.shared.failure import ended_job_document, failed_package_document
+from src.shared.progress import merge_stages, utc_now
 from src.shared.schemas import (
     Job,
+    JobError,
     JobMessage,
     JobStatus,
     PackageFile,
@@ -29,6 +32,13 @@ from src.shared.schemas import (
 )
 
 UPDATE_ATTEMPTS = 8
+
+
+@dataclass(frozen=True)
+class PackagePointers:
+    preparation_job_id: str | None
+    processing_job_id: str | None
+    deletion_requested_at: object | None
 
 
 def _job_body(job: Job, stored: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +106,26 @@ class PreparationBackends:
     async def get_package(self, package_id: str) -> PreparedPackage:
         return (await self._read_package(package_id))[0]
 
+    async def get_pointers(self, package_id: str) -> PackagePointers:
+        """The job pointers the queue starter routes by, read without validating the package.
+
+        A package a newer web app wrote must still reach its orchestration (and, if that fails,
+        the failure handler) instead of the message being retried until it is poisoned.
+        """
+        item: dict[str, Any] = await self.packages.read_item(
+            item=package_id, partition_key=package_id
+        )
+
+        def pointer(name: str) -> str | None:
+            value = item.get(name)
+            return value if isinstance(value, str) else None
+
+        return PackagePointers(
+            preparation_job_id=pointer("preparation_job_id"),
+            processing_job_id=pointer("processing_job_id"),
+            deletion_requested_at=item.get("deletion_requested_at"),
+        )
+
     async def _change_package(
         self,
         message: JobMessage,
@@ -134,6 +164,75 @@ class PreparationBackends:
 
     async def fail_package(self, message: JobMessage, issues: list[PreparationIssue]) -> None:
         await self._change_package(message, None, issues)
+
+    async def _replace_raw(
+        self,
+        container: Any,
+        item_id: str,
+        partition_key: str,
+        change: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> None:
+        """Read the stored dict, let ``change`` return the new body (None: nothing to write) and
+        replace it under its ETag. No model validation, so schema drift cannot block it."""
+        for attempt in range(UPDATE_ATTEMPTS):
+            try:
+                item: dict[str, Any] = await container.read_item(
+                    item=item_id, partition_key=partition_key
+                )
+            except CosmosResourceNotFoundError:
+                return  # deleted meanwhile (retention): nothing is left to mark
+            body = change(item)
+            if body is None:
+                return
+            try:
+                await container.replace_item(
+                    item=item_id,
+                    body=body,
+                    etag=str(item["_etag"]),
+                    match_condition=MatchConditions.IfNotModified,
+                )
+                return
+            except CosmosAccessConditionFailedError:
+                await asyncio.sleep(random.uniform(0.05, 0.05 * (attempt + 2)))
+            except CosmosResourceNotFoundError:
+                return
+        raise RuntimeError("Item update conflicted")
+
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None:
+        """Tolerant failure path (ORC-06): end the Job as failed, and for a preparation run the
+        package too, by changing only the fields the failure handler owns (see ``failure``).
+
+        A run whose package was already published as prepared ends as succeeded instead, as in
+        the model path. Safe to repeat: a final Job or package is left as it is.
+        """
+        prepared = False
+        if package:
+            try:
+                stored: dict[str, Any] = await self.packages.read_item(
+                    item=message.package_id, partition_key=message.package_id
+                )
+            except CosmosResourceNotFoundError:
+                return
+            prepared = (
+                stored.get("preparation_job_id") == message.job_id
+                and stored.get("preparation_status") == "prepared"
+            )
+        now = utc_now()
+        await self._replace_raw(
+            self.jobs,
+            message.job_id,
+            message.package_id,
+            lambda stored: ended_job_document(stored, None if prepared else error, now),
+        )
+        if package and not prepared:
+            await self._replace_raw(
+                self.packages,
+                message.package_id,
+                message.package_id,
+                lambda stored: failed_package_document(stored, message.job_id),
+            )
 
     async def get_job(self, message: JobMessage) -> Job:
         item = await self.jobs.read_item(item=message.job_id, partition_key=message.package_id)

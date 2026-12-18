@@ -19,6 +19,7 @@ from src.ingestion.extract import ExtractionOutcome, LayoutPage, Transcription, 
 from src.shared.config import Settings
 from src.shared.schemas import (
     Job,
+    JobError,
     JobMessage,
     JobStatus,
     PackageFile,
@@ -102,6 +103,11 @@ class Backend:
         job = self.env.jobs.items[message.job_id]
         if job.status not in (JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED):
             change(job)
+
+    async def record_failure_raw(
+        self, message: JobMessage, error: JobError, *, package: bool
+    ) -> None:
+        raise AssertionError("the model path should not need the raw fallback here")
 
     async def read_upload(self, name: str) -> bytes:
         return self.blobs.data["packages", name]
@@ -280,7 +286,7 @@ def test_orchestration_retries_and_records_exhausted_failure() -> None:
     assert args[0] == "normalise_activity" and args[2] == ids
     assert args[1].max_number_of_attempts == 3
     orchestration.throw(RuntimeError("failure"))
-    assert context.call_activity_with_retry.call_args.args[0] == "preparation_failure_activity"
+    assert context.call_activity.call_args.args == ("preparation_failure_activity", ids)
     with pytest.raises(StopIteration):
         next(orchestration)
 

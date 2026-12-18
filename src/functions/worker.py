@@ -5,14 +5,16 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from math import isfinite
 from typing import Final, Literal, Protocol
 
 import azure.durable_functions as df  # type: ignore[import-untyped]
 
 from src.functions.steps import SKIPPABLE
+from src.shared.config import FAILURE_RETRY_DELAYS_SECONDS
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import JobMessage, JobStatus, PreparedPackage
+from src.shared.schemas import JobMessage, JobStatus
 
 log = get_logger("worker")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -42,6 +44,14 @@ class OrchestrationContext(Protocol):
 
     def task_all(self, tasks: list[object]) -> object: ...
 
+    def create_timer(self, fire_at: datetime) -> object: ...
+
+    @property
+    def current_utc_datetime(self) -> datetime: ...
+
+    @property
+    def is_replaying(self) -> bool: ...
+
 
 class JobNotVisible(Exception):
     """The package does not (yet) name this job; the delivery must be retried, not dropped."""
@@ -54,8 +64,21 @@ ORCHESTRATORS: Final[dict[Route, str]] = {
 }
 
 
+class PackagePointers(Protocol):
+    """What routing needs of a package: satisfied by ``PreparedPackage`` and by a raw read."""
+
+    @property
+    def preparation_job_id(self) -> str | None: ...
+
+    @property
+    def processing_job_id(self) -> str | None: ...
+
+    @property
+    def deletion_requested_at(self) -> object | None: ...
+
+
 def delivery_route(
-    package: PreparedPackage, job_id: str, job_status: JobStatus | None = None
+    package: PackagePointers, job_id: str, job_status: JobStatus | None = None
 ) -> Route | None:
     """Decide what the shared ``package-jobs`` queue does with a message for this package.
 
@@ -134,6 +157,27 @@ async def start_job(
         log.info("worker.start_duplicate", package_id=message.package_id, job_id=message.job_id)
 
 
+def _record_failure(
+    context: OrchestrationContext, activity: str, payload: Mapping[str, str]
+) -> Generator[object, object, None]:
+    """Run a failure activity; if even that fails, wait and try again for a bounded time.
+
+    The waits (``FAILURE_RETRY_DELAYS_SECONDS``) grow after each failure, which the SDK's own
+    retry options cannot do. When they are used up the error is logged (once, not on replay) and
+    raised, so the orchestration ends failed and visible instead of the run being forgotten.
+    """
+    for delay in (*FAILURE_RETRY_DELAYS_SECONDS, None):
+        try:
+            yield context.call_activity(activity, payload)
+            return
+        except Exception:
+            if delay is None:
+                if not context.is_replaying:
+                    log.error("worker.failure_not_recorded", **payload)
+                raise
+            yield context.create_timer(context.current_utc_datetime + timedelta(seconds=delay))
+
+
 def preparation_orchestration(context: OrchestrationContext) -> Generator[object, object, None]:
     message = _message(context.get_input())
     retry = df.RetryOptions(first_retry_interval_in_milliseconds=5000, max_number_of_attempts=3)
@@ -183,7 +227,7 @@ def preparation_orchestration(context: OrchestrationContext) -> Generator[object
             },
         )
     except Exception:
-        yield context.call_activity_with_retry("preparation_failure_activity", retry, _ids(message))
+        yield from _record_failure(context, "preparation_failure_activity", _ids(message))
 
 
 def _retry() -> object:
@@ -330,9 +374,7 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
         step = "completion"
         yield context.call_activity_with_retry("processing_complete_activity", retry, ids)
     except Exception:
-        yield context.call_activity_with_retry(
-            "processing_failure_activity", retry, {**ids, "step": step}
-        )
+        yield from _record_failure(context, "processing_failure_activity", {**ids, "step": step})
 
 
 def hello_orchestration(

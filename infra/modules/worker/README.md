@@ -288,7 +288,8 @@ activities. Functions own every Job transition after the API's creation.
 Each step ends in `processing_record_activity` (the only fan-in writer of the Job), and
 `processing_complete_activity` marks the Job `succeeded`. Any exception after the Durable retries
 (3 attempts at a fixed 5 s interval: the Python SDK does not serialise a backoff coefficient) reaches `processing_failure_activity`, which
-marks the Job `failed` with a readable step-level message (never content).
+marks the Job `failed` with a readable step-level message (never content). That activity is itself
+retried by the orchestration with growing waits ([ORC-06](#a-failed-run-always-ends-failed-orc-06)).
 
 **Outputs** are written under the layout the download API already serves,
 `outputs/<kind>/<package_id>/<name>`: XLSX templates as `filled_template` (`<name> - filled.xlsx`),
@@ -462,7 +463,8 @@ request, so an old request never stops a new attempt.
 **Partial outputs.** Only the downloadable files (`filled_template`, `draft_answers`,
 `summary_report` under `<kind>/<package_id>/`) are deleted, on cancellation and, best effort, when
 a Job is marked `failed` by the package's current run. Both cleanups run while the Job is still
-active, before it is saved as finished, because the API accepts Retry only for a finished Job. Stored step results under
+active, before it is saved as finished, because the API accepts Retry only for a finished or stuck
+(no write for `TRA_STUCK_JOB_MINUTES`) Job, and a Retry moves the package to a new Job. Stored step results under
 `outputs/processing/<package_id>/` and index entries are kept so a retry resumes; retention
 removes them with the package. The API serves outputs only for a `succeeded` latest Job anyway.
 
@@ -499,11 +501,71 @@ Functions host during a run and confirm the same Job finishes without duplicates
   it).
 - **A Job can stay `queued`** if its orchestration instance ended without running the start
   activity (a host-level failure before it). Re-sending the message is a no-op because the
-  instance exists, and the API's Retry only accepts failed or cancelled Jobs. This is not detected
-  automatically (demo scope); an operator must purge the instance.
+  instance exists. Since ORC-06 the page shows such a Job as possibly stuck after
+  `TRA_STUCK_JOB_MINUTES`, and Retry then starts a new attempt under a new Job ID; the old instance
+  is not purged.
 - A model call interrupted before its result was stored is repeated (see ORC-01 token accounting).
 - Cleanup of a failed Job is best effort; a failed cleanup is logged and never hides the failure.
 - Nothing here has run against Azure; see the human-run checks above.
+
+## A failed run always ends failed (ORC-06)
+
+`preparation_failure_activity` and `processing_failure_activity` must record a failure even when
+the stored documents no longer match the worker's models (the web app and the worker are published
+separately; the live incident was a worker whose strict `Job` model rejected the web app's `stages`
+field, so the failure handler failed with the same validation error and the package stayed
+"Preparing"). Each handler runs in three levels (`src/shared/failure.py`):
+
+1. **Model path** (unchanged): load the typed `Job`/package, record the error, stages and usage,
+   clean up partial outputs.
+2. **Tolerant raw path**, if level 1 raises for any reason: read the stored item as a plain dict and
+   replace it under its ETag, changing only what the handler owns: Job `status` (`failed`, or
+   `succeeded` when preparation had already published the package), `errors` (the fixed text), the
+   failure time (`finished_at`) and, for preparation, the package's `preparation_status`. Every
+   other stored field, including fields this version does not know, is kept as it is. A final Job,
+   a package that is already prepared or failed, and a run another Job superseded are left alone.
+   Stage records of a Job that does not validate are not touched.
+3. **Bounded retry**, if level 2 fails too (for example a Cosmos outage): the activity raises
+   `FailureNotRecorded` (a distinct error; any error opening its clients is wrapped the same way)
+   after logging `failure.not_recorded` with `error_type`, `error_code` and `http_status`. The
+   orchestration (`_record_failure`) retries the activity after waits of 10, 30, 90 and 270 seconds
+   (`FAILURE_RETRY_DELAYS_SECONDS`, about 7 minutes, durable timers, so the orchestrator stays
+   deterministic), then logs `worker.failure_not_recorded` (not on replay) and raises, so the
+   orchestration ends `Failed` instead of the error disappearing. Nothing is swallowed.
+
+Logs carry IDs, the step name, `error_type`, `error_code` and `http_status` only.
+
+Two reads are tolerant so drift cannot hide the recovery path: the queue starter routes by the
+package's raw job pointers (`get_pointers`, no `PreparedPackage` validation), so a package with
+unknown fields still reaches its orchestration and the failure handler instead of being retried
+and poisoned; and the web app reads Jobs with `Job.from_document(..., lenient=True)`, which skips
+a field it cannot validate (for example a newer `schema_version`), so a Job recorded as failed is
+shown with its fixed error and can be retried instead of the page answering 500.
+
+The safety net for everything else (a host that dies, an orchestration that never started, an
+exhausted retry) is read-time detection in the web app, not a worker job: see the
+[runbook](../../../docs/runbook.md#4-publish-worker-code).
+
+### Known limitations (ORC-06)
+- A document whose stored `status` or `errors` have an unexpected shape is overwritten with
+  `failed` and one error entry; other fields are never changed.
+- After the roughly 7 minutes of retries the failure may still be unrecorded; the Job and package
+  then stay as they were until the page shows them as stuck and a human retries.
+- Stuck detection uses the Job's last write time (Cosmos `_ts`). A step that does not write
+  progress for longer than the threshold (one very large file) is reported as possibly stuck; a
+  Retry then supersedes that run. The old run's activities stop at their next ownership check, but
+  one already past it can still write package-scoped artifacts (a step result, a cleanup of
+  outputs) while the new run starts; check the Durable instance before retrying a slow run.
+- A superseded stuck Job is left `running`/`queued` in Cosmos (the web identity cannot update
+  Jobs); its queue message is retried and poisoned, and its orchestration, if still alive, fails
+  against the newer Job and marks the old Job `failed`.
+- A successful **model path** reads a drifted Job lossily: `Job.from_document` drops unreadable
+  `stages` and unknown fields, and a typed save writes without them (including unknown
+  underscore-prefixed fields). Only the failure path is covered by the raw fallback. The remedy is
+  to publish the web app and the worker together and run the ZIP check
+  ([runbook](../../../docs/runbook.md#4-publish-worker-code)).
+- Nothing here has run against Azure; reproduce by publishing the web app before the worker
+  ([runbook](../../../docs/runbook.md#4-publish-worker-code)) on synthetic data.
 
 ## Catalog refresh (SUG-03)
 

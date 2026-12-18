@@ -1,5 +1,5 @@
 import type { Job, JobStatus } from "../api/types";
-import { formatCost, isJobActive, stepLabel } from "../lib/format";
+import { formatCost, isJobActive, stepLabel, stuckNotice } from "../lib/format";
 import { StageList, undisplayedErrors } from "./StageList";
 
 const STATUS_TEXT: Record<JobStatus, string> = {
@@ -19,6 +19,7 @@ interface Props {
 
 export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
   const active = isJobActive(job);
+  const stuck = stuckNotice(job);
   const failedSteps = new Set(job.errors.map((e) => e.step));
   const steps = [...job.completed_steps];
   for (const s of [job.current_step, ...failedSteps]) if (s && !steps.includes(s)) steps.push(s);
@@ -82,18 +83,23 @@ export function ProcessingPanel({ job, busy, onRetry, onCancel }: Props) {
             Cancel
           </button>
         )}
-        {job.status === "queued" && (
+        {job.status === "queued" && !stuck && (
           <button type="button" disabled={busy} onClick={onRetry}>
             Re-send to queue
           </button>
         )}
-        {(job.status === "failed" || job.status === "cancelled") && (
+        {(job.status === "failed" || job.status === "cancelled" || stuck) && (
           <button type="button" className="primary" disabled={busy} onClick={onRetry}>
             Retry
           </button>
         )}
       </p>
-      {job.status === "queued" && (
+      {stuck && (
+        <p className="error" role="alert">
+          {stuck}
+        </p>
+      )}
+      {job.status === "queued" && !stuck && (
         <p className="muted">
           If this stays queued, the request may not have reached the queue; re-sending is safe and
           never starts a second run.
