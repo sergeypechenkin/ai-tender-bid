@@ -597,6 +597,45 @@ async def test_marker_stays_and_carries_the_catalog_suggestion() -> None:
     assert "SV-100" in (got["f"].notes or "") and "catalog.pdf" in (got["f"].notes or "")
 
 
+ISO_FIELD = FieldDef(field_id="iso", label="ISO 9001 certificate", location="Quote!B23")
+ISO_SUGGESTION = FieldValue(
+    field_id="iso",
+    value="ISO 9001:2015",
+    status=Status.SUGGESTED,
+    catalog_reference=CatalogReference(document="catalog.pdf", page=2),
+)
+ISO_POINTER = FakeModel({"iso": {"profile_attribute": "quality_certifications"}})
+
+
+async def test_profile_value_wins_over_a_catalog_suggestion() -> None:
+    both = await _answer([ISO_FIELD], ISO_POINTER, suggestions=[ISO_SUGGESTION])
+    assert both["iso"].status is Status.PROFILE and both["iso"].value == "ISO 9001:2015"
+    assert both["iso"].catalog_reference is None and both["iso"].profile_reference
+
+    only_suggestion = await _answer(
+        [ISO_FIELD],
+        FakeModel(),  # the model points to no profile attribute
+        suggestions=[ISO_SUGGESTION],
+    )
+    assert only_suggestion["iso"] == ISO_SUGGESTION
+
+
+async def test_a_tbd_profile_value_is_no_value_so_the_suggestion_stands() -> None:
+    tbd = PROFILE.model_copy(update={"quality_certifications": [TBD]})
+    got = await _answer([ISO_FIELD], ISO_POINTER, suggestions=[ISO_SUGGESTION], profile=tbd)
+    assert got["iso"] == ISO_SUGGESTION
+    none = await _answer([ISO_FIELD], ISO_POINTER, profile=tbd)
+    assert (none["iso"].status, none["iso"].value) == (Status.MANUFACTURER_DECISION, TBD)
+
+
+async def test_a_marker_is_kept_with_the_suggestion_beside_it_despite_a_profile_value() -> None:
+    marker = marker_value(("iso", None), "VTC")
+    got = await _answer([ISO_FIELD], ISO_POINTER, values=[marker], suggestions=[ISO_SUGGESTION])
+    assert got["iso"].status is Status.VTC and got["iso"].value is None
+    assert got["iso"].catalog_reference == ISO_SUGGESTION.catalog_reference
+    assert "ISO 9001:2015" in (got["iso"].notes or "")
+
+
 def test_deviation_columns_are_recognised_by_header_words() -> None:
     draft = _draft("deviation", 1)
     row = row_segments(draft, 4, ["Deviation No.", "Clause", "Description", "Reason"])
