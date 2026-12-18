@@ -1527,6 +1527,24 @@ async def test_failing_a_job_does_not_depend_on_reading_outputs(
     assert world.job.token_usage == [known]  # unknown usage is kept, not reset to zero
 
 
+async def test_failing_a_job_does_not_need_the_blob_client(
+    functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_b_docx_form")
+
+    async def no_blobs() -> None:
+        raise RuntimeError("TRA_STORAGE_BLOB_ENDPOINT is missing")
+
+    world.initialize_storage = no_blobs  # type: ignore[method-assign]
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["processing_failure_activity"](
+        {"package_id": PACKAGE_ID, "job_id": JOB_ID, "step": "summary"}
+    )
+    assert world.job.status is JobStatus.FAILED and world.job.errors[0].step == "summary"
+
+
 def test_guard_logs_http_status_and_error_code_but_never_the_message(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

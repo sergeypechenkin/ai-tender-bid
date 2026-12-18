@@ -24,7 +24,7 @@ from src.functions.processing import fail_processing
 from src.functions.processing_backends import ProcessingBackends
 from src.functions.worker import preparation_orchestration, processing_orchestration
 from src.shared.config import FAILURE_RETRY_DELAYS_SECONDS, Settings
-from src.shared.failure import FailureNotRecorded, failure_surfaced
+from src.shared.failure import COSMOS_SYSTEM_PROPERTIES, FailureNotRecorded, failure_surfaced
 from src.shared.progress import no_progress_minutes
 from src.shared.safe_logging import ALLOWED_KEYS
 from src.shared.schemas import Job, JobMessage, JobStatus, PreparedPackage
@@ -58,7 +58,7 @@ class Container:
             self.conflicts -= 1
             raise CosmosAccessConditionFailedError(message="conflict")  # type: ignore[no-untyped-call]
         assert etag == self.items[item]["_etag"], "replaced without the ETag that was read"
-        assert not any(key.startswith("_") for key in body), "system properties must not be sent"
+        assert not COSMOS_SYSTEM_PROPERTIES & body.keys(), "system properties must not be sent"
         self.replaced += 1
         self.items[item] = {**copy.deepcopy(body), "_etag": str(self.replaced + 1), "_ts": 2}
 
@@ -78,7 +78,12 @@ def package_doc(**over: Any) -> dict[str, Any]:
         preparation_job_id="j1",
     )
     # Fields a newer web app wrote that this version's PreparedPackage forbids.
-    return {**package.model_dump(mode="json"), "future_package_field": {"a": 1}, **over}
+    return {
+        **package.model_dump(mode="json"),
+        "future_package_field": {"a": 1},
+        "_metadata": "application data, not a Cosmos property",
+        **over,
+    }
 
 
 def job_doc(**over: Any) -> dict[str, Any]:
@@ -87,6 +92,7 @@ def job_doc(**over: Any) -> dict[str, Any]:
         "id": "j1",
         "schema_version": 2,  # not readable by this version: Job.from_document raises
         "future_job_field": ["x"],
+        "_future_private": {"keep": True},
         "stages": [{"key": "normalisation", "label": "L", "status": "paused"}],
     }
     return {**job.model_dump(mode="json"), **drift, **over}
@@ -107,7 +113,7 @@ async def _no_sleep(_: float) -> None:
 
 def unchanged(before: dict[str, Any], after: dict[str, Any], *owned: str) -> bool:
     def view(item: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in item.items() if not k.startswith("_") and k not in owned}
+        return {k: v for k, v in item.items() if k not in COSMOS_SYSTEM_PROPERTIES | set(owned)}
 
     return view(before) == view(after)
 
@@ -153,6 +159,7 @@ async def test_preparation_ends_failed_and_keeps_every_other_stored_field(
     assert package["preparation_status"] == "failed"
     assert unchanged(before_package, package, "preparation_status")
     assert package["future_package_field"] == {"a": 1} and job["future_job_field"] == ["x"]
+    assert job["_future_private"] == {"keep": True} and "_metadata" in package
     assert (jobs.replaced, packages.replaced) == (1, 1)
     assert [event for event, _ in logs.events] == ["failure.model_path_failed"] * 2
 
@@ -182,6 +189,14 @@ async def test_a_run_already_published_as_prepared_ends_succeeded_not_failed(
     await fail_preparation(MESSAGE, backend(PreparationBackends, packages, jobs, monkeypatch))
     assert jobs.stored["status"] == "succeeded" and jobs.stored["progress_percent"] == 100
     assert jobs.stored["errors"] == [] and packages.replaced == 0
+
+
+async def test_a_stored_status_of_an_unexpected_shape_still_ends_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packages, jobs = Container(package_doc()), Container(job_doc(status=["running"]))
+    await fail_preparation(MESSAGE, backend(PreparationBackends, packages, jobs, monkeypatch))
+    assert jobs.stored["status"] == "failed" and packages.stored["preparation_status"] == "failed"
 
 
 async def test_a_final_job_or_a_superseded_run_is_left_alone(

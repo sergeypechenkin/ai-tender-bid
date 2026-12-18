@@ -516,3 +516,18 @@ async def test_a_stuck_preparation_is_requested_again_under_a_new_job(env: Env) 
         package = env.packages.items[pid][0]
         assert (package.preparation_status, package.preparation_job_id) == ("requested", second)
         assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)
+
+
+async def test_a_requested_preparation_whose_job_already_failed_is_requested_again(
+    env: Env,
+) -> None:
+    async with env.client() as c:
+        pid = await _package(c)
+        await c.put(f"/api/packages/{pid}/uploads?filename=rfq.zip", content=b"PK" * 10)
+        first = (await c.post(f"/api/packages/{pid}/prepare")).json()["job_id"]
+        _set_job(env, first, status=JobStatus.FAILED)  # the package update was lost
+        again = await c.post(f"/api/packages/{pid}/prepare")
+        second = again.json()["job_id"]
+        assert again.status_code == 202 and second != first
+        assert env.packages.items[pid][0].preparation_job_id == second
+        assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)

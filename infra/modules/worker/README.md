@@ -546,7 +546,9 @@ exhausted retry) is read-time detection in the web app, not a worker job: see th
   then stay as they were until the page shows them as stuck and a human retries.
 - Stuck detection uses the Job's last write time (Cosmos `_ts`). A step that does not write
   progress for longer than the threshold (one very large file) is reported as possibly stuck; a
-  Retry then supersedes that run, whose late writes are ignored.
+  Retry then supersedes that run. The old run's activities stop at their next ownership check, but
+  one already past it can still write package-scoped artifacts (a step result, a cleanup of
+  outputs) while the new run starts; check the Durable instance before retrying a slow run.
 - A superseded stuck Job is left `running`/`queued` in Cosmos (the web identity cannot update
   Jobs); its queue message is retried and poisoned, and its orchestration, if still alive, fails
   against the newer Job and marks the old Job `failed`.

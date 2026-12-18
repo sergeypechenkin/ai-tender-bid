@@ -75,9 +75,14 @@ async def record_failure(
         raise FailureNotRecorded("The failure could not be recorded; retry") from None
 
 
+COSMOS_SYSTEM_PROPERTIES: Final = frozenset({"_rid", "_self", "_etag", "_attachments", "_ts"})
+
+
 def _body(stored: Mapping[str, Any]) -> dict[str, Any]:
-    """The stored item without Cosmos system properties, which the service sets itself."""
-    return {k: v for k, v in stored.items() if not k.startswith("_")}
+    """The stored item without Cosmos system properties, which the service sets itself.
+
+    Other underscore-prefixed names are application data and stay."""
+    return {k: v for k, v in stored.items() if k not in COSMOS_SYSTEM_PROPERTIES}
 
 
 def ended_job_document(
@@ -88,7 +93,8 @@ def ended_job_document(
     Owned fields: ``status``, ``errors``, ``finished_at`` and, for success, ``progress_percent``
     and ``current_step``.
     """
-    if stored.get("status") in TERMINAL_JOB_STATUSES:
+    status = stored.get("status")
+    if isinstance(status, str) and status in TERMINAL_JOB_STATUSES:
         return None
     document = _body(stored)
     if error is None:

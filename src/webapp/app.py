@@ -373,8 +373,12 @@ def create_app(
         job_id = previous
         if job_id is not None:
             recorded = await deps_.jobs.get(package_id, job_id)
-            if recorded is not None and _stuck(settings, recorded) is not None:
-                job_id = None  # the recorded run stopped making progress: start a new one
+            if recorded is not None and (
+                recorded.status not in ACTIVE_JOB or _stuck(settings, recorded) is not None
+            ):
+                # An ended Job whose package update was lost, or a run with no progress: a
+                # re-sent message would hit the ended instance, so start a new run.
+                job_id = None
         if job_id is None:
             job_id = new_id = uuid.uuid4().hex
 

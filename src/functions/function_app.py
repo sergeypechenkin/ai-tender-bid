@@ -159,18 +159,33 @@ async def preparation_failure_activity(payload: object) -> None:
     message = _message(payload)
     async with failure_surfaced(message):
         async with PreparationBackends(settings) as backend:
-            await backend.initialize_storage()
-            await fail_preparation(message, backend, backend.store)
+            store = None
+            try:
+                await backend.initialize_storage()
+                store = backend.store
+            except Exception:  # blobs only add diagnostics: the Cosmos update must not need them
+                pass
+            await fail_preparation(message, backend, store)
 
 
 @asynccontextmanager
-async def _processing_backend(services: bool = False) -> AsyncIterator["ProcessingBackends"]:
-    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry."""
+async def _processing_backend(
+    services: bool = False, blobs_required: bool = True
+) -> AsyncIterator["ProcessingBackends"]:
+    """Cosmos/Blob only unless `services`: failing a Job must not need Search or Foundry.
+
+    With `blobs_required=False` a Blob client that cannot be opened is skipped: the failure
+    handler needs only Cosmos, and its Blob reads and cleanup are best effort.
+    """
     from src.functions.processing_backends import ProcessingBackends
 
     async with ProcessingBackends(settings) as backend:
-        await backend.initialize_storage()
-        await backend.initialize_outputs()
+        try:
+            await backend.initialize_storage()
+            await backend.initialize_outputs()
+        except Exception:
+            if blobs_required:
+                raise
         if services:
             await backend.initialize_services()
         yield backend
@@ -311,7 +326,7 @@ async def processing_failure_activity(payload: object) -> None:
     if not isinstance(step, str):
         raise ValueError("Invalid processing step summary")
     async with failure_surfaced(message):
-        async with _processing_backend() as backend:
+        async with _processing_backend(blobs_required=False) as backend:
             await fail_processing(message, step, backend, settings)
 
 
