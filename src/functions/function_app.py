@@ -50,7 +50,7 @@ async def package_job_starter(message: func.QueueMessage, client: DurableClient)
 
         async def route(package_id: str, job_id: str) -> Route | None:
             try:
-                package = await backend.get_package(package_id)
+                package = await backend.get_pointers(package_id)
             except CosmosResourceNotFoundError:
                 return None
             status = None

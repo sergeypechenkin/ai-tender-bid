@@ -14,7 +14,7 @@ import azure.durable_functions as df  # type: ignore[import-untyped]
 from src.functions.steps import SKIPPABLE
 from src.shared.config import FAILURE_RETRY_DELAYS_SECONDS
 from src.shared.safe_logging import get_logger
-from src.shared.schemas import JobMessage, JobStatus, PreparedPackage
+from src.shared.schemas import JobMessage, JobStatus
 
 log = get_logger("worker")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -64,8 +64,21 @@ ORCHESTRATORS: Final[dict[Route, str]] = {
 }
 
 
+class PackagePointers(Protocol):
+    """What routing needs of a package: satisfied by ``PreparedPackage`` and by a raw read."""
+
+    @property
+    def preparation_job_id(self) -> str | None: ...
+
+    @property
+    def processing_job_id(self) -> str | None: ...
+
+    @property
+    def deletion_requested_at(self) -> object | None: ...
+
+
 def delivery_route(
-    package: PreparedPackage, job_id: str, job_status: JobStatus | None = None
+    package: PackagePointers, job_id: str, job_status: JobStatus | None = None
 ) -> Route | None:
     """Decide what the shared ``package-jobs`` queue does with a message for this package.
 

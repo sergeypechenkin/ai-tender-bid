@@ -467,7 +467,7 @@ async def test_registered_starter_routes_queue_messages(monkeypatch: pytest.Monk
         async def __aexit__(self, *exc: object) -> None:
             return None
 
-        async def get_package(self, package_id: str) -> Any:
+        async def get_pointers(self, package_id: str) -> Any:
             if package_id not in stored:
                 raise CosmosResourceNotFoundError(message="missing")  # type: ignore[no-untyped-call]
             return stored[package_id]

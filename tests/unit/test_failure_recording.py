@@ -191,6 +191,22 @@ async def test_a_run_already_published_as_prepared_ends_succeeded_not_failed(
     assert jobs.stored["errors"] == [] and packages.replaced == 0
 
 
+async def test_a_package_with_unknown_fields_is_still_routed_to_its_orchestration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.functions.worker import delivery_route
+
+    package = Container(package_doc(processing_job_id="j9"))
+    store = backend(PreparationBackends, package, Container(job_doc()), monkeypatch)
+    with pytest.raises(ValueError):  # the strict read the starter used to make
+        await store.get_package("p1")
+    pointers = await store.get_pointers("p1")
+    assert delivery_route(pointers, "j1") == "preparation"
+    assert delivery_route(pointers, "j9") == "processing"
+    package.items["p1"]["deletion_requested_at"] = "2026-01-01T00:00:00Z"
+    assert delivery_route(await store.get_pointers("p1"), "j1") is None
+
+
 async def test_a_stored_status_of_an_unexpected_shape_still_ends_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

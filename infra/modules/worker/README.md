@@ -535,6 +535,13 @@ field, so the failure handler failed with the same validation error and the pack
 
 Logs carry IDs, the step name, `error_type`, `error_code` and `http_status` only.
 
+Two reads are tolerant so drift cannot hide the recovery path: the queue starter routes by the
+package's raw job pointers (`get_pointers`, no `PreparedPackage` validation), so a package with
+unknown fields still reaches its orchestration and the failure handler instead of being retried
+and poisoned; and the web app reads Jobs with `Job.from_document(..., lenient=True)`, which skips
+a field it cannot validate (for example a newer `schema_version`), so a Job recorded as failed is
+shown with its fixed error and can be retried instead of the page answering 500.
+
 The safety net for everything else (a host that dies, an orchestration that never started, an
 exhausted retry) is read-time detection in the web app, not a worker job: see the
 [runbook](../../../docs/runbook.md#4-publish-worker-code).
@@ -552,6 +559,11 @@ exhausted retry) is read-time detection in the web app, not a worker job: see th
 - A superseded stuck Job is left `running`/`queued` in Cosmos (the web identity cannot update
   Jobs); its queue message is retried and poisoned, and its orchestration, if still alive, fails
   against the newer Job and marks the old Job `failed`.
+- A successful **model path** reads a drifted Job lossily: `Job.from_document` drops unreadable
+  `stages` and unknown fields, and a typed save writes without them (including unknown
+  underscore-prefixed fields). Only the failure path is covered by the raw fallback. The remedy is
+  to publish the web app and the worker together and run the ZIP check
+  ([runbook](../../../docs/runbook.md#4-publish-worker-code)).
 - Nothing here has run against Azure; reproduce by publishing the web app before the worker
   ([runbook](../../../docs/runbook.md#4-publish-worker-code)) on synthetic data.
 

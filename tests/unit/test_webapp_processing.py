@@ -10,6 +10,7 @@ import asyncio
 import statistics
 import time
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
@@ -516,6 +517,86 @@ async def test_a_stuck_preparation_is_requested_again_under_a_new_job(env: Env) 
         package = env.packages.items[pid][0]
         assert (package.preparation_status, package.preparation_job_id) == ("requested", second)
         assert env.queue.messages[-1] == JobMessage(job_id=second, package_id=pid)
+
+
+class RawJobs:
+    """A Cosmos jobs container holding raw documents, for the web app's real ``CosmosJobs``."""
+
+    def __init__(self, *documents: dict[str, Any]) -> None:
+        self.items = {
+            d["id"]: {**d, "_etag": "1", "_ts": int(time.time()) - 3600} for d in documents
+        }
+
+    async def read_item(self, item: str, partition_key: str) -> dict[str, Any]:
+        from azure.cosmos.exceptions import CosmosResourceNotFoundError
+
+        if item not in self.items:
+            raise CosmosResourceNotFoundError(message="gone")  # type: ignore[no-untyped-call]
+        return dict(self.items[item])
+
+    async def create_item(self, body: dict[str, Any]) -> None:
+        self.items[body["id"]] = {**body, "_etag": "1", "_ts": int(time.time())}
+
+
+async def test_a_job_the_failure_handler_recorded_raw_can_be_read_and_retried(env: Env) -> None:
+    from src.webapp.azure_backends import CosmosJobs
+
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        job_id = "j-drift"
+        doc, etag = env.packages.items[pid]
+        doc.processing_job_id = job_id
+        env.packages.items[pid] = (doc, etag + 1)
+        raw = RawJobs(
+            {
+                **Job(job_id=job_id, package_id=pid, completed_steps=["indexing"]).model_dump(
+                    mode="json"
+                ),
+                "id": job_id,
+                "schema_version": 2,  # a version this build cannot read
+                "stages": [{"key": "indexing", "label": "L", "status": "paused"}],
+                "future_field": 1,
+                "status": "failed",
+                "errors": [{"step": "summary", "message": "Processing could not complete."}],
+            }
+        )
+        env.app.state.deps.jobs = CosmosJobs(raw)
+
+        shown = await c.get(f"/api/packages/{pid}/processing")
+        assert shown.status_code == 200
+        body = shown.json()
+        assert body["status"] == "failed" and body["errors"][0]["step"] == "summary"
+        assert body["completed_steps"] == ["indexing"] and body["no_progress_minutes"] is None
+        assert (await c.get(f"/api/packages/{pid}/jobs/{job_id}")).status_code == 200
+
+        retried = await c.post(f"/api/packages/{pid}/jobs/{job_id}/retry")
+        assert retried.status_code == 202 and retried.json()["job_id"] != job_id
+        assert retried.json()["completed_steps"] == ["indexing"]
+        assert env.packages.items[pid][0].processing_job_id == retried.json()["job_id"]
+        assert env.queue.messages[-1].job_id == retried.json()["job_id"]
+        assert raw.items[job_id]["future_field"] == 1  # the old document is untouched
+
+
+async def test_a_queued_job_with_unreadable_fields_is_shown_stuck_and_retried(env: Env) -> None:
+    from src.webapp.azure_backends import CosmosJobs
+
+    async with env.client() as c:
+        pid = await _prepared_package(env, c)
+        doc, etag = env.packages.items[pid]
+        doc.processing_job_id = "j-old"
+        env.packages.items[pid] = (doc, etag + 1)
+        raw = RawJobs(
+            {
+                **Job(job_id="j-old", package_id=pid).model_dump(mode="json"),
+                "id": "j-old",
+                "schema_version": 2,
+            }
+        )
+        env.app.state.deps.jobs = CosmosJobs(raw)
+        shown = (await c.get(f"/api/packages/{pid}/processing")).json()
+        assert shown["status"] == "queued" and shown["no_progress_minutes"] >= 60
+        retried = await c.post(f"/api/packages/{pid}/jobs/j-old/retry")
+        assert retried.status_code == 202 and retried.json()["job_id"] != "j-old"
 
 
 async def test_a_requested_preparation_whose_job_already_failed_is_requested_again(

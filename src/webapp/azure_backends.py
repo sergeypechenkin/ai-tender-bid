@@ -108,7 +108,7 @@ class CosmosJobs:
             item = await self._c.read_item(item=job_id, partition_key=package_id)
         except CosmosResourceNotFoundError:
             return None
-        return Job.from_document({k: v for k, v in item.items() if k != "id"})
+        return Job.from_document({k: v for k, v in item.items() if k != "id"}, lenient=True)
 
 
 class AzureBlobStorage:

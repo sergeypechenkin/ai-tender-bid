@@ -6,6 +6,7 @@ import asyncio
 import random
 from collections.abc import Callable
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from typing import Any, Self
 
 from azure.core import MatchConditions
@@ -31,6 +32,13 @@ from src.shared.schemas import (
 )
 
 UPDATE_ATTEMPTS = 8
+
+
+@dataclass(frozen=True)
+class PackagePointers:
+    preparation_job_id: str | None
+    processing_job_id: str | None
+    deletion_requested_at: object | None
 
 
 def _job_body(job: Job, stored: dict[str, Any]) -> dict[str, Any]:
@@ -97,6 +105,26 @@ class PreparationBackends:
 
     async def get_package(self, package_id: str) -> PreparedPackage:
         return (await self._read_package(package_id))[0]
+
+    async def get_pointers(self, package_id: str) -> PackagePointers:
+        """The job pointers the queue starter routes by, read without validating the package.
+
+        A package a newer web app wrote must still reach its orchestration (and, if that fails,
+        the failure handler) instead of the message being retried until it is poisoned.
+        """
+        item: dict[str, Any] = await self.packages.read_item(
+            item=package_id, partition_key=package_id
+        )
+
+        def pointer(name: str) -> str | None:
+            value = item.get(name)
+            return value if isinstance(value, str) else None
+
+        return PackagePointers(
+            preparation_job_id=pointer("preparation_job_id"),
+            processing_job_id=pointer("processing_job_id"),
+            deletion_requested_at=item.get("deletion_requested_at"),
+        )
 
     async def _change_package(
         self,
