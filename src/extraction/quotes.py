@@ -267,8 +267,8 @@ def designation_bound(quote: str, text: str, label: str, value: str) -> bool:
     raw, table, header = located
     core = re.sub(r"\([^)]*\)", " ", label)
     if table:
-        heads = [normalise_text(c) for c in header.strip().strip("|").split("|")]
-        cells = [normalise_text(c).casefold() for c in raw.strip().strip("|").split("|")]
+        heads = [normalise_text(c) for c in _row_cells(header)]
+        cells = [normalise_text(c).casefold() for c in _row_cells(raw)]
         return any(
             names_text(h, core) and _names_identifier(c, wanted)
             for h, c in zip(heads, cells, strict=False)
@@ -318,6 +318,11 @@ def _is_separator(row: str) -> bool:
     return bool(row.strip()) and set(row) <= set("|-: ")
 
 
+def _row_cells(row: str) -> list[str]:
+    """The cells of a markdown table row; an escaped pipe (``\\|``) is text, not a separator."""
+    return re.split(r"(?<!\\)\|", row.strip().removeprefix("|").removesuffix("|"))
+
+
 def _unit_annotation(head: str) -> str:
     """The unit in the trailing parentheses or brackets of a column header, casefolded."""
     match = re.search(r"[(\[]([^)\]]*)[)\]]\s*$", head)
@@ -341,22 +346,23 @@ def quantity_in_table_row(
     """Whether a table row states ``value`` for the field in the column that is the field's own.
 
     None when the quote is not in a table row that has a header (nothing to check). Otherwise
-    the quote must be the whole row or one cell, and the field's column (``_names_field``) must
-    hold the number: with the unit as the complete annotation of its header (``Outlet (inch)``
-    over ``6``; ``mm^2`` or ``mm/s`` is not ``mm``), or with the unit written in the cell
-    (``6 inch``). An ``Inlet`` column is never read as an outlet size.
+    the quote must be the whole row or the field's own cell, and the field's column
+    (``_names_field``) must hold the number: with the unit as the complete annotation of its
+    header (``Outlet (inch)`` over ``6``; ``mm^2`` or ``mm/s`` is not ``mm``), or with the unit
+    written in the cell (``6 inch``). An ``Inlet`` column is never read as an outlet size.
     """
     located = _locate(quote, text)
     if located is None or not located[1] or not located[2]:
         return None
     raw, _, header = located
-    heads = [normalise_text(c) for c in header.strip().strip("|").split("|")]
-    cells = [normalise_text(c) for c in raw.strip().strip("|").split("|")]
-    if normalise_text(quote) not in (normalise_text(raw), *cells):
-        return False
+    heads = [normalise_text(c) for c in _row_cells(header)]
+    cells = [normalise_text(c) for c in _row_cells(raw)]
+    whole = normalise_text(quote) == normalise_text(raw)
     for head, cell in zip(heads, cells, strict=False):
         if not _names_field(head, label, synonyms):
             continue
+        if not whole and normalise_text(quote) != cell:
+            continue  # the quoted cell must be the field's own
         if not is_number(cell):
             if value_in_quote(value, cell, unit):
                 return True

@@ -291,9 +291,9 @@ def _verify(
     quote = finding.quote.strip()
     plain = grounded_value(field_def, finding.value, finding.unit, quote)
     grounded = plain
-    if _is_quantity(field_def) and is_number(finding.value.strip()):
-        # In a table row the number must be in the field's own column; a row has no unit of its
-        # own, so it may come from the header of that column.
+    if is_number(finding.value.strip()):
+        # In a table row a number must be in the field's own column, whatever type the field was
+        # inferred as; a row has no unit of its own, so it may come from the header of that column.
         number = finding.value.strip()
         unit = (finding.unit or "").strip() or field_def.unit_hint
         in_table = quantity_in_table_row(

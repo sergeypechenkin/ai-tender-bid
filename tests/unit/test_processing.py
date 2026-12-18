@@ -545,6 +545,7 @@ async def test_dropped_catalog_suggestions_surface_as_codes_on_the_job_the_sheet
         if i.code == "findings_rejected" and "catalog suggestions" in i.message.lower()
     )
     assert "no_identifying_claim" in issue.message or "designation_" in issue.message
+    assert "were not used" in issue.message and "could not be verified" not in issue.message
     assert "A351 CF8M" not in issue.message and "Orifice J" not in issue.message
 
     filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))

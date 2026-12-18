@@ -1360,6 +1360,38 @@ def test_the_fields_own_column_is_checked_even_when_cells_carry_their_unit() -> 
     assert cell.value is None  # the quoted cell is under Inlet, not Outlet
 
 
+def test_a_quoted_cell_must_be_the_target_columns_cell_and_any_number_is_column_checked() -> None:
+    table = "| Orifice | Inlet | Outlet |\n| --- | --- | --- |\n| L | 4 inch | 6 inch |"
+    key = ("outlet_size", "PSV-102")
+    claim = [("orifice", "L")]
+    wrong_cell = sug("6", "4 inch", by=claim)  # the value is not in the quote
+    got = decide(OUTLET, key, [wrong_cell], chunks_for(table), KNOWN_102)
+    assert got.value is None and got.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    own_cell = decide(OUTLET, key, [sug("6", "6 inch", by=claim)], chunks_for(table), KNOWN_102)
+    assert own_cell.value is not None and own_cell.value.value == "6"
+    # A field inferred as text without a unit hint is column-checked as well.
+    plain = FieldDef(field_id="outlet_size", label="Outlet size", location="x")
+    row = "| L | 4 inch | 6 inch |"
+    inlet = decide(plain, key, [sug("4", row, None, by=claim)], chunks_for(table), KNOWN_102)
+    assert inlet.value is None and inlet.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    outlet = decide(plain, key, [sug("6", row, None, by=claim)], chunks_for(table), KNOWN_102)
+    assert outlet.value is not None and outlet.value.value == "6"
+
+
+def test_an_escaped_pipe_is_text_not_a_column_separator() -> None:
+    table = (
+        "| Orifice | Rating | Inlet (inch) | Outlet (inch) |\n| --- | --- | --- | --- |\n"
+        "| L | X\\|option | 4 | 6 |"
+    )
+    row = "| L | X\\|option | 4 | 6 |"
+    key = ("outlet_size", "PSV-102")
+    claim = [("orifice", "L")]
+    outlet = decide(OUTLET, key, [sug("6", row, by=claim)], chunks_for(table), KNOWN_102)
+    assert outlet.value is not None and outlet.value.value == "6"
+    inlet = decide(OUTLET, key, [sug("4", row, by=claim)], chunks_for(table), KNOWN_102)
+    assert inlet.value is None
+
+
 def test_a_header_unit_must_be_the_complete_annotation() -> None:
     key = ("outlet_size", "PSV-102")
     for unit in ("mm^2", "mm/s"):

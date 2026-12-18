@@ -407,7 +407,7 @@ def _rejection_issues(step: str, counts: dict[str, int]) -> list[PreparationIssu
             code="findings_rejected",
             message=(
                 f"{STEP_LABELS[step].capitalize()}: {sum(counts.values())} proposed finding(s) "
-                f"could not be verified against their source and were dropped ({detail}). "
+                f"were not used ({detail}). "
                 "The reason codes are listed per field on the Sources & Issues sheet."
             ),
         )
