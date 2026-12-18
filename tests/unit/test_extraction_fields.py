@@ -899,6 +899,13 @@ def test_a_section_heading_that_names_only_the_item_scopes_its_text() -> None:
     found = [finding("C1", "Fluid: Water", "Water")]
     fragment, rejected = decide(ITEM_FLUID, ("fluid", "V1"), found, paged, FILES, PEERS)
     assert fragment.status is Status.NOT_SPECIFIED and rejected == 1
+    in_table = {
+        "C1": ContextChunk(
+            "C1", "fb", "Fluid: Water", locator="table 2", section="Datasheet addendum for V1"
+        )
+    }
+    cut_row, rejected = decide(ITEM_FLUID, ("fluid", "V1"), found, in_table, FILES, PEERS)
+    assert cut_row.status is Status.NOT_SPECIFIED and rejected == 1
 
 
 def test_groups_know_every_line_item_with_its_source_identifier() -> None:
