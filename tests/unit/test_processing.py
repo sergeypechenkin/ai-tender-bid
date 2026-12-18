@@ -64,6 +64,8 @@ from tests.extraction_harness import (
     _blocks,
     build_package,
 )
+from tests.unit.test_catalog_suggestions import GOOD, MISATTRIBUTED, fixture_catalog
+from tests.unit.test_catalog_suggestions import ScriptedModel as SuggestionModel
 from tests.unit.test_content_filter import INJECTION, content_filter_error
 from tests.unit.test_extraction_fields import ScriptedModel, scripted_answers
 from tests.unit.test_ingestion_index import FakeStore
@@ -524,6 +526,36 @@ async def test_rejected_findings_surface_as_codes_on_the_job_the_sheet_and_the_r
     )
     assert fluid_103[3] == "extracted" and fluid_103[10] == "Fluid: Saturated steam"
 
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    assert issue.message in " ".join(p.text for p in report.paragraphs)
+
+
+async def test_dropped_catalog_suggestions_surface_as_codes_on_the_job_the_sheet_and_the_report(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    world.catalog = fixture_catalog()  # type: ignore[assignment]
+    world.suggestion_model = SuggestionModel({**GOOD, **MISATTRIBUTED})  # type: ignore[assignment]
+    run = await world_run(world)
+
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    issue = next(
+        i
+        for i in world.job.issues
+        if i.code == "findings_rejected" and "catalog suggestions" in i.message.lower()
+    )
+    assert "no_identifying_claim" in issue.message or "designation_" in issue.message
+    assert "A351 CF8M" not in issue.message and "Orifice J" not in issue.message
+
+    filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))
+    workbook = load_workbook(io.BytesIO(world.outputs.blobs[filled]))
+    quote = workbook["Quote"]
+    assert quote["C19"].value == 6  # PSV-102 outlet: suggested from the catalog
+    sheet = workbook["Sources & Issues"]
+    rows = [r for r in sheet.iter_rows(values_only=True) if r and r[1] == "Outlet size (inch)"]
+    d19 = next(r for r in rows if r[2] == "PSV-103")
+    assert d19[3] == "not_specified" and str(d19[-1]).startswith("Dropped finding(s): ")
+    assert "Orifice J" not in str(d19[-1])
     report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
     assert issue.message in " ".join(p.text for p in report.paragraphs)
 

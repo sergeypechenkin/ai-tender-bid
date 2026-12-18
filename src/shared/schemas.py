@@ -61,6 +61,14 @@ class RejectionReason(StrEnum):
     UNIT_MISMATCH = "unit_mismatch"  # the number is quoted but not with the expected unit
     TYPE_MISMATCH = "type_mismatch"  # for example a Yes/No answer that contradicts its quote
     MARKER_NOT_IN_QUOTE = "marker_not_in_quote"  # vta/vtc without marker wording
+    # Catalog suggestions (SUG-05)
+    QUOTE_NOT_IN_CATALOG = "quote_not_in_catalog"
+    QUOTE_SPANS_ENTRIES = "quote_spans_entries"  # not inside one catalog sentence or table row
+    NO_IDENTIFYING_CLAIM = "no_identifying_claim"  # no designation claimed for a line item value
+    DESIGNATION_NOT_ESTABLISHED = "designation_not_established"  # claim is not an extracted value
+    DESIGNATION_NOT_BOUND = "designation_not_bound"  # claim is not that attribute of the entry
+    ENTRY_NAMES_OPEN_DESIGNATION = "entry_names_open_designation"
+    CATALOG_CONFLICT = "catalog_conflict"  # verified catalog passages disagree
 
 
 class FileRole(StrEnum):

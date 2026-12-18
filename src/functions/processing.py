@@ -85,7 +85,7 @@ from src.shared.schemas import (
     TokenUsage,
 )
 from src.shared.usage import estimate_cost, merge_usage
-from src.suggestions.suggest import CatalogRetriever, suggest_fields
+from src.suggestions.suggest import CatalogRetriever, record_rejections, suggest_fields
 from src.templates.docx_parser import DocxFormError, DocxFormParse, parse_docx_form
 from src.templates.xlsx_parser import ParsedXlsxTemplate, TemplateParseError, parse_xlsx_template
 from src.writers.docx_writer import write_docx_form
@@ -883,10 +883,11 @@ async def suggest_template(
             settings=settings,
         )
         artifact = SuggestionArtifact(
-            values=values,
+            values=record_rejections(values, outcome.reasons),
             suggestions=outcome.suggestions,
             usage=_labelled(outcome.token_usage, "catalog_suggestion"),
             seconds=outcome.duration_seconds,
+            rejections=outcome.rejection_counts(),
             issues=_excluded_issues("catalog_suggestions", outcome.excluded),
         )
         await _write(backend.outputs, path, artifact)

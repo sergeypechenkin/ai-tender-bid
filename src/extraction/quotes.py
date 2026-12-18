@@ -268,6 +268,9 @@ def designation_bound(quote: str, text: str, label: str, value: str) -> bool:
         )
     entry = normalise_text(raw).casefold()
     names = set(re.findall(r"\w+", core.casefold()))
+    claimed = _claimed_in_segment(entry, normalise_text(quote).casefold(), core, wanted)
+    if claimed is not None:
+        return claimed
     for start in _identifier_starts(entry, wanted):
         previous = re.search(r"([\w-]+)[\s:=]*$", entry[:start])
         if previous is None or previous.group(1) in names | _FILLER:
@@ -275,8 +278,71 @@ def designation_bound(quote: str, text: str, label: str, value: str) -> bool:
     return False
 
 
+def _claimed_in_segment(entry: str, quote: str, core: str, wanted: str) -> bool | None:
+    """Several entries run together without sentence breaks (``Orifice J: ... Orifice L: ...``).
+
+    When the attribute is named with two or more different identifiers, each entry runs from
+    ``<attribute> <identifier>:`` to the next such name, and the quote must lie inside the entry
+    of the claimed identifier; an identifier that is not introduced that way (``for orifice J``)
+    and a quote before the first name belong to no entry. None when there is nothing to
+    separate: the attribute is named with at most one identifier.
+    """
+    phrase = normalise_text(core).casefold()
+    if not phrase:
+        return None
+    intros = [
+        m
+        for m in re.finditer(rf"(?<!\w){re.escape(phrase)}[\s:=]+([\w][\w./-]*)", entry)
+        if m.group(1).strip(".,;:") not in _FILLER
+    ]
+    if len({m.group(1).rstrip(".,;:") for m in intros}) < 2:
+        return None
+    ends = [m.start() for m in intros[1:]] + [len(entry)]
+    start = entry.find(quote)
+    while start >= 0:
+        for intro, end in zip(intros, ends, strict=True):
+            if intro.start() <= start and start + len(quote) <= end:
+                ident = intro.group(1).rstrip(".,;:")
+                if ident == wanted and entry[intro.end(1) :].lstrip().startswith(":"):
+                    return True
+        start = entry.find(quote, start + 1)
+    return False
+
+
 def _is_separator(row: str) -> bool:
     return bool(row.strip()) and set(row) <= set("|-: ")
+
+
+def quantity_in_table_row(
+    quote: str, text: str, label: str, synonyms: Collection[str], value: str, unit: str
+) -> bool:
+    """A table row, quoted whole, states ``value`` as a number in the column of the field, and
+    that column's header gives ``unit`` (``Outlet (inch)`` over ``6``); a row carries no unit of
+    its own.
+
+    The header (without its parenthesised unit) must consist only of words of the field's label or
+    one of its synonyms and include the label's first word, so an ``Inlet (inch)`` column is never
+    read as an outlet size. Nothing is accepted for a quote that is only part of a row.
+    """
+    located = _locate(quote, text)
+    if located is None or not located[1] or not located[2]:
+        return False
+    raw, _, header = located
+    if normalise_text(quote) != normalise_text(raw):
+        return False
+    heads = [normalise_text(c) for c in header.strip().strip("|").split("|")]
+    cells = [normalise_text(c) for c in raw.strip().strip("|").split("|")]
+    for head, cell in zip(heads, cells, strict=False):
+        if not (is_number(cell) and value_in_quote(value, cell)):
+            continue
+        if not any(names_text(head, name) for name in _unit_names(unit)):
+            continue
+        words = set(re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", head).casefold()))
+        for name in (label, *synonyms):
+            wanted = re.findall(r"\w+", re.sub(r"[(\[][^)\]]*[)\]]", " ", name).casefold())
+            if words and words <= set(wanted) and wanted[0] in words:
+                return True
+    return False
 
 
 def names_text(text: str, name: str) -> bool:

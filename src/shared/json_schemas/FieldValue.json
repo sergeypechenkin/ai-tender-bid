@@ -139,7 +139,14 @@
         "value_not_in_quote",
         "unit_mismatch",
         "type_mismatch",
-        "marker_not_in_quote"
+        "marker_not_in_quote",
+        "quote_not_in_catalog",
+        "quote_spans_entries",
+        "no_identifying_claim",
+        "designation_not_established",
+        "designation_not_bound",
+        "entry_names_open_designation",
+        "catalog_conflict"
       ],
       "title": "RejectionReason",
       "type": "string"
