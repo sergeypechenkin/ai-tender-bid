@@ -339,6 +339,29 @@ class FieldValue(ContractModel):
 # --- Tender summary --------------------------------------------------------------------------
 
 
+# How a quote relates to the file: "verbatim" is text read from the file itself (whitespace
+# collapsed); "layout_normalized" is the page as read by layout analysis (tables flattened to
+# rows, reading order possibly different from the printed page), so locate it by page and row.
+QuoteBasis = Literal["verbatim", "layout_normalized"]
+
+
+class ItemSource(ContractModel):
+    """Another place that states the same item (same label and text) as its parent."""
+
+    source_document: str
+    page: int | None = None
+    locator: str | None = None
+    quote: str | None = None
+    quote_basis: QuoteBasis | None = None
+    revision: str | None = None
+
+    @model_validator(mode="after")
+    def _require_location(self) -> ItemSource:
+        if not _has_location(self.page, self.locator):
+            raise ValueError("item source needs a page or a structural locator")
+        return self
+
+
 class SummaryItem(ContractModel):
     label: str
     text: str
@@ -346,6 +369,10 @@ class SummaryItem(ContractModel):
     page: int | None = None
     locator: str | None = None
     quote: str | None = None
+    quote_basis: QuoteBasis | None = None
+    revision: str | None = None
+    # The same item stated elsewhere (e.g. in another revision): every place stays traceable.
+    also_at: list[ItemSource] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _require_location(self) -> SummaryItem:
@@ -362,6 +389,8 @@ class Risk(ContractModel):
     page: int | None = None
     locator: str | None = None
     quote: str | None = None
+    quote_basis: QuoteBasis | None = None
+    revision: str | None = None
 
 
 class Conflict(ContractModel):

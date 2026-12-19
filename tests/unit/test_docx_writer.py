@@ -13,7 +13,12 @@ from docx.table import _Cell
 
 from src.shared.schemas import STATUS_COLOURS, Candidate, CatalogReference, FieldValue, Status
 from src.templates.docx_parser import DocxFormParse, parse_docx_form, resolve_location
-from src.writers.docx_writer import APPENDIX_TITLE, DocxWriteError, write_docx_form
+from src.writers.docx_writer import (
+    APPENDIX_TITLE,
+    DocxWriteError,
+    DocxWriteResult,
+    write_docx_form,
+)
 
 FIXTURE = (
     Path(__file__).parents[1] / "fixtures" / "package_b_docx_form" / "template" / "bid_form.docx"
@@ -331,3 +336,163 @@ def test_rejects_wrong_template_unknown_and_duplicate(parsed: DocxFormParse) -> 
         write_docx_form(FIXTURE, parsed, [_extracted("nope", "1")])
     with pytest.raises(DocxWriteError):
         write_docx_form(FIXTURE, parsed, [_extracted(fid, "1"), _extracted(fid, "2")])
+
+
+# --- labelled multi-column rows (synthetic) -------------------------------------------------
+
+
+def _synthetic_form() -> bytes:
+    doc = Document()
+    doc.add_paragraph("Manufacturer details")
+    t = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(("Company", "Address", "Contact person", "E-mail")):
+        t.cell(0, i).text = h
+    t.cell(1, 3).text = "VTA"
+    doc.add_paragraph("Ratings")
+    r = doc.add_table(rows=3, cols=3)
+    for i, h in enumerate(("Parameter", "Min", "Max")):
+        r.cell(0, i).text = h
+    r.cell(1, 0).text = "Set pressure"
+    r.cell(2, 0).text, r.cell(2, 1).text = "Temperature", "-10"
+    doc.add_paragraph("Notes")
+    n = doc.add_table(rows=2, cols=3)
+    for i, h in enumerate(("Topic", "Answer", "Answer")):
+        n.cell(0, i).text = h
+    doc.add_paragraph("Questionnaire")
+    q = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(("Question", "Yes", "No", "Comments")):
+        q.cell(0, i).text = h
+    q.cell(1, 0).text = "Is it certified?"
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _profile(fid: str, value: str) -> FieldValue:
+    return FieldValue(
+        field_id=fid, value=value, status=Status.PROFILE, profile_reference="profile.x"
+    )
+
+
+def _synthetic_write(
+    values: Callable[[DocxFormParse], list[FieldValue]],
+) -> tuple[DocxFormParse, DocxWriteResult, DocxDocument]:
+    data = _synthetic_form()
+    p = parse_docx_form(data, "t")
+    result = write_docx_form(data, p, values(p))
+    return p, result, Document(io.BytesIO(result.content))
+
+
+def _fid(p: DocxFormParse, location: str) -> str:
+    return next(f.field_id for f in p.schema.fields if f.location == location)
+
+
+def test_labelled_cells_are_written_individually_and_only_there() -> None:
+    p, result, out = _synthetic_write(
+        lambda p: [
+            _profile(_fid(p, "table1/row2/col1"), "Acme"),
+            _profile(_fid(p, "table1/row2/col3"), "A. Person"),
+            _profile(_fid(p, "table2/row2/col3"), "40"),
+        ]
+    )
+    assert [c.text for c in out.tables[0].rows[1].cells] == ["Acme", "", "A. Person", "VTA"]
+    assert [c.text for c in out.tables[1].rows[1].cells] == ["Set pressure", "", "40"]
+    assert [c.text for c in out.tables[1].rows[2].cells] == ["Temperature", "-10", ""]
+    assert _shading(out.tables[0].rows[1].cells[0]) == STATUS_COLOURS[Status.PROFILE]
+    assert _shading(out.tables[0].rows[1].cells[1]) is None  # no value supplied: untouched
+    assert len(result.written) == 3 and not result.withheld.keys() - {
+        f.field_id for f in p.schema.fields
+    }
+    assert (len(out.tables[0].rows), len(out.tables[0].columns)) == (2, 4)
+
+
+def test_marker_cell_keeps_vta_and_proposal_is_withheld_with_reason() -> None:
+    p, result, out = _synthetic_write(
+        lambda p: [_profile(_fid(p, "table1/row2/col4"), "sales@example.test")]
+    )
+    fid = _fid(p, "table1/row2/col4")
+    assert out.tables[0].rows[1].cells[3].text == "VTA"
+    assert fid not in result.written
+    assert "original VTA marker stands" in result.withheld[fid]
+    sources = next(t for t in out.tables if t.rows[0].cells[0].text == "Field")
+    row = next(r for r in sources.rows if r.cells[0].text.endswith("E-mail"))
+    texts = [c.text for c in row.cells]
+    assert texts[3].startswith("Proposal only: sales@example.test")
+    assert texts[4].startswith("Not written: original VTA marker stands")
+
+
+def test_written_and_withheld_are_distinguished_in_the_appendix() -> None:
+    _, result, out = _synthetic_write(
+        lambda p: [
+            _profile(_fid(p, "table1/row2/col1"), "Acme"),
+            _profile(_fid(p, "table1/row2/col4"), "x@example.test"),
+        ]
+    )
+    sources = next(t for t in out.tables if t.rows[0].cells[0].text == "Field")
+    assert [c.text for c in sources.rows[0].cells][3:5] == ["Value", "Outcome"]
+    by_label = {r.cells[0].text: [c.text for c in r.cells] for r in sources.rows[1:]}
+    assert by_label["Manufacturer details: Company"][3:5] == ["Acme", "Written to form"]
+    assert by_label["Manufacturer details: E-mail"][4].startswith("Not written")
+
+
+def test_review_only_decision_is_a_placeholder_not_an_accepted_answer() -> None:
+    _, result, out = _synthetic_write(
+        lambda p: [
+            FieldValue(field_id=_fid(p, "table2/row2/col2"), status=Status.MANUFACTURER_DECISION),
+        ]
+    )
+    cell = out.tables[1].rows[1].cells[1]
+    assert cell.text == "[Manufacturer decision]"
+    assert _shading(cell) == STATUS_COLOURS[Status.MANUFACTURER_DECISION]
+
+
+def test_ambiguous_row_is_untouched_and_reported_with_its_reason() -> None:
+    p, result, out = _synthetic_write(lambda p: [])
+    assert [c.text for c in out.tables[2].rows[1].cells] == ["", "", ""]
+    assert any("not distinct" in c.text for r in out.tables[-1].rows for c in r.cells)
+    assert not any(f.location.startswith("table3/") for f in p.schema.fields)
+
+
+def test_single_value_for_a_grouped_row_is_not_split_or_guessed(parsed: DocxFormParse) -> None:
+    fid = _id(parsed, "table4/row2/col1:4")
+    result = write_docx_form(FIXTURE, parsed, [_profile(fid, "Acme")])
+    out = Document(io.BytesIO(result.content))
+    assert [c.text for c in out.tables[3].rows[1].cells] == ["", "", "", ""]
+    assert fid not in result.written
+    assert "1 tab-separated segments" in result.withheld[fid]
+
+
+def test_multi_cell_choice_and_merged_response_stay_single_responses() -> None:
+    doc = Document()
+    doc.add_paragraph("Team")
+    t = doc.add_table(rows=2, cols=3)
+    for i, h in enumerate(("Role", "Name", "Name")):
+        t.cell(0, i).text = h
+    t.cell(1, 1).merge(t.cell(1, 2))
+    buf = io.BytesIO()
+    doc.save(buf)
+    data = buf.getvalue()
+    p = parse_docx_form(data, "t")
+    fid = _fid(p, "table1/row2/col2:3")
+    result = write_docx_form(data, p, [_profile(fid, "Shared response")])
+    out = Document(io.BytesIO(result.content))
+    assert out.tables[0].rows[1].cells[1].text == "Shared response"  # one cell, written once
+    assert result.written == [fid]
+    # the Yes/No question keeps one choice field over both columns
+    p2 = parse_docx_form(_synthetic_form(), "t")
+    q = next(f for f in p2.schema.fields if f.label == "Is it certified?")
+    assert q.expected_type.value == "choice"
+    assert q.location == "table4/row2/col2:3"
+
+
+def test_withheld_bare_placeholder_is_not_shown_as_a_proposal() -> None:
+    p, result, out = _synthetic_write(
+        lambda p: [FieldValue(field_id=_fid(p, "table1/row2/col4"), status=Status.VTC)]
+    )
+    fid = _fid(p, "table1/row2/col4")
+    assert out.tables[0].rows[1].cells[3].text == "VTA"
+    assert fid not in result.written
+    assert "existing content" not in result.withheld[fid]
+    sources = next(t for t in out.tables if t.rows[0].cells[0].text == "Field")
+    row = next(r for r in sources.rows if r.cells[0].text.endswith("E-mail"))
+    assert not any(c.text.startswith("Proposal only") for c in row.cells)

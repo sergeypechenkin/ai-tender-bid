@@ -16,8 +16,13 @@ by ``field_id``. Rules:
   reported as an issue.
 - Each field is planned and validated first, so it is written completely or not at all. A
   refused field is not shaded or commented.
-- Blank multi-column rows take one value split on tab characters, one segment per column.
+- Blank multi-column rows of grouped fields (free-form entries such as deviations) take one value
+  split on tab characters, one segment per column. Fields mapped to a single cell by the parser
+  (separate column labels) are never split.
 - Fields without a value are left untouched and listed in the appendix issues.
+- Every supplied value ends up in ``DocxWriteResult.written`` (text or a mark is in the form) or
+  ``DocxWriteResult.withheld`` (field_id -> reason, nothing written). The appendix ``Sources``
+  table shows the same outcome per field, and a withheld value is labelled as a proposal.
 
 Nothing here logs content.
 """
@@ -48,6 +53,7 @@ APPENDIX_TITLE = "Sources & Issues"
 COMMENT_AUTHOR = "Tender Response Assistant"
 COMMENT_INITIALS = "TRA"
 ROW_SEPARATOR = "\t"
+_NOTHING_TO_WRITE = "nothing was written: no text to put in this location"
 
 _MARKER_RE = re.compile(r"(VTA|VTC)", re.IGNORECASE)
 _COMMENT_WORDS = ("comment", "remark", "note", "justification", "explanation")
@@ -118,6 +124,9 @@ class DocxWriteResult:
     content: bytes
     written: list[str] = field(default_factory=list)  # field_ids with text or a mark in the form
     issues: list[WriteIssue] = field(default_factory=list)
+    # field_ids that were supplied a value but nothing was written, with the reason. A field is
+    # in exactly one of ``written``, ``withheld`` or (no value supplied) neither.
+    withheld: dict[str, str] = field(default_factory=dict)
 
 
 def write_docx_form(
@@ -153,7 +162,11 @@ def write_docx_form(
         if value is None:
             result.issues.append(WriteIssue(fd.field_id, fd.location, "no value supplied"))
             continue
+        issues_before = len(result.issues)
         _fill(doc, fd, value, marker_locs.get(fd.field_id, []), result)
+        if fd.field_id not in result.written:
+            reasons = [i.message for i in result.issues[issues_before:]]
+            result.withheld[fd.field_id] = "; ".join(reasons) or _NOTHING_TO_WRITE
 
     _append_appendix(doc, parse, fields, by_id, result)
     out = io.BytesIO()
@@ -302,6 +315,9 @@ def _fill(
         return
 
     target = resolve_location(doc, fd.location)
+    if isinstance(target, list) and fd.expected_type is not ExpectedType.CHOICE:
+        # cells merged across columns are one response position
+        target = list({id(c._tc): c for c in target}.values())
     text = _display(fd, v)
     marker_cells: list[_Cell] = []
     for loc in marker_locs:
@@ -430,7 +446,10 @@ def _plan_row(
         return _Plan(shade=free)
     parts = text.split(ROW_SEPARATOR)
     if len(parts) != len(cells):
-        issue(f"row has {len(cells)} columns but value has {len(parts)} tab-separated segments")
+        issue(
+            f"row has {len(cells)} columns but value has {len(parts)} tab-separated segments; "
+            "no column is guessed, nothing written"
+        )
         return None
     if any(p and not _writable(c) for c, p in zip(cells, parts, strict=True)):
         issue("row cell has prefilled content; whole row not written")
@@ -475,6 +494,17 @@ def _table(doc: DocxDocument, header: list[str], rows: list[list[str]]) -> list[
     return first_col
 
 
+def _proposal(fd: FieldDef, v: FieldValue) -> str:
+    """A value the writer did not put in the form, worded so it cannot pass as an answer.
+
+    Only a real value is a proposal; a bare marker or placeholder is not.
+    """
+    if v.value is None or v.value == "":
+        return ""
+    shown = _display(fd, v).replace(ROW_SEPARATOR, " / ")
+    return f"Proposal only: {shown}" if shown else ""
+
+
 def _append_appendix(
     doc: DocxDocument,
     parse: DocxFormParse,
@@ -493,11 +523,18 @@ def _append_appendix(
 
     _heading(doc, "Sources")
     rows = [
-        [fd.label, fd.location, v.status.value, _display(fd, v), provenance(v)]
+        [
+            fd.label,
+            fd.location,
+            v.status.value,
+            _proposal(fd, v) if fid in result.withheld else _display(fd, v),
+            f"Not written: {result.withheld[fid]}" if fid in result.withheld else "Written to form",
+            provenance(v),
+        ]
         for fid, fd in fields.items()
         if (v := values.get(fid)) is not None
     ]
-    cells = _table(doc, ["Field", "Location", "Status", "Value", "Provenance"], rows)
+    cells = _table(doc, ["Field", "Location", "Status", "Value", "Outcome", "Provenance"], rows)
     statuses = [values[fid].status for fid in fields if fid in values]
     for cell, status in zip(cells, statuses, strict=True):
         _shade_cell(cell, status)
