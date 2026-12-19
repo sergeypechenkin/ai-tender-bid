@@ -1206,28 +1206,45 @@ async def test_failing_a_job_needs_no_search_or_foundry_client(
     assert world.services_started == 0
 
 
-async def test_a_duplicate_keeps_the_only_source_when_its_first_copy_is_a_template(
+async def test_a_copy_of_the_template_is_never_source_evidence_in_either_direction(
     world_run: Callable[..., Any],
 ) -> None:
     from src.functions.processing import _sources
 
     world = build_world("package_b_docx_form")
-    sources = [f for f in world.package.files if f.role is FileRole.SOURCE]
-    first = sources[0]
-    copy = first.model_copy(update={"id": "s9", "name": "copy.docx", "duplicate_of": first.id})
-    world.package.files.append(copy)
-    assert set(_sources(world.package)) == {f.id for f in sources}  # first copy is a source
+    files = world.package.files
+    template = next(f for f in files if f.role is FileRole.TEMPLATE_TO_FILL)
+    others = [f for f in files if f.role is FileRole.SOURCE]
+    unrelated = {f.id for f in others}
+    assert unrelated and set(_sources(world.package)) == unrelated
 
-    # The user marks the first copy as a form and keeps the duplicate as the source.
-    first.role = FileRole.TEMPLATE_TO_FILL
-    promoted = _sources(world.package)
-    assert first.id in promoted and promoted[first.id].role is FileRole.SOURCE
-    assert promoted[first.id].duplicate_of is None and "s9" not in promoted
-    assert {f.id for f in sources[1:]} <= set(promoted)
+    # The user selected the first copy as the form; the identical duplicate stays a source.
+    copy = template.model_copy(
+        update={
+            "id": "s9",
+            "name": "copy.docx",
+            "role": FileRole.SOURCE,
+            "duplicate_of": template.id,
+        }
+    )
+    files.append(copy)
+    assert set(_sources(world.package)) == unrelated
 
-    # Only duplicates of templates are promoted: a duplicate of a missing file is ignored.
-    copy.duplicate_of = "missing"
-    assert first.id not in _sources(world.package)
+    # The user selected the duplicate as the form; its first copy is marked as a source.
+    template.role, copy.role = FileRole.SOURCE, FileRole.TEMPLATE_TO_FILL
+    assert set(_sources(world.package)) == unrelated
+
+    # A distinct revision with a similar name (different bytes) is not a copy and stays usable.
+    revision = template.model_copy(
+        update={"id": "s10", "name": template.name, "sha256": "0" * 64, "duplicate_of": None}
+    )
+    files.append(revision)
+    assert set(_sources(world.package)) == unrelated | {"s10"}
+
+    # A source that is a duplicate of an unrelated source is still represented by its first copy.
+    twin = others[0].model_copy(update={"id": "s11", "duplicate_of": others[0].id})
+    files.append(twin)
+    assert set(_sources(world.package)) == unrelated | {"s10"}
 
 
 async def test_index_replay_does_not_embed_again(

@@ -38,10 +38,12 @@ from src.extraction.conflicts import Observation, detect_conflicts, to_field_val
 from src.extraction.quotes import (
     is_number,
     quote_in_text,
+    record_containing,
     record_mentions,
     scope_mentions_only,
     value_in_quote,
 )
+from src.extraction.roles import role_failure
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -537,6 +539,11 @@ def _verify(
         grounded = grounded_value(field_def, finding.value, finding.unit, quote)
         if grounded is None:
             return grounding_failure(field_def, finding.value, finding.unit, quote)
+        wrong_role = role_failure(
+            field_def, grounded[0], quote, record_containing(quote, chunk.content)
+        )
+        if wrong_role is not None:
+            return wrong_role
         return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])
     if outcome in ("vta", "vtc"):
         if not _MARKER_EVIDENCE[outcome].search(quote):

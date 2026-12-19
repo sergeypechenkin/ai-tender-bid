@@ -43,6 +43,7 @@ from src.extraction.fields import (
     grounded_value,
     schema_keys,
 )
+from src.extraction.roles import manufacturer_party_field, profile_attributes_for, repeats_prompt
 from src.response.deviations import is_deviation_field, place_drafts
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -174,6 +175,16 @@ def _not_specified(
         status=Status.NOT_SPECIFIED,
         notes=notes,
         rejected_reasons=list(reasons),
+    )
+
+
+def _signature_open(key: FieldKey) -> FieldValue:
+    """A signature is the Manufacturer's to give: open, never taken from a document or profile."""
+    return FieldValue(
+        field_id=key[0],
+        line_item_key=key[1],
+        status=Status.MANUFACTURER_DECISION,
+        notes="Signature or authorisation by the Manufacturer; left open.",
     )
 
 
@@ -577,7 +588,28 @@ async def answer_form(
             resolved[key] = _commitment_draft(fd, key, current, context, conflict, standard)
             continue
         answer: FieldValue | None = None
-        if conflict is not None:
+        reasons: list[RejectionReason] = []
+        party = profile_attributes_for(fd)
+        if party is not None:
+            # A field about the Manufacturer itself: the tender summary describes the
+            # Contractor's package, so only the profile can answer it, and only with a
+            # matching attribute. A signature is only ever the Manufacturer's to give.
+            attribute = proposal.profile_attribute if proposal else None
+            if selected is not None or (attribute in PROFILE_ATTRIBUTES and attribute not in party):
+                reasons.append(RejectionReason.WRONG_PARTY)
+                rejected += 1
+            from_profile = (
+                _from_profile(profile, fd, key, attribute)
+                if attribute in party and proposal
+                else None
+            )
+            if from_profile is not None and from_profile.status is Status.PROFILE:
+                answer = from_profile
+            else:
+                answer = suggested.get(key) or from_profile
+            if answer is None and manufacturer_party_field(fd) == "signature":
+                answer = _signature_open(key)
+        elif conflict is not None:
             answer = _from_conflict(key, conflict)  # a reported conflict is never hidden
         elif selected is not None:
             # A rejected package value is never replaced by a suggestion or profile value.
@@ -593,15 +625,28 @@ async def answer_form(
                 answer = from_profile
             else:
                 answer = suggested.get(key) or from_profile
+        if (
+            answer is not None
+            and answer.status in (Status.EXTRACTED, Status.PROFILE)
+            and repeats_prompt(fd, answer.value)
+        ):
+            answer = None  # the field's own prompt is not an answer
+            reasons.append(RejectionReason.PROMPT_AS_ANSWER)
+            rejected += 1
         answer = answer or _not_specified(key, current.notes if current else None)
+        if reasons:
+            answer = answer.model_copy(
+                update={"rejected_reasons": [*answer.rejected_reasons, *reasons]}
+            )
         resolved[key] = _with_reasons(answer, current)
 
     if rejected:
         result.issues.append(
             AnswerIssue(
                 "proposal_rejected",
-                f"{rejected} model proposal(s) could not be verified against their source "
-                "and were not used.",
+                f"{rejected} model proposal(s) were not used: they could not be verified against "
+                "their source, repeated the form's own prompt, or were not about the party the "
+                "field asks for.",
             )
         )
     result.values = [resolved[key] for key in slots]

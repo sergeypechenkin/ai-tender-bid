@@ -463,17 +463,24 @@ async def _require_current(backend: ProcessingBackend, message: JobMessage) -> P
 def _sources(package: PreparedPackage) -> dict[str, PackageFile]:
     """Files whose content counts as source material, decided by role assignment.
 
-    A duplicate shares the extraction and index entries of its first copy. When the user marked
-    the first copy as a template but kept a duplicate as a source, the first copy's content is
-    used as that source (otherwise the only source copy would be dropped).
+    A duplicate shares the extraction and index entries of its first copy, so a source copy is
+    represented by its first copy. A file with the same bytes as a template to fill is never
+    evidence, whichever copy the user marked as the template: the form's own prompts would
+    otherwise be quoted back as its answers. Only identical bytes count; similar names or
+    distinct revisions stay usable.
     """
     by_id = {f.id: f for f in package.files}
+    templates = [f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL]
+    template_hashes = {f.sha256 for f in templates}
+    template_ids = {f.duplicate_of or f.id for f in templates}
     found: dict[str, PackageFile] = {}
     for file in package.files:
         if file.role is not FileRole.SOURCE:
             continue
         canonical = by_id.get(file.duplicate_of) if file.duplicate_of else file
         if canonical is None:
+            continue
+        if canonical.id in template_ids or {file.sha256, canonical.sha256} & template_hashes:
             continue
         if canonical.role is FileRole.SOURCE:
             found[canonical.id] = canonical

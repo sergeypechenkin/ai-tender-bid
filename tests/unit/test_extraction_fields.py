@@ -991,6 +991,53 @@ def test_unit_type_marker_and_item_rejections_have_their_own_codes() -> None:
     assert unnamed.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
 
 
+def test_a_verbatim_quote_must_also_answer_the_field_for_the_right_party() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fa", "Please state the delivery period for each item.", page=1),
+        "C2": ContextChunk(
+            "C2", "fa", "Contractor contact: Jane Doe, jane@example.invalid", page=1
+        ),
+        "C3": ContextChunk("C3", "fa", "Contact: Jane Doe, jane@example.invalid", page=1),
+        "C4": ContextChunk("C4", "fa", "Supplier contact person: John Roe", page=1),
+        "C5": ContextChunk("C5", "fa", "Delivery period: 12 weeks", page=1),
+    }
+    delivery = FieldDef(field_id="delivery", label="Delivery period", location="Q!B2")
+    contact = FieldDef(field_id="contact", label="Contact person", location="Q!B3")
+    contractor_contact = FieldDef(field_id="cc", label="Contractor contact person", location="Q!B4")
+
+    prompt, _ = decide(
+        delivery,
+        ("delivery", None),
+        [finding("C1", "Please state the delivery period", "Please state the delivery period")],
+        chunks,
+        FILES,
+    )
+    assert prompt.status is Status.NOT_SPECIFIED
+    assert prompt.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+    for ref in ("C2", "C3"):
+        wrong, rejected = decide(
+            contact, ("contact", None), [finding(ref, "Jane Doe", "Jane Doe")], chunks, FILES
+        )
+        assert wrong.status is Status.NOT_SPECIFIED and rejected == 1
+        assert wrong.rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+    # Evidence that names the Manufacturer's side, a Contractor-side field and an ordinary
+    # answer are all still extracted.
+    own, _ = decide(
+        contact, ("contact", None), [finding("C4", "John Roe", "John Roe")], chunks, FILES
+    )
+    assert (own.status, own.value) == (Status.EXTRACTED, "John Roe")
+    theirs, _ = decide(
+        contractor_contact, ("cc", None), [finding("C2", "Jane Doe", "Jane Doe")], chunks, FILES
+    )
+    assert (theirs.status, theirs.value) == (Status.EXTRACTED, "Jane Doe")
+    answer, _ = decide(
+        delivery, ("delivery", None), [finding("C5", "12 weeks", "12 weeks")], chunks, FILES
+    )
+    assert (answer.status, answer.value) == (Status.EXTRACTED, "12 weeks")
+
+
 def test_reasons_are_kept_next_to_a_verified_value_and_counted_per_code() -> None:
     good, bad = finding("C2", "valid for 120 days", "120"), finding("C2", "valid for 99 days", "99")
     value, rejected = decide(NUMBER, KEY, [bad, good], CHUNKS, FILES)

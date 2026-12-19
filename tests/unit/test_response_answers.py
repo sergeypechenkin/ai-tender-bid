@@ -673,6 +673,72 @@ async def test_a_marker_is_kept_with_the_suggestion_beside_it_despite_a_profile_
     assert "ISO 9001:2015" in (got["iso"].notes or "")
 
 
+def _item(label: str, quote: str, n: int) -> SummaryItem:
+    return SummaryItem(
+        label=label,
+        text=quote,
+        source_document="tender_conditions_rev1.docx",
+        locator=f"paragraph:{n}",
+        quote=quote,
+    )
+
+
+async def test_answers_need_the_right_party_and_not_the_forms_own_prompt() -> None:
+    summary = TenderSummary(
+        sdrl_items=[
+            _item("Contractor contact", "Contractor contact: Jane Doe, jane@example.invalid", 1),
+            _item("Delivery", "Delivery is required within 12 weeks after purchase order.", 2),
+            _item("Form prompt", "Please state the delivery time for each item.", 3),
+        ]
+    )
+    fields = [
+        FieldDef(field_id="mf_contact", label="Contact person", location="Quote!B2"),
+        FieldDef(field_id="mf_email", label="Contact email", location="Quote!B3"),
+        FieldDef(
+            field_id="mf_sign", label="Signature of authorised representative", location="Quote!B4"
+        ),
+        FieldDef(field_id="mf_name", label="Company name", location="Quote!B5"),
+        FieldDef(field_id="mf_wrong_attr", label="Company name (legal)", location="Quote!B6"),
+        FieldDef(field_id="delivery", label="Delivery time", location="Quote!B7"),
+        FieldDef(field_id="prompt", label="Delivery period", location="Quote!B8"),
+        FieldDef(field_id="cx_contact", label="Contractor contact person", location="Quote!B9"),
+    ]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    ids = {i["label"]: i["id"] for i in probe.payloads[0]["summary_items"]}
+    pointers = {
+        # The Contractor's contact must not become the Manufacturer's.
+        "mf_contact": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+        "mf_email": {"summary_id": ids["Contractor contact"], "value": "jane@example.invalid"},
+        "mf_sign": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+        "mf_name": {"profile_attribute": "legal_name"},
+        "mf_wrong_attr": {"profile_attribute": "standard_warranty"},
+        "delivery": {"summary_id": ids["Delivery"], "value": "12", "unit": "weeks"},
+        "prompt": {"summary_id": ids["Form prompt"], "value": "Please state the delivery time"},
+        "cx_contact": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+    }
+    got = await _answer(fields, FakeModel(pointers), summary=summary)
+
+    for key in ("mf_contact", "mf_email"):
+        assert got[key].status is Status.NOT_SPECIFIED and got[key].value is None
+        assert got[key].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    assert got["mf_sign"].status is Status.MANUFACTURER_DECISION and got["mf_sign"].value is None
+    assert got["mf_sign"].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    assert (got["mf_name"].status, got["mf_name"].value) == (
+        Status.PROFILE,
+        "Fixture Manufacturer Ltd",
+    )
+    assert got["mf_wrong_attr"].status is Status.NOT_SPECIFIED
+    assert got["mf_wrong_attr"].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    # A genuine answer from a legitimate source, and a Contractor-side field, stay available.
+    assert (got["delivery"].status, got["delivery"].value) == (Status.EXTRACTED, "12")
+    assert got["delivery"].quote_verified and got["delivery"].locator == "paragraph:2"
+    assert (got["cx_contact"].status, got["cx_contact"].value) == (Status.EXTRACTED, "Jane Doe")
+    # The form's own prompt is not an answer.
+    assert got["prompt"].status is Status.NOT_SPECIFIED
+    assert got["prompt"].rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
 def test_deviation_columns_are_recognised_by_header_words() -> None:
     draft = _draft("deviation", 1)
     row = row_segments(draft, 4, ["Deviation No.", "Clause", "Description", "Reason"])

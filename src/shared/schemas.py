@@ -62,6 +62,8 @@ class RejectionReason(StrEnum):
     UNIT_MISMATCH = "unit_mismatch"  # the number is quoted but not with the expected unit
     TYPE_MISMATCH = "type_mismatch"  # for example a Yes/No answer that contradicts its quote
     MARKER_NOT_IN_QUOTE = "marker_not_in_quote"  # vta/vtc without marker wording
+    PROMPT_AS_ANSWER = "prompt_as_answer"  # the value repeats the field's own prompt or instruction
+    WRONG_PARTY = "wrong_party"  # evidence is not about the party the field asks for
     # Catalog suggestions (SUG-05)
     QUOTE_NOT_IN_CATALOG = "quote_not_in_catalog"
     QUOTE_SPANS_ENTRIES = "quote_spans_entries"  # not inside one catalog sentence or table row
