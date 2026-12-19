@@ -350,6 +350,23 @@ def test_values_without_a_slot_are_reported_on_the_sources_sheet_not_written() -
         write_xlsx(template, parsed, [], [missing.model_copy(update={"field_id": "nope"})])
 
 
+def test_grid_without_slots_is_listed_on_the_sources_sheet() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    ws["A2"] = "Lone title"
+    for r in (2, 3, 4):
+        ws.cell(r, 2).border = Border(*(Side(style="thin"),) * 4)
+    template = _bytes(wb)
+    parsed = parse_xlsx_template(template, "tpl-w")
+    assert parsed.warnings
+    sheet = load_workbook(io.BytesIO(write_xlsx(template, parsed, []).content))[SOURCES_SHEET]
+    rows = [r for r in sheet.iter_rows(values_only=True) if r and r[1] == "(response grid)"]
+    assert [r[0] for r in rows] == ["Sheet!A1:C1"] and "no fillable slot" in rows[0][-1]
+
+
 def test_stale_schema_for_a_different_workbook_is_rejected() -> None:
     template, parsed = _template()
     wb = load_workbook(io.BytesIO(template))

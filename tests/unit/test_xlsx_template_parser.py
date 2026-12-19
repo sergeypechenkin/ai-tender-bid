@@ -252,6 +252,99 @@ def test_single_table_keys_stay_plain() -> None:
     assert [i.key for i in parsed.schema.line_items] == ["PSV-101", "PSV-102", "PSV-103"]
 
 
+def repeated_grids_workbook() -> bytes:
+    """Two stacked technical grids: plain titles, unbolded headers, section titles in column A."""
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "Technical"
+    row = 1
+    for title, sections in (
+        ("Process data", [("Process", ["Pressure", "Temperature"])]),
+        ("Mechanical data", [("Connection", ["Inlet size", "Material"]), ("Notes", ["Remarks"])]),
+    ):
+        ws.cell(row, 1, title)  # a plain title: not bold, not boxed
+        for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2", "Item 3"], 1):
+            ws.cell(row + 1, col, head)
+        row += 2
+        for section, labels in sections:
+            for index, label in enumerate(labels):
+                if index == 0:
+                    ws.cell(row, 1, section)
+                ws.cell(row, 2, label)
+                for col in (3, 4, 5):
+                    ws.cell(row, col).border = BOX
+                row += 1
+    return _to_bytes(wb)
+
+
+def test_repeated_technical_grids_yield_slots_and_no_title_targets() -> None:
+    parsed = parse_xlsx_template(repeated_grids_workbook(), "tpl-g")
+    schema = parsed.schema
+    assert [f.label for f in schema.fields] == [
+        "Pressure",
+        "Temperature",
+        "Inlet size",
+        "Material",
+        "Remarks",
+    ]
+    ids = [f.field_id for f in schema.fields]
+    assert len(set(ids)) == len(ids)
+    assert [s.title for s in schema.sections] == ["Process", "Connection", "Notes"]
+    by_label = {f.label: f for f in schema.fields}
+    assert by_label["Pressure"].section_id != by_label["Inlet size"].section_id
+
+    # the two grids reuse "Item N": identities are table-qualified, never shared
+    first_grid, second_grid = "Technical!A2:E2", "Technical!A6:E6"
+    assert parsed.slots[by_label["Pressure"].field_id] == {
+        f"{first_grid}:Item {n}": f"{col}3" for n, col in enumerate("CDE", 1)
+    }
+    assert parsed.slots[by_label["Material"].field_id] == {
+        f"{second_grid}:Item {n}": f"{col}8" for n, col in enumerate("CDE", 1)
+    }
+    keys = [i.key for i in schema.line_items]
+    assert len(set(keys)) == len(keys) == 6
+
+    # titles and the label cells beside them never become targets
+    cells = {cell for slots in parsed.slots.values() for cell in slots.values()}
+    assert cells.isdisjoint({"A1", "B1", "A2", "B2", "A5", "B5", "A6", "B6"})
+    assert all(c[0] in "CDE" for c in cells)
+    assert not parsed.warnings
+
+
+def test_repeated_grid_workbook_is_unchanged_by_parsing_and_stable() -> None:
+    data = repeated_grids_workbook()
+    assert parse_xlsx_template(data, "tpl-g") == parse_xlsx_template(data, "tpl-g")
+
+
+def test_grid_without_label_column_is_reported_not_silently_dropped() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    for r in (2, 3, 4):
+        for col in (2, 3):
+            ws.cell(r, col).border = BOX
+    ws["A2"] = "Only one title in the whole column"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-h")
+    assert parsed.schema.fields == []
+    assert [w.location for w in parsed.warnings] == ["Sheet!A1:C1"]
+    assert "blank cell" in parsed.warnings[0].message
+
+
+def test_fully_prefilled_grid_is_not_a_warning() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Parameter", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head).font = BOLD
+    ws["A2"], ws["B2"], ws["C2"] = "Fluid", "Gas", "Steam"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-i")
+    assert parsed.warnings == []
+    assert "Fluid" in [s.label for s in parsed.skipped]
+
+
 def test_oversized_sheets_are_rejected_not_truncated() -> None:
     from src.templates.xlsx_parser import MAX_COLS, MAX_ROWS
 

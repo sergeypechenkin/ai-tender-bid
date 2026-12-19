@@ -33,6 +33,28 @@ against the labels.
 The report states every denominator, cold and warm durations with the repeated-run p95, and
 lists measured gaps (for example labels the extraction step missed) and what it cannot measure.
 
+### Repeated XLSX grid benchmark
+
+`python -m tests.eval.grid_benchmark` (asserted by `tests/eval/test_grid_benchmark.py`) is a
+focused technical check of the XLSX slot detection. A synthetic workbook stacks two technical
+grids that reuse the item headers `Item 1..3`, with section titles in the first column, field
+labels in the second and plain (not bold, not boxed) grid titles. Hand-written labels name the
+response cells and the correct sourced answer for each. Two things are scored separately:
+
+- **Parser coverage:** labelled response cells found as slots, and targets that are not labelled
+  (title cells, cells beside a title). Required: all found, none extra.
+- **Verified answer correctness:** the real extraction and quote verification over a synthetic
+  source with a scripted model. A value needs a verbatim quote that names its item; a revision
+  conflict stays a conflict; anything without evidence stays `not_specified`. Required: all correct.
+
+It also reports two demonstrated limitations of the shared extraction, which this check does not
+fix: the source may name an item by a tag the form cannot express (`PSV-301` against `Item 3`), and
+the value stays unresolved rather than guessed; and every per-line-item field is requested for the
+items of every grid, so with two grids half of the requested pairs have no slot (30 requested, 15
+slots here) and their answers are reported as unplaced. A grid with blank response cells for which
+no field-label column can be inferred is reported (job issue `template_grid_without_slots` and a
+row on the `Sources & Issues` sheet) instead of being skipped silently.
+
 ### Safety checks
 
 Each check reports how many items it examined and how many violated the rule. A check that
