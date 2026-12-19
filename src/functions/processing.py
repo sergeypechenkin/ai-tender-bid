@@ -140,6 +140,7 @@ _SUGGEST: Final = "catalog_suggestions"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9._() -]+")
 MAX_NAMED_FILES = 3
+MAX_NOTE_LOCATIONS = 5
 STALE_READ_ATTEMPTS = 4
 STALE_READ_WAIT_SECONDS = 2.0
 
@@ -355,24 +356,73 @@ async def _write(store: ProcessingStore, path: str, model: BaseModel) -> None:
     await store.write(path, model.model_dump_json().encode())
 
 
+def _issue_notes(issues: Sequence[SummaryIssue]) -> list[str]:
+    """Fixed wording for what the summary dropped, with totals; never document or model text."""
+    notes: list[str] = []
+    unverified = [i for i in issues if i.code == "item_unverified"]
+    if unverified:
+        total = sum(i.count for i in unverified)
+        by_group = Counter[str]()
+        for i in unverified:
+            by_group[i.group or "unspecified"] += i.count
+        detail = ", ".join(f"{g}: {n}" for g, n in sorted(by_group.items()))
+        notes.append(
+            f"Tender summary: {total} proposed item(s) or risk(s) could not be verified "
+            f"against the source text and were discarded ({detail})."
+        )
+    for code, reason in (("extraction_missing", "missing"), ("extraction_invalid", "invalid")):
+        n = sum(1 for i in issues if i.code == code)
+        if n:
+            notes.append(
+                f"Tender summary: the extracted text of {n} source file(s) was {reason}, "
+                "so their VTA/VTC markers were not scanned."
+            )
+    notes.extend(
+        _issue_note(i)
+        for i in issues
+        if i.code not in ("item_unverified", "extraction_missing", "extraction_invalid")
+    )
+    return notes
+
+
 def _issue_note(issue: SummaryIssue) -> str:
-    """Fixed wording for what the summary dropped; it never repeats document or model text."""
-    if issue.code == "item_unverified":
-        return (
-            f"Tender summary: {issue.count} proposed item(s) or risk(s) could not be verified "
-            "against the source text and were discarded."
-        )
-    if issue.code == "extraction_missing":
-        return (
-            "Tender summary: a source file's extracted text was missing, "
-            "so its VTA/VTC markers were not scanned."
-        )
-    if issue.code == "extraction_invalid":
-        return (
-            "Tender summary: a source file's extracted text was invalid, "
-            "so its VTA/VTC markers were not scanned."
-        )
+    """Fixed wording for one summary issue; it never repeats document or model text."""
     return f"Tender summary: {issue.count} issue(s) while analysing the package."
+
+
+def _excluded_notes(issues: Sequence[PreparationIssue]) -> list[str]:
+    """Report notes for the issues; excluded passages of one document and step become one note.
+
+    The note keeps the number of rejected passages and their (content-free) locations.
+    """
+    entries: list[str | tuple[str, list[str]]] = []  # a plain note, or a head with its locations
+    heads: dict[str, list[str]] = {}
+    for issue in issues:
+        marker = f" ({issue.path}) " if issue.code == "passage_excluded" and issue.path else None
+        if marker is None or marker not in issue.message:
+            entries.append(issue.message)
+            continue
+        head = issue.message.split(marker, 1)[0]
+        if head not in heads:
+            heads[head] = []
+            entries.append((head, heads[head]))
+        if issue.path not in heads[head]:
+            heads[head].append(issue.path)
+    result: list[str] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            result.append(entry)
+            continue
+        head, places = entry
+        shown = "; ".join(places[:MAX_NOTE_LOCATIONS])
+        more = len(places) - MAX_NOTE_LOCATIONS
+        where = shown + (f" and {more} more" if more > 0 else "")
+        result.append(
+            f"{head}: {len(places)} passage(s) ({where}) were rejected by "
+            "the content filter. No value was taken from them in this step; anything that "
+            "depended on them is reported as not specified."
+        )
+    return result
 
 
 def _labelled(usage: Sequence[TokenUsage], prompt: str) -> list[TokenUsage]:
@@ -812,7 +862,7 @@ async def summarise(
         artifact = SummaryArtifact(
             summary=analysis.summary,
             drafts=analysis.drafts,
-            notes=[_issue_note(i) for i in analysis.issues],
+            notes=_issue_notes(analysis.issues),
             usage=_labelled(analysis.token_usage, "tender_summary"),
             seconds=time.monotonic() - started,
             issues=_excluded_issues("summary", analysis.excluded),
@@ -991,7 +1041,7 @@ async def write_report(
         labels: dict[str, str] = {}
         notes: list[str] = list(summary.notes)
         notes.extend(
-            i.message for i in _job_issues(package, await _records(backend.outputs, package.id))
+            _excluded_notes(_job_issues(package, await _records(backend.outputs, package.id)))
         )
         for number, file in enumerate(
             sorted((f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL), key=_by_id), 1

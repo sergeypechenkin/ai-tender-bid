@@ -605,7 +605,9 @@ async def test_content_filter_rejection_excludes_the_passage_and_the_job_still_s
     # Visible in the downloadable report, and nothing else about the passage is stored or logged.
     report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
     text = " ".join(p.text for p in report.paragraphs)
-    assert "Completeness notes" in text and summary_issue.message in text
+    assert "Completeness notes" in text
+    assert "Excluded from the tender summary: 'general_notes': " in text
+    assert f"1 passage(s) ({summary_issue.path}) were rejected by the content filter" in text
     assert page_issue in job.issues and page_issue.message in text  # from preparation
     filled = next(p for p in world.output_paths() if p.startswith("filled_template/"))
     cells = [
@@ -1595,3 +1597,52 @@ def test_guard_logs_http_status_and_error_code_but_never_the_message(
     text = " ".join(str(r.__dict__) + r.getMessage() for r in caplog.records)
     assert "content_filter" in text and "400" in text and "ServiceError" in text
     assert "SECRET" not in text
+
+
+def test_summary_notes_keep_the_total_and_the_type_of_withheld_findings() -> None:
+    from src.commercial.summary import SummaryIssue
+    from src.functions.processing import _issue_notes
+
+    notes = _issue_notes(
+        [
+            SummaryIssue("item_unverified", 2, "guarantees"),
+            SummaryIssue("item_unverified", 3, "risks"),
+            SummaryIssue("item_unverified", 1, "guarantees"),
+            SummaryIssue("extraction_missing", file_id="f1"),
+            SummaryIssue("extraction_missing", file_id="f2"),
+            SummaryIssue("extraction_invalid", file_id="f3"),
+        ]
+    )
+    assert len(notes) == 3
+    assert "6 proposed item(s) or risk(s) could not be verified" in notes[0]
+    assert "guarantees: 3, risks: 3" in notes[0]
+    assert "2 source file(s) was missing" in notes[1]
+    assert "1 source file(s) was invalid" in notes[2]
+
+
+def test_excluded_passages_of_one_document_become_one_note_with_every_location() -> None:
+    from src.functions.processing import _excluded_notes
+
+    def issue(path: str, stem: str = "general_notes") -> PreparationIssue:
+        return PreparationIssue(
+            code="passage_excluded",
+            message=(
+                f"Excluded from the tender summary: '{stem}' ({path}) was rejected by the "
+                "content filter. No value was taken from it in this step."
+            ),
+            path=path,
+            file_id=stem,
+        )
+
+    issues = [
+        issue("paragraph 4"),
+        issue("paragraph 9"),
+        issue("paragraph 4"),
+        issue("p. 2", "other"),
+        PreparationIssue(code="findings_rejected", message="Catalog: 1 finding(s) not used."),
+    ]
+    notes = _excluded_notes(issues)
+    assert len(notes) == 3
+    assert "'general_notes': 2 passage(s) (paragraph 4; paragraph 9)" in notes[0]
+    assert "'other': 1 passage(s) (p. 2)" in notes[1]
+    assert notes[2] == "Catalog: 1 finding(s) not used."

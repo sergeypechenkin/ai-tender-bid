@@ -127,6 +127,91 @@
       "title": "Conflict",
       "type": "object"
     },
+    "ItemSource": {
+      "additionalProperties": false,
+      "description": "Another place that states the same item (same label and text) as its parent.",
+      "properties": {
+        "locator": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Locator"
+        },
+        "page": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote"
+        },
+        "quote_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "verbatim",
+                "layout_normalized"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Basis"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "source_document": {
+          "title": "Source Document",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_document"
+      ],
+      "title": "ItemSource",
+      "type": "object"
+    },
     "Risk": {
       "additionalProperties": false,
       "properties": {
@@ -169,6 +254,34 @@
           ],
           "default": null,
           "title": "Quote"
+        },
+        "quote_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "verbatim",
+                "layout_normalized"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Basis"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
         },
         "schema_version": {
           "const": 1,
@@ -213,6 +326,13 @@
     "SummaryItem": {
       "additionalProperties": false,
       "properties": {
+        "also_at": {
+          "items": {
+            "$ref": "#/$defs/ItemSource"
+          },
+          "title": "Also At",
+          "type": "array"
+        },
         "label": {
           "title": "Label",
           "type": "string"
@@ -252,6 +372,34 @@
           ],
           "default": null,
           "title": "Quote"
+        },
+        "quote_basis": {
+          "anyOf": [
+            {
+              "enum": [
+                "verbatim",
+                "layout_normalized"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Quote Basis"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
         },
         "schema_version": {
           "const": 1,

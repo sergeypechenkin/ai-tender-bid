@@ -804,6 +804,71 @@ def test_markers_with_the_same_label_and_location_but_different_lines_are_kept()
         file, [("Set pressure: VTA\nBody material: VTA\nSet pressure: VTA", 2, None)]
     )
     assert [i.quote for i in items] == ["Set pressure: VTA", "Body material: VTA"]
+    assert items[0].locator == "repeated 2x at this location"
+
+
+def test_markers_in_a_docx_table_cite_the_row_and_column_and_the_heading() -> None:
+    file = pf("rfq.docx", "m2")
+    table = (
+        "| Item | Requirement | Remark |\n| --- | --- | --- |\n"
+        "| Body material | ASTM A216 | |\n| Set pressure | VTA | see data sheet |\n"
+        "| Orifice | J | VTC |"
+    )
+    items = find_markers(
+        file,
+        [
+            ("# 4 Technical data", None, "paragraph 3", "4 Technical data"),
+            (table, None, "table 1", "4 Technical data"),
+        ],
+    )
+    assert [(i.label, i.locator) for i in items] == [
+        ("VTA", 'table 1, row 2 ("Set pressure"), column "Requirement"; under "4 Technical data"'),
+        ("VTC", 'table 1, row 3 ("Orifice"), column "Remark"; under "4 Technical data"'),
+    ]
+    assert [i.quote_basis for i in items] == ["verbatim", "verbatim"]
+    assert items[0].quote == "| Set pressure | VTA | see data sheet |"
+
+
+def test_layout_read_markers_are_labelled_layout_normalized_and_locate_only_what_is_shown() -> None:
+    file = pf("rfq_rev_b.pdf", "m3", revision="B")
+    # Two columns flattened into one reading: the second column's line follows the first's.
+    page = "Scope of supply        Testing\nSet pressure VTA        Hydro test VTC\n\nNotes"
+    items = find_markers(file, [(page, 3, None)])
+    [item] = items
+    assert (item.page, item.locator, item.revision) == (3, None, "B")
+    assert item.quote_basis == "layout_normalized"
+    assert item.label == "VTA/VTC"  # both markers sit on one reading line; nothing is split up
+    assert item.quote == "Set pressure VTA Hydro test VTC"  # whitespace is collapsed, not rebuilt
+
+
+def test_separate_lines_on_one_page_stay_separate_items() -> None:
+    items = find_markers(pf("rfq.pdf", "m4"), [("Set pressure VTA\nSeat leakage VTA", 7, None)])
+    assert [(i.page, i.quote) for i in items] == [
+        (7, "Set pressure VTA"),
+        (7, "Seat leakage VTA"),
+    ]
+
+
+async def test_repeated_fact_in_two_revisions_keeps_every_place_in_also_at() -> None:
+    line = "Payment terms: 30 days net after delivery."
+    script = {
+        "payment_terms": [
+            {
+                "label": "Payment terms",
+                "text": "",
+                "value": "30 days net after delivery",
+                "commitment": False,
+                "quote": line,
+            }
+        ]
+    }
+    result = await run(_two_revisions((line, line)), ScriptedModel(script))
+    [terms] = result.summary.tc_highlights
+    assert not result.summary.conflicts
+    assert (terms.source_document, terms.revision) == ("terms_rev0.docx", "0")
+    assert [(s.source_document, s.revision, s.quote) for s in terms.also_at] == [
+        ("terms_rev1.docx", "1", line)
+    ]
 
 
 async def test_conflicting_scalar_terms_keep_each_commitment_as_a_decision() -> None:

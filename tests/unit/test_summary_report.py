@@ -153,6 +153,109 @@ def test_unsourced_risk_is_not_given_a_source() -> None:
     assert risk_rows[2][3] == NO_SOURCE
 
 
+def _table_of(data: bytes, first_header: str, second_header: str) -> list[list[str]]:
+    _, tables = _text(data)
+    return next(t for t in tables if t[0][:2] == [first_header, second_header])
+
+
+def test_repeated_marker_is_one_row_with_every_citation_and_separate_lines_stay_apart() -> None:
+    same = "Set pressure VTA"
+    summary = TenderSummary(
+        vta_vtc=[
+            SummaryItem(
+                label="VTA",
+                text="Contractor asks the Manufacturer to advise",
+                source_document="rfq_rev_a.pdf",
+                page=3,
+                quote=same,
+                quote_basis="layout_normalized",
+                revision="A",
+            ),
+            SummaryItem(
+                label="VTA",
+                text="Contractor asks the Manufacturer to advise",
+                source_document="rfq_rev_b.pdf",
+                page=4,
+                quote=same,
+                quote_basis="layout_normalized",
+                revision="B",
+            ),
+            SummaryItem(
+                label="VTA",
+                text="Contractor asks the Manufacturer to advise",
+                source_document="rfq_rev_b.pdf",
+                page=4,
+                quote="Seat leakage VTA",
+                quote_basis="layout_normalized",
+                revision="B",
+            ),
+        ]
+    )
+    paragraphs, _ = _text(summary_report_bytes(summary))
+    rows = _table_of(summary_report_bytes(summary), "Item", "Detail")
+    assert len(rows) == 3  # header, the repeated statement, the separate line
+    assert (
+        rows[1][2]
+        == "2 occurrences:\n1. rfq_rev_a.pdf, p. 3 (rev A)\n2. rfq_rev_b.pdf, p. 4 (rev B)"
+    )
+    assert rows[1][3] == "[layout-normalized] Set pressure VTA"
+    assert rows[2][2] == "rfq_rev_b.pdf, p. 4 (rev B)"
+    assert "3 citation(s) in 2 distinct statement(s)." in paragraphs
+    assert "[layout-normalized]" in paragraphs  # the legend explains the tag
+
+
+def test_verbatim_quotes_are_not_tagged_and_need_no_legend() -> None:
+    summary = TenderSummary(
+        vta_vtc=[
+            SummaryItem(
+                label="VTC",
+                text="To confirm",
+                source_document="form.docx",
+                locator='table 1, row 2 ("Orifice"), column "Remark"',
+                quote="| Orifice | J | VTC |",
+                quote_basis="verbatim",
+            )
+        ]
+    )
+    paragraphs, _ = _text(summary_report_bytes(summary))
+    rows = _table_of(summary_report_bytes(summary), "Item", "Detail")
+    assert rows[1][3] == "| Orifice | J | VTC |"
+    assert "layout-normalized" not in paragraphs
+
+
+def test_grouped_risks_keep_sources_and_conflict_risks_for_different_values_stay_apart() -> None:
+    def risk(title: str, description: str, doc: str, quote: str) -> Risk:
+        return Risk(
+            title=title,
+            description=description,
+            severity="high",
+            source_document=doc,
+            page=1,
+            quote=quote,
+        )
+
+    summary = TenderSummary(
+        risks=[
+            risk("Heavy LDs", "No cap", "a.pdf", "LDs apply"),
+            risk("Heavy LDs", "No cap", "b.pdf", "Damages apply"),
+            risk("Delivery differs", "10 weeks (a.pdf); 12 weeks (b.pdf).", "a.pdf", "10 weeks"),
+            risk("Delivery differs", "10 weeks (a.pdf); 14 weeks (c.pdf).", "a.pdf", "10 weeks"),
+        ]
+    )
+    rows = _table_of(summary_report_bytes(summary), "Severity", "Risk")
+    assert len(rows) == 4  # header, merged LDs, two distinct delivery conflicts
+    assert "a.pdf, p. 1" in rows[1][3] and "b.pdf, p. 1" in rows[1][3]
+    assert "1. LDs apply" in rows[1][4] and "2. Damages apply" in rows[1][4]
+
+
+def test_repeated_completeness_notes_are_shown_once_with_their_count() -> None:
+    note = "Tender summary: the extracted text of 2 source file(s) was missing."
+    paragraphs, _ = _text(summary_report_bytes(TenderSummary(), notes=[note, "Other", note, note]))
+    lines = paragraphs.splitlines()
+    assert f"{note} (\u00d73)" in lines and "Other" in lines
+    assert lines.count("Other") == 1
+
+
 def test_empty_summary_renders_placeholders() -> None:
     paragraphs, _ = _text(summary_report_bytes(TenderSummary()))
 

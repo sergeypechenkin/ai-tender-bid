@@ -26,6 +26,14 @@ from src.shared.schemas import (
     SummaryItem,
     TenderSummary,
 )
+from src.writers.report_grouping import (
+    Evidence,
+    ItemGroup,
+    consolidate_notes,
+    group_items,
+    group_risks,
+    item_evidence,
+)
 
 _NL = chr(10)
 NO_SOURCE = "No source cited"
@@ -58,6 +66,42 @@ def format_candidate(candidate: Candidate) -> str:
     revision = f" (rev {candidate.revision})" if candidate.revision else ""
     source = format_source(candidate.source_document, candidate.page, candidate.locator)
     return f"{value} - {source}{revision}"
+
+
+LAYOUT_TAG = "[layout-normalized] "
+LAYOUT_LEGEND = (
+    "Quotes tagged [layout-normalized] come from the reading order of a page layout (PDF, "
+    "image or slide). Whitespace and line breaks may differ from the original, so find them by "
+    "page and nearby row or heading rather than by exact characters."
+)
+
+
+def _place(e: Evidence) -> str:
+    if not e.document:
+        return NO_SOURCE
+    revision = f" (rev {e.revision})" if e.revision else ""
+    return format_source(e.document, e.page, e.locator) + revision
+
+
+def _quoted(e: Evidence) -> str:
+    if not e.quote:
+        return ""
+    return (LAYOUT_TAG if e.quote_basis == "layout_normalized" else "") + e.quote
+
+
+def source_cell(evidence: Sequence[Evidence]) -> str:
+    """One place as is; several places numbered, so every occurrence stays citable."""
+    if len(evidence) == 1:
+        return _place(evidence[0])
+    lines = [f"{n}. {_place(e)}" for n, e in enumerate(evidence, 1)]
+    return _NL.join([f"{len(evidence)} occurrences:", *lines])
+
+
+def quote_cell(evidence: Sequence[Evidence]) -> str:
+    """A quote shared by every occurrence is shown once; differing quotes are numbered."""
+    if len({" ".join((e.quote or "").split()) for e in evidence}) == 1:
+        return _quoted(evidence[0])
+    return _NL.join(f"{n}. {_quoted(e)}" for n, e in enumerate(evidence, 1))
 
 
 def field_value_source(fv: FieldValue) -> str:
@@ -96,16 +140,29 @@ def _table(doc: DocumentType, headers: Sequence[str], rows: Sequence[Sequence[st
             cell.text = text
 
 
-def _items_section(doc: DocumentType, title: str, items: Sequence[SummaryItem]) -> None:
+def _item_rows(
+    groups: Sequence[ItemGroup],
+) -> list[list[str]]:
+    return [[g.label, g.text, source_cell(g.evidence), quote_cell(g.evidence)] for g in groups]
+
+
+def _items_section(
+    doc: DocumentType,
+    title: str,
+    items: Sequence[SummaryItem],
+    *,
+    by_quote: bool = False,
+    count_line: bool = False,
+) -> None:
     doc.add_heading(title, level=2)
     if not items:
         doc.add_paragraph(NONE_FOUND)
         return
-    rows = []
-    for item in items:
-        source = format_source(item.source_document, item.page, item.locator)
-        rows.append([item.label, item.text, source, item.quote or ""])
-    _table(doc, ["Item", "Detail", "Source", "Quote"], rows)
+    groups = group_items(items, by_quote=by_quote)
+    if count_line:
+        cited = sum(len(g.evidence) for g in groups)
+        doc.add_paragraph(f"{cited} citation(s) in {len(groups)} distinct statement(s).")
+    _table(doc, ["Item", "Detail", "Source", "Quote"], _item_rows(groups))
 
 
 def _risks_section(doc: DocumentType, risks: Sequence[Risk]) -> None:
@@ -113,24 +170,24 @@ def _risks_section(doc: DocumentType, risks: Sequence[Risk]) -> None:
     if not risks:
         doc.add_paragraph(NONE_FOUND)
         return
-    ordered = sorted(risks, key=lambda r: SEVERITY_ORDER[r.severity])
+    groups = sorted(group_risks(risks), key=lambda g: SEVERITY_ORDER[g.severity])
     _table(
         doc,
         ["Severity", "Risk", "Description", "Source", "Quote"],
         [
             [
-                r.severity.upper(),
-                r.title,
-                r.description,
-                format_source(r.source_document, r.page, r.locator),
-                r.quote or "",
+                g.severity.upper(),
+                g.title,
+                g.description,
+                source_cell(g.evidence),
+                quote_cell(g.evidence),
             ]
-            for r in ordered
+            for g in groups
         ],
     )
     table = doc.tables[-1]
-    for risk, row in zip(ordered, table.rows[1:], strict=True):
-        _shade(row.cells[0], SEVERITY_COLOURS[risk.severity])
+    for group, row in zip(groups, table.rows[1:], strict=True):
+        _shade(row.cells[0], SEVERITY_COLOURS[group.severity])
 
 
 def _conflicts_section(
@@ -236,6 +293,23 @@ def _drafts_section(doc: DocumentType, drafts: Sequence[DraftDeviation]) -> None
         _shade(row.cells[6], STATUS_COLOURS[Status.MANUFACTURER_DECISION])
 
 
+def _has_layout_quotes(summary: TenderSummary) -> bool:
+    items = [
+        *summary.key_dates,
+        *summary.guarantees,
+        *summary.tc_highlights,
+        *summary.liquidated_damages,
+        *summary.sdrl_items,
+        *summary.vta_vtc,
+        *summary.manufacturer_decisions,
+        *(i for i in (summary.validity, summary.incoterms, summary.delivery) if i is not None),
+    ]
+    places = (p for i in items for p in item_evidence(i))
+    return any(e.quote_basis == "layout_normalized" and e.quote for e in places) or any(
+        r.quote_basis == "layout_normalized" and r.quote for r in summary.risks
+    )
+
+
 def build_summary_report(
     summary: TenderSummary,
     field_values: Sequence[FieldValue] = (),
@@ -264,8 +338,11 @@ def build_summary_report(
             "The lists below may be incomplete: items that could not be verified or processed "
             "are not shown, so an empty list does not mean nothing was proposed or found."
         )
-        for note in notes:
+        for note in consolidate_notes(notes):
             doc.add_paragraph(note, style="List Bullet")
+
+    if _has_layout_quotes(summary):
+        doc.add_paragraph(LAYOUT_LEGEND)
 
     doc.add_heading("Key terms", level=1)
     _items_section(doc, "Key dates", summary.key_dates)
@@ -279,7 +356,7 @@ def build_summary_report(
     _items_section(doc, "SDRL items", summary.sdrl_items)
 
     doc.add_heading("Open points", level=1)
-    _items_section(doc, "VTA / VTC", summary.vta_vtc)
+    _items_section(doc, "VTA / VTC", summary.vta_vtc, by_quote=True, count_line=True)
     _field_values_section(
         doc, "VTA / VTC field values", (Status.VTA, Status.VTC), field_values, labels
     )
