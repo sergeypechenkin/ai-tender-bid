@@ -484,7 +484,11 @@ async def test_pipeline_produces_all_outputs_and_a_complete_job(
         assert _check_filled_workbook(filled) >= 1
     else:
         assert Document(io.BytesIO(filled)).tables
-    assert Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    coverage_rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert coverage_rows[0][:3] == ["Template", "Detected required slots", "Answered"]
+    assert coverage_rows[-1][0] == "Package total" and int(coverage_rows[-1][1]) >= 1
+    assert coverage_rows[-1][6].endswith("%")
 
     answers = AnswerArtifact.model_validate_json(
         world.outputs.blobs[answers_path(PACKAGE_ID, template_id)]

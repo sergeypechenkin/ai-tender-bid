@@ -89,6 +89,7 @@ from src.shared.usage import estimate_cost, merge_usage
 from src.suggestions.suggest import CatalogRetriever, record_rejections, suggest_fields
 from src.templates.docx_parser import DocxFormError, DocxFormParse, parse_docx_form
 from src.templates.xlsx_parser import ParsedXlsxTemplate, TemplateParseError, parse_xlsx_template
+from src.writers.coverage import TemplateCoverage, docx_coverage, xlsx_coverage
 from src.writers.docx_writer import write_docx_form
 from src.writers.summary_report import summary_report_bytes
 from src.writers.xlsx_writer import write_xlsx
@@ -952,6 +953,25 @@ async def answer_template(
         return _usage_of(artifact)
 
 
+def _fill_template(
+    template: LoadedTemplate, values: Sequence[FieldValue]
+) -> tuple[bytes, TemplateCoverage]:
+    """Run the deterministic writer; its outcome, not the proposal, decides answer coverage."""
+    if template.kind == "xlsx" and template.xlsx is not None:
+        slots = template.xlsx.slots
+        exposed: list[FieldValue] = []
+        unplaced: list[FieldValue] = []
+        for v in values:
+            has_slot = v.line_item_key is None or v.line_item_key in slots.get(v.field_id, {})
+            (exposed if has_slot else unplaced).append(v)
+        result = write_xlsx(template.data, template.xlsx, exposed, unplaced)
+        return result.content, xlsx_coverage(template.xlsx, values, result.written)
+    if template.docx is not None:
+        docx_result = write_docx_form(template.data, template.docx, values)
+        return docx_result.content, docx_coverage(template.docx, values, docx_result.written)
+    raise ValueError("Unsupported template format")
+
+
 async def write_template(
     message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
 ) -> StepUsage:
@@ -961,18 +981,7 @@ async def write_template(
         package = await _require_current(backend, message)
         template = await _load_template(backend, package, file_id)
         answers = await _require(backend.outputs, answers_path(package.id, file_id), AnswerArtifact)
-        if template.kind == "xlsx" and template.xlsx is not None:
-            slots = template.xlsx.slots
-            exposed: list[FieldValue] = []
-            unplaced: list[FieldValue] = []
-            for v in answers.values:
-                has_slot = v.line_item_key is None or v.line_item_key in slots.get(v.field_id, {})
-                (exposed if has_slot else unplaced).append(v)
-            content = write_xlsx(template.data, template.xlsx, exposed, unplaced).content
-        elif template.docx is not None:
-            content = write_docx_form(template.data, template.docx, answers.values).content
-        else:
-            raise ValueError("Unsupported template format")
+        content, _ = _fill_template(template, answers.values)
         kind, name = output_names(package.files)[file_id]
         await backend.outputs.write(output_path(package.id, kind, name), content)
         await record_unit(backend, message, "writing", file_id, step="writing")
@@ -989,6 +998,7 @@ async def write_report(
         summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
+        coverage: list[tuple[str, TemplateCoverage]] = []
         notes: list[str] = list(summary.notes)
         notes.extend(
             i.message for i in _job_issues(package, await _records(backend.outputs, package.id))
@@ -1007,8 +1017,10 @@ async def write_report(
                 v.model_copy(update={"field_id": f"t{number}:{v.field_id}"}) for v in answers.values
             )
             notes.extend(answers.notes)
+            _, template_coverage = _fill_template(template, answers.values)
+            coverage.append((_safe_stem(file.name), template_coverage))
         content = summary_report_bytes(
-            summary.summary, values, labels, drafts=summary.drafts, notes=notes
+            summary.summary, values, labels, drafts=summary.drafts, notes=notes, coverage=coverage
         )
         await backend.outputs.write(
             output_path(package.id, KIND_SUMMARY_REPORT, REPORT_NAME), content
