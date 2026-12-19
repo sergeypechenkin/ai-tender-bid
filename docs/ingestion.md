@@ -19,8 +19,10 @@ filename/hash/ID key so input ordering does not change the result. The preparati
 invoke this helper yet; persisting and showing its metadata before role selection remains pending
 ORC-03 (#32).
 
-- `doc_type` is one of `commercial_instructions`, `form`, `datasheet`, `drawing`, `standard`,
-  `sdrl` or `other`. Fixed filename and extracted-text keywords are used; no model is called.
+- `doc_type` is one of `commercial_instructions`, `terms`, `form`, `datasheet`, `drawing`,
+  `standard`, `sdrl` or `other`. Fixed keywords are matched as whole words in the file name, then
+  in the first 2,000 characters of the extracted text (the title block); words deeper in the body
+  never decide the type. The first matching category in a fixed order wins; no model is called.
 - Document numbers and revisions come from labelled extracted text when available, then from
   supported filename patterns. Revision status is retained when a labelled status or recognized
   issue phrase is found; unknown values are left unset rather than guessed.

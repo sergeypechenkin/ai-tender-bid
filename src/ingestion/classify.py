@@ -23,6 +23,15 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "terms",
+        (
+            "terms and conditions",
+            "general conditions",
+            "conditions of purchase",
+            "terms of purchase",
+        ),
+    ),
+    (
         "sdrl",
         ("sdrl", "supplier document requirements list", "supplier data requirements list"),
     ),
@@ -65,18 +74,26 @@ _STATUS_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("as_built", re.compile(r"\bas[\s-]+built\b", re.IGNORECASE)),
 )
 _REVISION_FLAGS = ("superseded", "conflicting")
+_TITLE_CHARS = 2000
+
+
+def _normalised(value: str) -> str:
+    return re.sub(r"[\s_\u00a0\u2010-\u2015-]+", " ", value.casefold())
+
+
+def _first_category(haystack: str) -> str | None:
+    for category, terms in _CATEGORY_RULES:
+        for term in terms:
+            if re.search(rf"(?<![a-z0-9]){re.escape(term.strip())}s?(?![a-z0-9])", haystack):
+                return category
+    return None
 
 
 def _document_type(name: str, text: str) -> str:
-    filename = re.sub(r"[_-]+", " ", name.rsplit("/", 1)[-1].casefold())
-    for category, terms in _CATEGORY_RULES:
-        if any(term in filename for term in terms):
-            return category
-    content = text.casefold()
-    for category, terms in _CATEGORY_RULES:
-        if any(term in content for term in terms):
-            return category
-    return "other"
+    # The title decides, not incidental body words (a contract mentions "drawing" often).
+    filename = _normalised(name.rsplit("/", 1)[-1])
+    title = _normalised(text[:_TITLE_CHARS])
+    return _first_category(filename) or _first_category(title) or "other"
 
 
 def _document_number(name: str, text: str) -> str | None:
