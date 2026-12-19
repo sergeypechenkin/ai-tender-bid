@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 from docx import Document
+from openpyxl import load_workbook
 
 from src.shared.schemas import CatalogReference, FieldValue, Status, TenderSummary
 from src.templates.docx_parser import parse_docx_form
@@ -85,6 +86,23 @@ def test_xlsx_placeholder_and_decision_values_do_not_count() -> None:
                    profile_reference="p"),
     ]  # fmt: skip
     assert _xlsx_coverage(template, parsed, values).answered == 0
+
+
+def test_xlsx_value_that_is_only_a_placeholder_once_control_characters_are_stripped() -> None:
+    template, parsed = xlsx_helpers._template()
+    fluid = xlsx_helpers._fid(parsed, "Fluid")
+    values = [
+        FieldValue(field_id=fluid, line_item_key="PSV-1", value="[TBD]\x00", status=Status.PROFILE,
+                   profile_reference="p"),
+        FieldValue(field_id=fluid, line_item_key="PSV-2", value="Steam\x00", status=Status.PROFILE,
+                   profile_reference="p"),
+    ]  # fmt: skip
+    result = write_xlsx(template, parsed, values)
+    sheet = load_workbook(io.BytesIO(result.content))["Quote"]
+    assert sheet[parsed.slots[fluid]["PSV-1"]].value == "[TBD]"
+    assert sheet[parsed.slots[fluid]["PSV-2"]].value == "Steam"
+    coverage = xlsx_coverage(parsed, values, result.written)
+    assert (coverage.profile, coverage.answered) == (1, 1)
 
 
 def test_docx_counts_choice_once_and_skips_withheld_marker_values() -> None:

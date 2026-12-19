@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import io
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from docx import Document
@@ -29,6 +29,7 @@ from src.shared.schemas import ExpectedType, FieldSchema, FieldValue, Status
 from src.templates.docx_parser import DocxFormParse, resolve_location
 from src.templates.xlsx_parser import ParsedXlsxTemplate
 from src.writers.docx_writer import ROW_SEPARATOR, is_writable_cell
+from src.writers.xlsx_writer import clean_cell_text
 
 SlotKey = tuple[str, str | None]
 
@@ -94,7 +95,9 @@ def _count(
     values: Sequence[FieldValue],
     written: Collection[SlotKey],
     skipped: int,
+    emitted: Callable[[str], str] = str,
 ) -> TemplateCoverage:
+    """``emitted`` maps a value to the text the writer actually stores in the form."""
     by_key: Mapping[SlotKey, FieldValue] = {(v.field_id, v.line_item_key): v for v in values}
     written_keys = frozenset(written)
     counts = {status: 0 for status in ANSWER_STATUSES}
@@ -104,7 +107,8 @@ def _count(
             value is not None
             and key in written_keys
             and value.status in counts
-            and is_substantive(value.value)
+            and value.value is not None
+            and is_substantive(emitted(value.value))
         ):
             counts[value.status] += 1
     return TemplateCoverage(
@@ -132,7 +136,9 @@ def xlsx_coverage(
     written: Collection[SlotKey],
 ) -> TemplateCoverage:
     """``written`` is ``XlsxWriteResult.written``."""
-    return _count(_schema_slots(parsed.schema, parsed.slots), values, written, len(parsed.skipped))
+    slots = _schema_slots(parsed.schema, parsed.slots)
+    # The writer strips invalid control characters, so judge the text that is stored in the cell.
+    return _count(slots, values, written, len(parsed.skipped), emitted=clean_cell_text)
 
 
 def docx_coverage(

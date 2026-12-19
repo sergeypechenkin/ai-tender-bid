@@ -166,6 +166,9 @@ def _clean(text: str) -> str:
     return _CONTROL_CHARS.sub("", text)
 
 
+clean_cell_text = _clean
+
+
 def _set_text(cell: Cell, text: str) -> None:
     # data_type "s" keeps document text starting with "=" from becoming a formula
     cell.value = _clean(text)
