@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
@@ -69,6 +70,33 @@ class RejectionReason(StrEnum):
     DESIGNATION_NOT_BOUND = "designation_not_bound"  # claim is not that attribute of the entry
     ENTRY_NAMES_OPEN_DESIGNATION = "entry_names_open_designation"
     CATALOG_CONFLICT = "catalog_conflict"  # verified catalog passages disagree
+    # Not a dropped finding: the line item has no established designation to look the catalog up by.
+    NO_BASIS_TO_LOOK_UP = "no_basis_to_look_up"
+
+
+# Fixed, content-free wording per catalog reason code, used for a `not_specified` slot.
+_NO_SUGGESTION_TEXT: Final[dict[RejectionReason, str]] = {
+    RejectionReason.NO_BASIS_TO_LOOK_UP: (
+        "the line item's identifying attribute (such as orifice, model or series) is not "
+        "established in the tender or is awaiting Manufacturer advice"
+    ),
+    RejectionReason.QUOTE_NOT_IN_CATALOG: "a proposed value was not found verbatim in the catalog",
+    RejectionReason.QUOTE_SPANS_ENTRIES: "a proposed value did not come from one catalog entry",
+    RejectionReason.NO_IDENTIFYING_CLAIM: (
+        "a catalog entry could not be tied to the line item's established attributes"
+    ),
+    RejectionReason.DESIGNATION_NOT_ESTABLISHED: (
+        "a catalog entry could not be tied to the line item's established attributes"
+    ),
+    RejectionReason.DESIGNATION_NOT_BOUND: (
+        "a catalog entry could not be tied to the line item's established attributes"
+    ),
+    RejectionReason.ENTRY_NAMES_OPEN_DESIGNATION: (
+        "the matching catalog entry depends on an attribute that is not established for the "
+        "line item"
+    ),
+    RejectionReason.CATALOG_CONFLICT: "catalog passages disagree",
+}
 
 
 class FileRole(StrEnum):
@@ -198,6 +226,14 @@ class CatalogReference(ContractModel):
             raise ValueError("catalog reference needs a page or a structural locator")
         return self
 
+    def display(self) -> str:
+        """Plain file name and location for people; ``document`` keeps the full blob path."""
+        name = PurePosixPath(self.document).name or self.document
+        where = ", ".join(
+            p for p in (f"page {self.page}" if self.page is not None else "", self.locator) if p
+        )
+        return f"{name}, {where}"
+
 
 class Candidate(ContractModel):
     """One competing value for a `conflict`, with its own source."""
@@ -277,9 +313,25 @@ class FieldValue(ContractModel):
 
     def rejection_issue(self) -> str | None:
         """Reason codes (never text) of the findings dropped for this value."""
-        if not self.rejected_reasons:
+        dropped = [r for r in self.rejected_reasons if r is not RejectionReason.NO_BASIS_TO_LOOK_UP]
+        if not dropped:
             return None
-        return "Dropped finding(s): " + ", ".join(self.rejected_reasons)
+        return "Dropped finding(s): " + ", ".join(dropped)
+
+    def no_suggestion_note(self) -> str | None:
+        """Why a ``not_specified`` slot has no catalog suggestion; fixed wording per code."""
+        if self.status is not Status.NOT_SPECIFIED:
+            return None
+        texts = list(
+            dict.fromkeys(
+                text for r in self.rejected_reasons if (text := _NO_SUGGESTION_TEXT.get(r))
+            )
+        )
+        return "No catalog suggestion: " + "; ".join(texts) + "." if texts else None
+
+    def display_notes(self) -> str | None:
+        """``notes`` plus the no-suggestion explanation, for sheets, comments and reports."""
+        return " ".join(p for p in (self.notes, self.no_suggestion_note()) if p) or None
 
 
 # --- Tender summary --------------------------------------------------------------------------

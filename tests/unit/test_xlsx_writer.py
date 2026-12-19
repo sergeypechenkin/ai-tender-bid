@@ -243,6 +243,45 @@ def test_dropped_finding_reason_codes_fill_the_issue_column() -> None:
     )
 
 
+def test_catalog_blob_path_is_stored_but_the_sheet_shows_the_plain_file_name() -> None:
+    template, parsed = _template()
+    path = "6773156c77cf4fc9adc420cee8f2405b/product_catalog.pdf"
+    suggested = FieldValue(
+        field_id=_fid(parsed, "Orifice"),
+        line_item_key="PSV-2",
+        value="L",
+        status=Status.SUGGESTED,
+        catalog_reference=CatalogReference(document=path, page=2),
+    )
+    unexplained = FieldValue(
+        field_id=_fid(parsed, "Set pressure (barg)"),
+        line_item_key="PSV-2",
+        status=Status.NOT_SPECIFIED,
+        rejected_reasons=["no_basis_to_look_up"],  # type: ignore[list-item]
+    )
+    result = write_xlsx(template, parsed, [suggested, unexplained])
+    wb = load_workbook(io.BytesIO(result.content))
+    assert suggested.catalog_reference is not None and suggested.catalog_reference.document == path
+    ws = wb[SOURCES_SHEET]
+    header = next(r for r in range(1, 20) if ws.cell(r, 1).value == "Location")
+    cols = {ws.cell(header, c).value: c for c in range(1, 20)}
+    rows = {ws.cell(r, 1).value: r for r in range(header + 1, ws.max_row + 1)}
+    first, second = (ws.cell(r, 1).value for r in range(header + 1, header + 3))
+    ref = ws.cell(rows[first], cols["Catalog reference"]).value
+    assert ref == "product_catalog.pdf, page 2"
+    cell = wb["Quote"][str(first).split("!")[1]]
+    assert cell.comment is not None and "Catalog reference: product_catalog.pdf, page 2" in (
+        cell.comment.text
+    )
+    assert path not in cell.comment.text
+
+    notes = ws.cell(rows[second], cols["Notes"]).value
+    assert str(notes).startswith("No catalog suggestion: ")
+    assert ws.cell(rows[second], cols["Issue"]).value is None  # nothing was dropped
+    other = wb["Quote"][str(second).split("!")[1]]
+    assert other.comment is not None and "Notes: No catalog suggestion: " in other.comment.text
+
+
 def test_refused_cells_stay_completely_unchanged() -> None:
     template, parsed = _template()
     orifice = _fid(parsed, "Orifice")
