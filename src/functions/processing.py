@@ -135,6 +135,11 @@ KIND_SUMMARY_REPORT: Final = "summary_report"
 OUTPUT_KINDS: Final = (KIND_FILLED_TEMPLATE, KIND_DRAFT_ANSWERS, KIND_SUMMARY_REPORT)
 REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
+# Bump when a change to the evidence rules (extraction, role validation, answering) means stored
+# step results could differ; a retry then recomputes them instead of reusing the old ones.
+EVIDENCE_POLICY_VERSION: Final = "2"
+# Step results derived from the evidence rules; indexing depends on the files alone and is kept.
+_POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -262,6 +267,11 @@ def _template_path(package_id: str, file_id: str, name: str) -> str:
 def indexed_path(package_id: str, file_id: str) -> str:
     _check(package_id, file_id)
     return f"{WORK_PREFIX}/{package_id}/indexed/{file_id}.json"
+
+
+def policy_path(package_id: str) -> str:
+    _check(package_id)
+    return f"{WORK_PREFIX}/{package_id}/policy.json"
 
 
 def group_path(package_id: str, file_id: str, group_no: int) -> str:
@@ -529,17 +539,24 @@ async def _require_current(backend: ProcessingBackend, message: JobMessage) -> P
 def _sources(package: PreparedPackage) -> dict[str, PackageFile]:
     """Files whose content counts as source material, decided by role assignment.
 
-    A duplicate shares the extraction and index entries of its first copy. When the user marked
-    the first copy as a template but kept a duplicate as a source, the first copy's content is
-    used as that source (otherwise the only source copy would be dropped).
+    A duplicate shares the extraction and index entries of its first copy, so a source copy is
+    represented by its first copy. A file with the same bytes as a template to fill is never
+    evidence, whichever copy the user marked as the template: the form's own prompts would
+    otherwise be quoted back as its answers. Only identical bytes count; similar names or
+    distinct revisions stay usable.
     """
     by_id = {f.id: f for f in package.files}
+    templates = [f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL]
+    template_hashes = {f.sha256 for f in templates}
+    template_ids = {f.duplicate_of or f.id for f in templates}
     found: dict[str, PackageFile] = {}
     for file in package.files:
         if file.role is not FileRole.SOURCE:
             continue
         canonical = by_id.get(file.duplicate_of) if file.duplicate_of else file
         if canonical is None:
+            continue
+        if canonical.id in template_ids or {file.sha256, canonical.sha256} & template_hashes:
             continue
         if canonical.role is FileRole.SOURCE:
             found[canonical.id] = canonical
@@ -723,6 +740,32 @@ def _named(files: Sequence[PackageFile]) -> str:
 # --- activities -----------------------------------------------------------------------------
 
 
+async def _apply_evidence_policy(backend: ProcessingBackend, package_id: str, job: Job) -> None:
+    """Discard stored step results made under another evidence-policy version.
+
+    A retry reuses a package's stored results, so results from before a rule change (for example
+    a value later rejected as the wrong party's) would otherwise reach the writer unchecked.
+    Repeatable: the marker is written last, so an interrupted cleanup runs again.
+    """
+    marker = policy_path(package_id)
+    if await backend.outputs.read(marker) == EVIDENCE_POLICY_VERSION.encode():
+        return
+    store = backend.outputs
+    await store.delete_prefix(summary_path(package_id))
+    await store.delete_prefix(f"{WORK_PREFIX}/{package_id}/templates/")
+    for step in (*_POLICY_STEPS, "writing"):
+        await store.delete_prefix(step_path(package_id, step))
+        if step in job.completed_steps:
+            job.completed_steps.remove(step)
+        reset_stage(job, step)
+    await _remove_outputs(backend, package_id)
+    # The reset list is saved before the marker: once the marker is current the cleanup is not
+    # repeated, so a Job still listing these steps as done would skip work whose results are gone.
+    await backend.save_job(job)
+    await store.write(marker, EVIDENCE_POLICY_VERSION.encode())
+    log.info("processing.policy_cutover", package_id=package_id, job_id=job.job_id)
+
+
 async def start_processing(
     message: JobMessage, backend: ProcessingBackend, settings: Settings
 ) -> Plan:
@@ -741,6 +784,7 @@ async def start_processing(
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
             return Plan(stop=True)
+        await _apply_evidence_policy(backend, package.id, job)
         records = await _records(backend.outputs, package.id)
         _sync(job, records, settings, _job_issues(package, records))
         # A retry carries the earlier attempt's list; its writing is done only once written again.

@@ -43,6 +43,14 @@ from src.extraction.fields import (
     grounded_value,
     schema_keys,
 )
+from src.extraction.roles import (
+    is_contractor_party_field,
+    is_manufacturer_signature,
+    manufacturer_party_field,
+    profile_attributes_for,
+    repeats_prompt,
+    signature_decision,
+)
 from src.response.deviations import is_deviation_field, place_drafts
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -495,6 +503,11 @@ async def answer_form(
     slots = schema_keys(schema)
     keys = set(slots)
     defs = {f.field_id: f for f in schema.fields}
+    titles = {s.section_id: s.title for s in schema.sections}
+
+    def section(fd: FieldDef) -> str | None:
+        return titles.get(fd.section_id or "")
+
     existing = _index(values, defs, keys, "extracted")
     suggested = {
         k: v
@@ -511,6 +524,7 @@ async def answer_form(
         for k in slots
         if is_deviation_field(defs[k[0]])
         and not defs[k[0]].per_line_item
+        and not is_manufacturer_signature(defs[k[0]], section(defs[k[0]]))
         and _open(existing.get(k))
     ]
     if deviation_fields:
@@ -535,10 +549,28 @@ async def answer_form(
             continue
         fd = defs[key[0]]
         current = existing.get(key)
+        if is_manufacturer_signature(fd, section(fd)):
+            # Decided before drafts, summaries, the profile or suggestions can touch it: only an
+            # explicit VTA/VTC marker stands, anything else is an open Manufacturer decision.
+            if current is not None and current.status in (
+                Status.VTA,
+                Status.VTC,
+                Status.CONFLICT,
+            ):
+                resolved[key] = current
+            else:
+                resolved[key] = _with_reasons(signature_decision(key), current)
+            continue
         if not _open(current):
             assert current is not None
             marker_kept = current.status in (Status.VTA, Status.VTC)
-            if marker_kept and key in suggested and not needs_decision(fd):
+            if (
+                marker_kept
+                and key in suggested
+                and not needs_decision(fd)
+                and manufacturer_party_field(fd, section(fd)) is None
+                and not is_contractor_party_field(fd, section(fd))
+            ):
                 current = _marker_with_suggestion(current, suggested[key])
             resolved[key] = current
         elif (
@@ -577,7 +609,29 @@ async def answer_form(
             resolved[key] = _commitment_draft(fd, key, current, context, conflict, standard)
             continue
         answer: FieldValue | None = None
-        if conflict is not None:
+        reasons: list[RejectionReason] = []
+        party = profile_attributes_for(fd, section(fd))
+        if conflict is not None and party is not None:
+            # A known conflict about the Manufacturer's own details stays reported: a profile
+            # value never replaces it, and nothing is accepted on either side's behalf.
+            answer = _from_conflict(key, conflict)
+        elif party is not None:
+            # A field about the Manufacturer itself: the tender summary describes the
+            # Contractor's package, and a catalog suggestion is no statement of the
+            # Manufacturer's own details, so only the profile can answer it, and only with a
+            # matching attribute. A signature is only ever the Manufacturer's to give.
+            attribute = proposal.profile_attribute if proposal else None
+            if selected is not None or (attribute in PROFILE_ATTRIBUTES and attribute not in party):
+                reasons.append(RejectionReason.WRONG_PARTY)
+                rejected += 1
+            answer = (
+                _from_profile(profile, fd, key, attribute)
+                if attribute in party and proposal
+                else None
+            )
+            if answer is None and is_manufacturer_signature(fd, section(fd)):
+                answer = signature_decision(key)
+        elif conflict is not None:
             answer = _from_conflict(key, conflict)  # a reported conflict is never hidden
         elif selected is not None:
             # A rejected package value is never replaced by a suggestion or profile value.
@@ -585,23 +639,44 @@ async def answer_form(
             rejected += answer is None
         else:
             # Static Manufacturer profile data beats a catalog suggestion; a [TBD] profile value
-            # is no value, so the suggestion (or else the [TBD] decision) stands.
+            # is no value, so the suggestion (or else the [TBD] decision) stands. A field about
+            # the Contractor's own details gets neither: profile and catalog describe the
+            # Manufacturer, so a proposal pointing at them is the wrong party.
+            contractor = is_contractor_party_field(fd, section(fd))
+            if contractor and proposal and proposal.profile_attribute in PROFILE_ATTRIBUTES:
+                reasons.append(RejectionReason.WRONG_PARTY)
+                rejected += 1
             from_profile = (
-                _from_profile(profile, fd, key, proposal.profile_attribute) if proposal else None
+                _from_profile(profile, fd, key, proposal.profile_attribute)
+                if proposal and not contractor
+                else None
             )
             if from_profile is not None and from_profile.status is Status.PROFILE:
                 answer = from_profile
             else:
-                answer = suggested.get(key) or from_profile
+                answer = (None if contractor else suggested.get(key)) or from_profile
+        if (
+            answer is not None
+            and answer.status in (Status.EXTRACTED, Status.PROFILE)
+            and repeats_prompt(fd, answer.value)
+        ):
+            answer = None  # the field's own prompt is not an answer
+            reasons.append(RejectionReason.PROMPT_AS_ANSWER)
+            rejected += 1
         answer = answer or _not_specified(key, current.notes if current else None)
+        if reasons:
+            answer = answer.model_copy(
+                update={"rejected_reasons": [*answer.rejected_reasons, *reasons]}
+            )
         resolved[key] = _with_reasons(answer, current)
 
     if rejected:
         result.issues.append(
             AnswerIssue(
                 "proposal_rejected",
-                f"{rejected} model proposal(s) could not be verified against their source "
-                "and were not used.",
+                f"{rejected} model proposal(s) were not used: they could not be verified against "
+                "their source, repeated the form's own prompt, or were not about the party the "
+                "field asks for.",
             )
         )
     result.values = [resolved[key] for key in slots]
