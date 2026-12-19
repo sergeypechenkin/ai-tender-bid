@@ -203,6 +203,16 @@ class AnswerArtifact(StepUsage):
     notes: list[str] = Field(default_factory=list)  # fixed, content-free remarks for the report
 
 
+class CoverageArtifact(BaseModel):
+    """Counts only: the writer outcome behind a saved form, for the report to read back."""
+
+    required: int = Field(ge=0)
+    extracted: int = Field(ge=0)
+    suggested: int = Field(ge=0)
+    profile: int = Field(ge=0)
+    skipped: int = Field(ge=0)
+
+
 class ProcessingStore(IndexOutputs, Protocol):
     async def write(self, path: str, data: bytes) -> None: ...
 
@@ -274,6 +284,10 @@ def suggestions_path(package_id: str, file_id: str) -> str:
 
 def answers_path(package_id: str, file_id: str) -> str:
     return _template_path(package_id, file_id, "answers.json")
+
+
+def coverage_path(package_id: str, file_id: str) -> str:
+    return _template_path(package_id, file_id, "coverage.json")
 
 
 def template_kind(file: PackageFile) -> Literal["xlsx", "docx"] | None:
@@ -983,9 +997,21 @@ async def write_template(
         package = await _require_current(backend, message)
         template = await _load_template(backend, package, file_id)
         answers = await _require(backend.outputs, answers_path(package.id, file_id), AnswerArtifact)
-        content, _ = _fill_template(template, answers.values)
+        content, coverage = _fill_template(template, answers.values)
         kind, name = output_names(package.files)[file_id]
         await backend.outputs.write(output_path(package.id, kind, name), content)
+        # The report reads the outcome of this very write; a retry rewrites identical counts.
+        await _write(
+            backend.outputs,
+            coverage_path(package.id, file_id),
+            CoverageArtifact(
+                required=coverage.required,
+                extracted=coverage.extracted,
+                suggested=coverage.suggested,
+                profile=coverage.profile,
+                skipped=coverage.skipped,
+            ),
+        )
         await record_unit(backend, message, "writing", file_id, step="writing")
         return StepUsage(seconds=time.monotonic() - started)
 
@@ -1020,8 +1046,10 @@ async def write_report(
                 v.model_copy(update={"field_id": f"t{number}:{v.field_id}"}) for v in answers.values
             )
             notes.extend(answers.notes)
-            _, template_coverage = _fill_template(template, answers.values)
-            coverage.append((names[file.id][1], template_coverage))
+            saved = await _require(
+                backend.outputs, coverage_path(package.id, file.id), CoverageArtifact
+            )
+            coverage.append((names[file.id][1], TemplateCoverage(**saved.model_dump())))
         content = summary_report_bytes(
             summary.summary, values, labels, drafts=summary.drafts, notes=notes, coverage=coverage
         )

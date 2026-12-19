@@ -31,6 +31,7 @@ from src.functions.processing import (
     AnswerArtifact,
     SummaryArtifact,
     answers_path,
+    coverage_path,
     group_path,
     output_names,
     step_path,
@@ -692,6 +693,32 @@ async def test_every_activity_is_safe_to_replay(
     # Every stored result has a deterministic path, so replays overwrite rather than add.
     paths = set(world.outputs.blobs)
     assert summary_path(PACKAGE_ID) in paths and group_path(PACKAGE_ID, template, 0) in paths
+
+
+async def test_report_reads_the_coverage_stored_by_the_template_write(
+    world_run: Callable[..., Any], functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    run = await world_run(world)
+    assert run.calls.index("write_template_activity") < run.calls.index("write_report_activity")
+    path = coverage_path(PACKAGE_ID, world.template_ids()[0])
+    assert set(json.loads(world.outputs.blobs[path])) == {
+        "required",
+        "extracted",
+        "suggested",
+        "profile",
+        "skipped",
+    }
+    world.outputs.blobs[path] = json.dumps(
+        {"required": 8, "extracted": 2, "suggested": 0, "profile": 0, "skipped": 1}
+    ).encode()
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["write_report_activity"]({"package_id": PACKAGE_ID, "job_id": JOB_ID})
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    row = [c.text for c in report.tables[0].rows[1].cells]
+    assert row[1:3] == ["8", "2"] and row[6] == "25.0%"
 
 
 async def test_a_retry_attempt_skips_recorded_steps_and_never_double_counts(
