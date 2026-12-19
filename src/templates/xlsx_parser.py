@@ -367,6 +367,7 @@ class _SheetParser:
         self.validations = self._validations()
         self.section: tuple[str, str] | None = None
         self.implicit_count = 0
+        self.last_header: _Signature | None = None  # header of the grid emitted last
 
     # cell access
     def val(self, r: int, c: int) -> object | None:
@@ -461,6 +462,7 @@ class _SheetParser:
                 continue
             table = self._table(r, cols)
             if table:
+                self.last_header = self._signature(table.header_row)
                 self._emit_table(table)
                 r = table.rows[-1] + 1
                 continue
@@ -489,6 +491,10 @@ class _SheetParser:
     def _grid_header(self, r: int, cols: list[int]) -> bool:
         if len(cols) < 2 or r >= self.max_row:
             return False
+        if self.last_header is not None and self._same_header(self._signature(r), self.last_header):
+            # a recognised repeat of the previous grid's header stays a header even when its
+            # first data rows are prefilled; later rows may still need answers
+            return self.row_has_content(r + 1, cols[0], cols[-1])
         if len(cols) == 2 and not all(self.bold(r, c) for c in cols):
             return False
         # prefilled label/value rows are not headers: the row below must offer fillable cells
@@ -541,8 +547,9 @@ class _SheetParser:
             self.b.warnings.append(
                 GridWarning(
                     _ref(self.ws.title, f"{get_column_letter(c)}{r}"),
-                    "A line directly above a repeated header could be a field row or a grid "
-                    "title; it was treated as a title and not filled.",
+                    "A line directly above a repeated header sits in or right of the field-label "
+                    "column, so it could be a field row or a grid title and the layout cannot "
+                    "say which; it was not filled.",
                 )
             )
         return True
@@ -560,11 +567,12 @@ class _SheetParser:
     def _label_col(self, t: _Table) -> tuple[int | None, str]:
         """The field-label column of a grid whose items are columns, and why none was found.
 
-        It is the column most filled with text, then the one with the most distinct entries
-        (density decides eligibility and rank first, so repeated field names stay valid).
-        Sparse section-title columns lose on density, and when item headers are
-        identifier-like only the columns left of the first of them can be labels. Equally good
-        columns are reported as ambiguous instead of picking one.
+        It is the column most filled with text; at least half the rows must have text. Repeated
+        field names are fine, so entries are not required to be distinct. Sparse section-title
+        columns lose on density, and when item headers are identifier-like only the columns left
+        of the first of them can be labels. Equally filled columns (a section column, or a
+        prefilled "existing value" column, repeated beside the labels) cannot be told apart by
+        structure, so they are reported as ambiguous instead of picking one by content.
         """
         cols = t.cols[:-1]
         first_item = next(
@@ -577,7 +585,7 @@ class _SheetParser:
         )
         if first_item:
             cols = t.cols[:first_item]
-        ranked: list[tuple[Fraction, Fraction, int]] = []
+        ranked: list[tuple[Fraction, int]] = []
         any_text = False
         for c in cols:
             texts = [x for rr in t.rows if (x := self.text(rr, c)) and not self.is_marker(rr, c)]
@@ -586,10 +594,10 @@ class _SheetParser:
             any_text = True
             density = Fraction(len(texts), len(t.rows))
             if density >= Fraction(1, 2):  # eligibility: mostly filled with text
-                ranked.append((density, Fraction(len({x.lower() for x in texts}), len(texts)), c))
+                ranked.append((density, c))
         if ranked:
-            top = max((density, distinct) for density, distinct, _ in ranked)
-            best = [c for density, distinct, c in ranked if (density, distinct) == top]
+            top = max(density for density, _ in ranked)
+            best = [c for density, c in ranked if density == top]
             if len(best) > 1:
                 return None, "several equally likely field-label columns"
             return best[0], ""

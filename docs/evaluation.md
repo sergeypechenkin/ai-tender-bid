@@ -55,7 +55,7 @@ fix: the source may name an item by a tag the form cannot express (`PSV-301` aga
 the value stays unresolved rather than guessed; and every per-line-item field is requested for the
 items of every grid, so with two grids half of the requested pairs have no slot (30 requested, 15
 slots here) and their answers are reported as unplaced. A grid with blank response cells for which
-no field-label column can be inferred (none, or several equally likely) is reported (job issue
+no field-label column can be inferred (none, or several equally likely, such as a repeated label column beside a prefilled "existing value" column) is reported (job issue
 `template_grid_without_slots` and a row on the `Sources & Issues` sheet) instead of being skipped
 silently. So is a lone unboxed line directly above a repeated header that sits in or right of the
 field-label column: it could be a grid title or the previous grid's last field, the layout cannot

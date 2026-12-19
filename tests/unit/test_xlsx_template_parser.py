@@ -449,7 +449,8 @@ def test_title_left_of_the_label_column_is_not_ambiguous() -> None:
         for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2"], 1):
             ws.cell(top + 1, col, head)
         for r in (top + 2, top + 3):
-            ws.cell(r, 1, "Process")
+            if r == top + 2:
+                ws.cell(r, 1, "Process")  # a section title on the first row of its group
             ws.cell(r, 2, f"Field {r}")
             for col in (3, 4):
                 ws.cell(r, col).border = BOX
@@ -482,6 +483,51 @@ def test_repeated_field_names_keep_their_valid_targets() -> None:
     assert [f.label for f in parsed.schema.fields] == ["Pressure"] * 3
     assert len({f.field_id for f in parsed.schema.fields}) == 3
     assert _cells(parsed, "Pressure") == ["B2", "B3", "B4", "C2", "C3", "C4"]
+    assert not parsed.warnings
+
+
+def test_prefilled_existing_value_column_is_not_promoted_to_labels() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Parameter", "Existing value", "Required value"], 1):
+        ws.cell(1, col, head)
+    for r, existing in ((2, "Steel"), (3, "Iron"), (4, "Bronze")):
+        ws.cell(r, 1, "Material")
+        ws.cell(r, 2, existing)
+        ws.cell(r, 3).border = BOX
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-r")
+    assert not {f.label for f in parsed.schema.fields} & {"Steel", "Iron", "Bronze"}
+    assert parsed.slots == {} or all(
+        c[0] == "C" for slots in parsed.slots.values() for c in slots.values()
+    )
+    assert [w.location for w in parsed.warnings] == ["Sheet!A1:C1"]
+    assert "equally likely" in parsed.warnings[0].message
+
+
+def test_repeated_header_with_a_prefilled_first_row_keeps_the_grids_item_keys() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2"], ["Pressure", "Flow"])
+    for col, head in enumerate(["Parameter", "Item 1", "Item 2"], 1):
+        ws.cell(4, col, head)
+    ws["A5"], ws["B5"], ws["C5"] = "Material", "Steel", "Iron"
+    ws["A6"] = "Length"
+    ws["B6"].border = BOX
+    ws["C6"].border = BOX
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-s")
+    assert _cells(parsed, "Length") == ["B6", "C6"]
+    assert "Material" not in [f.label for f in parsed.schema.fields]
+    assert [s.label for s in parsed.skipped] == ["Material"]
+    assert {i.key for i in parsed.schema.line_items} == {
+        "Sheet!A1:C1:Item 1",
+        "Sheet!A1:C1:Item 2",
+        "Sheet!A4:C4:Item 1",
+        "Sheet!A4:C4:Item 2",
+    }
+    length = next(f for f in parsed.schema.fields if f.label == "Length")
+    assert set(parsed.slots[length.field_id]) == {"Sheet!A4:C4:Item 1", "Sheet!A4:C4:Item 2"}
     assert not parsed.warnings
 
 
