@@ -26,7 +26,7 @@ from src.extraction.fields import (
 from src.response.answers import Proposal, Proposals, answer_form
 from src.shared.profile import parse_profile
 from src.shared.schemas import FieldValue, PackageFile, Status, TenderSummary
-from src.suggestions.suggest import SuggestionOutcome, suggest_fields
+from src.suggestions.suggest import SuggestionOutcome, record_rejections, suggest_fields
 from tests.accuracy import score
 from tests.eval.checks import (
     LogCapture,
@@ -238,7 +238,7 @@ async def run_package(name: str, form_model: Any = None) -> PackageRun:
     }
     answers = await answer_form(
         schema=package.schema,
-        values=extraction.values,
+        values=record_rejections(extraction.values, suggestions.reasons),
         summary=_summary(package),
         drafts=[],
         profile=PROFILE,

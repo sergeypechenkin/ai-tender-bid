@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import re
@@ -29,6 +30,7 @@ from src.shared.schemas import (
     FieldSchema,
     FieldValue,
     LineItem,
+    RejectionReason,
     Status,
 )
 from src.suggestions.catalog import build_documents, chunk_blocks, chunk_prefix
@@ -37,6 +39,7 @@ from src.suggestions.suggest import (
     PROMPT_PATH,
     AzureCatalogRetriever,
     CatalogChunk,
+    Decision,
     Identifier,
     Suggestion,
     SuggestionOutcome,
@@ -680,7 +683,7 @@ KEY = ("outlet_size", None)
 
 def verdict(
     field_def: FieldDef, findings: list[Suggestion], chunks: dict[str, CatalogChunk]
-) -> tuple[FieldValue | None, int, bool]:
+) -> Decision:
     return decide(field_def, (field_def.field_id, None), findings, chunks)
 
 
@@ -702,8 +705,8 @@ def sug(
 
 def test_a_verified_suggestion_cites_the_chunk_it_came_from() -> None:
     chunks = chunks_for("Intro.", "Orifice L: inlet 4 inch, outlet 6 inch.", page=7)
-    value, rejected, ambiguous = verdict(FIELD, [sug("6", "outlet 6 inch", ref="C2")], chunks)
-    assert value is not None and (rejected, ambiguous) == (0, False)
+    value, reasons, ambiguous = verdict(FIELD, [sug("6", "outlet 6 inch", ref="C2")], chunks)
+    assert value is not None and (reasons, ambiguous) == ([], False)
     assert value.status is Status.SUGGESTED and (value.value, value.unit) == ("6", "inch")
     assert value.catalog_reference is not None
     assert (value.catalog_reference.document, value.catalog_reference.page) == (
@@ -713,21 +716,23 @@ def test_a_verified_suggestion_cites_the_chunk_it_came_from() -> None:
 
 
 @pytest.mark.parametrize(
-    "finding",
+    ("finding", "code"),
     [
-        sug("6", "outlet 6 inch", ref="C9"),  # cites no excerpt
-        sug("6", "outlet 6 inch", ref="C2"),  # quote is in another excerpt
-        sug("6", "outlet six inch"),  # quote not in the excerpt
-        sug("8", "outlet 6 inch"),  # value not in its quote
-        sug("6", "outlet 6 inch", unit="mm"),  # unit differs from the quote
-        sug("6", "6"),  # quote too short to be evidence
-        sug("outlet", "outlet 6 inch"),  # a number field needs a number
+        (sug("6", "outlet 6 inch", ref="C9"), "source_unknown"),  # cites no excerpt
+        (sug("6", "outlet 6 inch", ref="C2"), "quote_not_in_catalog"),  # in another excerpt
+        (sug("6", "outlet six inch"), "quote_not_in_catalog"),  # quote not in the excerpt
+        (sug("8", "outlet 6 inch"), "value_not_in_quote"),  # value not in its quote
+        (sug("6", "outlet 6 inch", unit="mm"), "unit_mismatch"),  # unit differs from the quote
+        (sug("6", "6"), "quote_not_in_catalog"),  # quote too short to be evidence
+        (sug("outlet", "outlet 6 inch"), "type_mismatch"),  # a number field needs a number
     ],
 )
-def test_unverified_suggestions_are_dropped(finding: Suggestion) -> None:
+def test_unverified_suggestions_are_dropped_with_a_reason_code(
+    finding: Suggestion, code: str
+) -> None:
     chunks = chunks_for("Orifice L: inlet 4 inch, outlet 6 inch.", "Unrelated text.")
-    value, rejected, _ = verdict(FIELD, [finding], chunks)
-    assert value is None and rejected == 1
+    value, reasons, _ = verdict(FIELD, [finding], chunks)
+    assert value is None and [r.value for r in reasons] == [code]
 
 
 def test_text_values_must_be_stated_in_their_quote() -> None:
@@ -736,10 +741,10 @@ def test_text_values_must_be_stated_in_their_quote() -> None:
         TEXT_FIELD, [sug("A351 CF8M", "Optional body material: A351 CF8M.", None)], chunks
     )
     assert good is not None and good.value == "A351 CF8M"
-    bad, rejected, _ = verdict(
+    bad, reasons, _ = verdict(
         TEXT_FIELD, [sug("A105", "Optional body material: A351 CF8M.", None)], chunks
     )
-    assert bad is None and rejected == 1
+    assert bad is None and reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
 
 
 def test_a_passage_without_a_page_or_locator_cannot_be_cited() -> None:
@@ -787,12 +792,13 @@ async def test_hits_without_document_or_location_are_not_sent_to_the_model() -> 
 
 def test_catalog_passages_that_disagree_give_no_suggestion() -> None:
     chunks = chunks_for("Orifice L: outlet 6 inch.", "Orifice L: outlet 8 inch.")
-    value, rejected, ambiguous = verdict(
+    value, reasons, ambiguous = verdict(
         FIELD,
         [sug("6", "outlet 6 inch", ref="C1"), sug("8", "outlet 8 inch", ref="C2")],
         chunks,
     )
-    assert value is None and rejected == 0 and ambiguous is True
+    assert value is None and ambiguous is True
+    assert reasons == [RejectionReason.CATALOG_CONFLICT] * 2
 
 
 def test_the_same_value_in_two_places_is_one_suggestion() -> None:
@@ -1093,3 +1099,389 @@ def test_apply_keeps_earlier_notes_and_is_idempotent() -> None:
     assert applied.status is Status.SUGGESTED and "1 finding dropped." in (applied.notes or "")
     once = apply_suggestions([FieldValue(field_id="outlet_size", status=Status.VTA)], offered)
     assert apply_suggestions(once, offered) == once
+
+
+# --------------------------------------------------------------------------------------
+# SUG-05: realistic layout shapes of the catalog text, and a reason for every dropped finding
+# --------------------------------------------------------------------------------------
+
+_PAGE = [
+    ln for ln in PdfReader(CATALOG / "product_catalog.pdf").pages[0].extract_text().split("\n")
+]
+HEADING, ENTRY_J, ENTRY_L, BODY_LINE = [ln for ln in _PAGE if ln.strip()]
+TABLE_HEAD = (
+    "| Orifice | Inlet (inch) | Outlet (inch) | Maximum set pressure (barg) |\n"
+    "| --- | --- | --- | --- |"
+)
+ROW_J_TABLE = "| J | 3 | 4 | 40 |"
+ROW_L_TABLE = "| L | 4 | 6 | 40 |"
+LINES = [HEADING, ENTRY_J, ENTRY_L, BODY_LINE]
+# What Document Intelligence layout can make of the fixture page: each shape is (text, quote of
+# the orifice L entry, quote of the orifice J entry).
+LAYOUTS: dict[str, tuple[str, str, str]] = {
+    "every_line_its_own_paragraph": ("\n\n".join(LINES), OUTLET_L, ENTRY_J[:-1]),
+    "lines_merged_in_one_paragraph": ("\n".join(LINES), OUTLET_L, ENTRY_J[:-1]),
+    "one_run_with_sentence_ends": (" ".join(LINES), OUTLET_L, ENTRY_J[:-1]),
+    "one_run_without_sentence_ends": (
+        " ".join(ln.rstrip(".") for ln in LINES),
+        OUTLET_L,
+        ENTRY_J[:-1],
+    ),
+    "markdown_table": (f"{TABLE_HEAD}\n{ROW_J_TABLE}\n{ROW_L_TABLE}", ROW_L_TABLE, ROW_J_TABLE),
+    "heading_line_before_the_first_entry": (
+        f"# {HEADING}\n{ENTRY_L}\n{ENTRY_J}\n{BODY_LINE}",
+        OUTLET_L,
+        ENTRY_J[:-1],
+    ),
+    "heading_paragraph_before_the_first_entry": (
+        f"# {HEADING}\n\n{ENTRY_L}\n\n{ENTRY_J}",
+        OUTLET_L,
+        ENTRY_J[:-1],
+    ),
+}
+
+
+def layout_catalog(text: str) -> OverlapCatalog:
+    chunks = chunk_blocks([Block(text, "layout", page=1)])
+    return OverlapCatalog(build_documents(PDF, PDF, chunk_prefix(PDF, "emb"), chunks, True))
+
+
+@pytest.mark.parametrize("shape", list(LAYOUTS))
+async def test_c19_is_suggested_and_d19_is_not_for_every_layout_shape(shape: str) -> None:
+    text, quote_l, quote_j = LAYOUTS[shape]
+    model = ScriptedModel(
+        {
+            ("outlet_size", "PSV-102"): [("6", "inch", quote_l)],
+            ("outlet_size", "PSV-103"): [("4", "inch", quote_j)],  # a secondary-attribute match
+        }
+    )
+    outcome = await run(model, package_a_values(), layout_catalog(text))
+
+    suggested = by_key(outcome.suggestions)
+    assert set(suggested) == {("outlet_size", "PSV-102")}
+    c19 = suggested[("outlet_size", "PSV-102")]
+    assert (c19.value, c19.unit) == ("6", "inch")
+    assert c19.catalog_reference is not None and c19.catalog_reference.page == 1
+    assert ("outlet_size", "PSV-102") not in outcome.reasons
+    assert outcome.reasons[("outlet_size", "PSV-103")]  # D19 is explained
+    merged = by_key(apply_suggestions(package_a_values(), outcome.suggestions))
+    assert merged[("outlet_size", "PSV-103")].status is Status.NOT_SPECIFIED
+
+
+@pytest.mark.parametrize("shape", [s for s in LAYOUTS if s != "markdown_table"])
+def test_no_layout_shape_credits_another_entrys_value_to_the_item(shape: str) -> None:
+    """PSV-101's orifice is J: orifice L's "outlet 6 inch" is not its value in any layout."""
+    chunks = chunks_for(LAYOUTS[shape][0])
+    known_j: list[dict[str, str | None]] = [
+        {
+            "field_id": "orifice",
+            "label": "Orifice",
+            "value": "J",
+            "unit": None,
+            "kind": "designation",
+        }
+    ]
+    wrong = sug("6", "outlet 6 inch", by=[("orifice", "J")])
+    value, reasons, _ = decide(OUTLET, ("outlet_size", "PSV-101"), [wrong], chunks, known_j)
+    assert value is None and reasons == [RejectionReason.DESIGNATION_NOT_BOUND]
+    right = sug("4", "outlet 4 inch", by=[("orifice", "J")])
+    value, _, _ = decide(OUTLET, ("outlet_size", "PSV-101"), [right], chunks, known_j)
+    assert value is not None and value.value == "4"
+
+
+def test_a_table_row_is_never_credited_to_another_rows_orifice() -> None:
+    chunks = chunks_for(f"{TABLE_HEAD}\n{ROW_J_TABLE}\n{ROW_L_TABLE}")
+    claim_j = sug("6", ROW_L_TABLE, by=[("orifice", "J")])
+    value, reasons, _ = decide(OUTLET, ("outlet_size", "PSV-101"), [claim_j], chunks, KNOWN_J)
+    assert value is None and reasons == [RejectionReason.DESIGNATION_NOT_BOUND]
+    claim_l = sug("6", ROW_L_TABLE, by=[("orifice", "L")])
+    value, _, _ = decide(OUTLET, ("outlet_size", "PSV-102"), [claim_l], chunks, KNOWN_102)
+    assert value is not None and (value.value, value.unit) == ("6", "inch")
+
+
+KNOWN_J: list[dict[str, str | None]] = [
+    {"field_id": "orifice", "label": "Orifice", "value": "J", "unit": None, "kind": "designation"}
+]
+
+
+def test_the_designation_must_introduce_its_own_entry_in_a_run_of_entries() -> None:
+    run_of_entries = (
+        "Orifice L: inlet 4 inch, outlet 6 inch; orifice J: inlet 3 inch, outlet 4 inch."
+    )
+    chunks = chunks_for(run_of_entries)
+    cases = [
+        ("6", "outlet 6 inch", "L", True),
+        ("4", "outlet 4 inch", "J", True),
+        ("4", "outlet 4 inch", "L", False),  # J's value is not L's
+        ("6", "outlet 6 inch", "J", False),
+    ]
+    for value, quote, orifice, accepted in cases:
+        known: list[dict[str, str | None]] = [
+            {
+                "field_id": "orifice",
+                "label": "Orifice",
+                "value": orifice,
+                "unit": None,
+                "kind": "designation",
+            }
+        ]
+        finding = sug(value, quote, by=[("orifice", orifice)])
+        got, _, _ = decide(OUTLET, ("outlet_size", "A"), [finding], chunks, known)
+        assert (got is not None) is accepted, (value, orifice)
+    # The designation behind the value, not in front of it, introduces no entry: refused.
+    behind = chunks_for("Outlet 6 inch for orifice L; outlet 4 inch for orifice J.")
+    for value, orifice in (("6", "L"), ("4", "L"), ("4", "J")):
+        known = [{**KNOWN_J[0], "value": orifice}]
+        quote = "Outlet 6 inch" if value == "6" else "outlet 4 inch"
+        finding = sug(value, quote, by=[("orifice", orifice)])
+        got, reasons, _ = decide(OUTLET, ("outlet_size", "A"), [finding], behind, known)
+        assert got is None and reasons == [RejectionReason.DESIGNATION_NOT_BOUND]
+
+
+def test_an_unpunctuated_run_naming_an_open_designation_stays_rejected() -> None:
+    """The protection is kept: an entry that cannot be delimited and names an open designation."""
+    run_text = " ".join(ln.rstrip(".") for ln in LINES)
+    body = FieldDef(field_id="body_material", label="Body material", location="x")
+    finding = sug("6", "outlet 6 inch", by=[("orifice", "L")])
+    value, reasons, _ = decide(
+        OUTLET, ("outlet_size", "PSV-102"), [finding], chunks_for(run_text), KNOWN_102, [body]
+    )
+    assert value is None and reasons == [RejectionReason.ENTRY_NAMES_OPEN_DESIGNATION]
+    value, _, _ = decide(
+        OUTLET, ("outlet_size", "PSV-102"), [finding], chunks_for(run_text), KNOWN_102
+    )
+    assert value is not None  # the same run is fine while nothing is open
+
+
+@pytest.mark.parametrize(
+    ("finding", "passage", "known", "open_fields", "code"),
+    [
+        (sug("6", "outlet 6 inch"), ROW_L, KNOWN_102, [], "no_identifying_claim"),
+        (
+            sug(
+                "6", "outlet 6 inch, maximum set pressure 40 barg. Orifice J", by=[("orifice", "L")]
+            ),
+            f"{ROW_L} {ROW_J}",
+            KNOWN_102,
+            [],
+            "quote_spans_entries",
+        ),
+        (
+            sug("6", "outlet 6 inch", by=[("orifice", "L")]),
+            "Orifice L: outlet 6 inch, body material A216 WCB.",
+            KNOWN_102,
+            [BODY],
+            "entry_names_open_designation",
+        ),
+        (
+            sug("6", "outlet 6 inch", by=[("orifice", "J")]),
+            ROW_L,
+            KNOWN_102,
+            [],
+            "designation_not_established",
+        ),
+        (
+            sug("6", "outlet 6 inch", by=[("series", "SV-100")]),
+            ROW_L,
+            KNOWN_102,
+            [],
+            "designation_not_established",
+        ),
+        (
+            sug("4", "outlet 4 inch", by=[("orifice", "L")]),
+            "Model L, Orifice J: outlet 4 inch, maximum set pressure 40 barg.",
+            KNOWN_102,
+            [],
+            "designation_not_bound",
+        ),
+    ],
+)
+def test_every_entry_rejection_has_its_own_reason_code(
+    finding: Suggestion,
+    passage: str,
+    known: list[dict[str, str | None]],
+    open_fields: list[FieldDef],
+    code: str,
+) -> None:
+    value, reasons, _ = decide(
+        OUTLET, ("outlet_size", "PSV-102"), [finding], chunks_for(passage), known, open_fields
+    )
+    assert value is None and [r.value for r in reasons] == [code]
+
+
+def test_a_quantity_claimed_beside_a_designation_neither_selects_nor_spoils() -> None:
+    chunks = chunks_for(ROW_L)
+    both = sug("6", "outlet 6 inch", by=[("orifice", "L"), ("inlet_size", "4")])
+    value, _, _ = decide(OUTLET, ("outlet_size", "PSV-102"), [both], chunks, KNOWN_102)
+    assert value is not None and value.value == "6"
+    only = sug("6", "outlet 6 inch", by=[("inlet_size", "4")])
+    value, reasons, _ = decide(OUTLET, ("outlet_size", "PSV-102"), [only], chunks, KNOWN_102)
+    assert value is None and reasons == [RejectionReason.NO_IDENTIFYING_CLAIM]
+    wrong = sug("6", "outlet 6 inch", by=[("orifice", "L"), ("fluid", "steam")])
+    value, reasons, _ = decide(OUTLET, ("outlet_size", "PSV-102"), [wrong], chunks, KNOWN_102)
+    assert value is None and reasons == [RejectionReason.DESIGNATION_NOT_ESTABLISHED]
+
+
+def test_a_table_unit_comes_only_from_the_header_of_the_fields_own_column() -> None:
+    table = f"{TABLE_HEAD}\n{ROW_L_TABLE}"
+    key = ("outlet_size", "PSV-102")
+
+    def verdict_for(value: str, quote: str, text: str) -> Decision:
+        finding = sug(value, quote, by=[("orifice", "L")])
+        return decide(OUTLET, key, [finding], chunks_for(text), KNOWN_102)
+
+    assert verdict_for("6", ROW_L_TABLE, table).value is not None
+    inlet = verdict_for("4", ROW_L_TABLE, table)  # the Inlet (inch) column is not the outlet
+    assert inlet.value is None and inlet.reasons == [RejectionReason.UNIT_MISMATCH]
+    pressure = verdict_for("40", ROW_L_TABLE, table)  # barg, not inch
+    assert pressure.value is None
+    in_mm = table.replace("Outlet (inch)", "Outlet (mm)")
+    assert verdict_for("6", ROW_L_TABLE, in_mm).value is None  # header gives another unit
+    vague = table.replace("Outlet (inch)", "Size (inch)")
+    assert verdict_for("6", ROW_L_TABLE, vague).value is None  # not named for the field
+    assert verdict_for("6", "L 4 6", table).value is None  # a part of a row has no column
+
+
+def test_the_fields_own_column_is_checked_even_when_cells_carry_their_unit() -> None:
+    table = "| Orifice | Inlet | Outlet |\n| --- | --- | --- |\n| L | 4 inch | 6 inch |"
+    row = "| L | 4 inch | 6 inch |"
+    key = ("outlet_size", "PSV-102")
+    outlet = decide(
+        OUTLET, key, [sug("6", row, by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert outlet.value is not None and outlet.value.value == "6"
+    inlet = decide(
+        OUTLET, key, [sug("4", row, by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert inlet.value is None and inlet.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    cell = decide(
+        OUTLET, key, [sug("4", "4 inch", by=[("orifice", "L")])], chunks_for(table), KNOWN_102
+    )
+    assert cell.value is None  # the quoted cell is under Inlet, not Outlet
+
+
+def test_a_quoted_cell_must_be_the_target_columns_cell_and_any_number_is_column_checked() -> None:
+    table = "| Orifice | Inlet | Outlet |\n| --- | --- | --- |\n| L | 4 inch | 6 inch |"
+    key = ("outlet_size", "PSV-102")
+    claim = [("orifice", "L")]
+    wrong_cell = sug("6", "4 inch", by=claim)  # the value is not in the quote
+    got = decide(OUTLET, key, [wrong_cell], chunks_for(table), KNOWN_102)
+    assert got.value is None and got.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    own_cell = decide(OUTLET, key, [sug("6", "6 inch", by=claim)], chunks_for(table), KNOWN_102)
+    assert own_cell.value is not None and own_cell.value.value == "6"
+    # A field inferred as text without a unit hint is column-checked as well.
+    plain = FieldDef(field_id="outlet_size", label="Outlet size", location="x")
+    row = "| L | 4 inch | 6 inch |"
+    inlet = decide(plain, key, [sug("4", row, None, by=claim)], chunks_for(table), KNOWN_102)
+    assert inlet.value is None and inlet.reasons == [RejectionReason.VALUE_NOT_IN_QUOTE]
+    outlet = decide(plain, key, [sug("6", row, None, by=claim)], chunks_for(table), KNOWN_102)
+    assert outlet.value is not None and outlet.value.value == "6"
+
+
+def test_an_escaped_pipe_is_text_not_a_column_separator() -> None:
+    table = (
+        "| Orifice | Rating | Inlet (inch) | Outlet (inch) |\n| --- | --- | --- | --- |\n"
+        "| L | X\\|option | 4 | 6 |"
+    )
+    row = "| L | X\\|option | 4 | 6 |"
+    key = ("outlet_size", "PSV-102")
+    claim = [("orifice", "L")]
+    outlet = decide(OUTLET, key, [sug("6", row, by=claim)], chunks_for(table), KNOWN_102)
+    assert outlet.value is not None and outlet.value.value == "6"
+    inlet = decide(OUTLET, key, [sug("4", row, by=claim)], chunks_for(table), KNOWN_102)
+    assert inlet.value is None
+
+
+def test_a_header_unit_must_be_the_complete_annotation() -> None:
+    key = ("outlet_size", "PSV-102")
+    for unit in ("mm^2", "mm/s"):
+        table = f"| Orifice | Outlet ({unit}) |\n| --- | --- |\n| L | 6 |"
+        finding = sug("6", "| L | 6 |", "mm", by=[("orifice", "L")])
+        got = decide(OUTLET, key, [finding], chunks_for(table), KNOWN_102)
+        assert got.value is None, unit
+    table = "| Orifice | Outlet (mm) |\n| --- | --- |\n| L | 6 |"
+    finding = sug("6", "| L | 6 |", "mm", by=[("orifice", "L")])
+    assert decide(OUTLET, key, [finding], chunks_for(table), KNOWN_102).value is not None
+
+
+def test_the_quote_is_matched_on_token_boundaries_inside_the_claimed_entry() -> None:
+    chunks = chunks_for("Orifice L: outlet 16 inch; orifice J: outlet 6 inch.")
+    key = ("outlet_size", "A")
+    claim_l = sug("6", "6 inch", by=[("orifice", "L")])
+    got = decide(OUTLET, key, [claim_l], chunks, KNOWN_102)
+    assert got.value is None and got.reasons == [RejectionReason.DESIGNATION_NOT_BOUND]
+    claim_j = sug("6", "6 inch", by=[("orifice", "J")])
+    assert decide(OUTLET, key, [claim_j], chunks, KNOWN_J).value is not None
+
+
+def test_a_filler_looking_identifier_before_a_colon_is_an_entry() -> None:
+    chunks = chunks_for("Type A: outlet 6 inch; type B: outlet 4 inch")
+    key = ("outlet_size", "X")
+
+    def verdict_for(type_: str, value: str, quote: str) -> FieldValue | None:
+        known: list[dict[str, str | None]] = [
+            {
+                "field_id": "type",
+                "label": "Type",
+                "value": type_,
+                "unit": None,
+                "kind": "designation",
+            }
+        ]
+        return decide(OUTLET, key, [sug(value, quote, by=[("type", type_)])], chunks, known).value
+
+    assert verdict_for("A", "6", "outlet 6 inch") is not None
+    assert verdict_for("B", "4", "outlet 4 inch") is not None
+    assert verdict_for("A", "4", "outlet 4 inch") is None  # B's value is not A's
+    assert verdict_for("B", "6", "outlet 6 inch") is None
+
+
+async def test_the_real_catalog_workbook_row_selects_the_outlet_by_its_orifice() -> None:
+    sheets = extract_xlsx((CATALOG / "product_catalog.xlsx").read_bytes())
+    docs = build_documents(XLSX, XLSX, chunk_prefix(XLSX, "emb"), chunk_blocks(sheets), True)
+    row = "| SV-100-LS | L | 4 | 6 | A351 CF8M | 40 |"
+    model = ScriptedModel({("outlet_size", "PSV-102"): [("6", "inch", row)]})
+    outcome = await run(model, package_a_values(), OverlapCatalog(docs))
+    c19 = by_key(outcome.suggestions)[("outlet_size", "PSV-102")]
+    assert (c19.value, c19.unit) == ("6", "inch")
+    assert c19.catalog_reference is not None and c19.catalog_reference.locator
+
+
+def test_the_model_is_told_in_the_prompt_and_schema_that_the_claim_is_required() -> None:
+    schema = SuggestionResult.model_json_schema()["$defs"]["Suggestion"]
+    assert "identified_by" in schema["required"]
+    assert "never empty" in schema["properties"]["identified_by"]["description"]
+    prompt = load_prompt(PROMPT_PATH).text
+    assert "`identified_by` is required and must not be empty" in prompt
+    assert "`kind`" in prompt and "`quantity`" in prompt
+
+
+async def test_reason_codes_for_dropped_suggestions_reach_the_workbook_and_the_counts() -> None:
+    from openpyxl import load_workbook
+
+    from src.templates.xlsx_parser import parse_xlsx_template
+    from src.writers.xlsx_writer import write_xlsx
+    from tests.eval.offline import run_package
+    from tests.extraction_harness import FIXTURES
+
+    package_run = await run_package("package_a_xlsx_quote")
+    counts = package_run.suggestions.rejection_counts()
+    assert counts and all(re.fullmatch(r"[a-z_]+", code) for code in counts)
+    assert sum(counts.values()) == sum(len(c) for c in package_run.suggestions.reasons.values())
+    final = by_key(package_run.final)
+    assert final[("outlet_size", "PSV-102")].status is Status.SUGGESTED
+    assert final[("outlet_size", "PSV-103")].status is Status.NOT_SPECIFIED
+    assert final[("outlet_size", "PSV-103")].rejected_reasons
+
+    template = (FIXTURES / "package_a_xlsx_quote" / "template" / "quote_template.xlsx").read_bytes()
+    parsed = parse_xlsx_template(template, "quote")
+    written = write_xlsx(template, parsed, package_run.final).content
+    sheet = load_workbook(io.BytesIO(written))["Sources & Issues"]
+    row = next(
+        r
+        for r in sheet.iter_rows(values_only=True)
+        if r and r[1] == "Outlet size (inch)" and r[2] == "PSV-103"
+    )
+    codes = [r.value for r in final[("outlet_size", "PSV-103")].rejected_reasons]
+    assert row[-1] == "Dropped finding(s): " + ", ".join(codes)
+    assert "Orifice J" not in str(row[-1]) and "inlet 3 inch" not in str(row[-1])

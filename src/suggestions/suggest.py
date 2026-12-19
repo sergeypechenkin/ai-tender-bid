@@ -30,12 +30,13 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import Any, Final, NamedTuple, Protocol
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.extraction.conflicts import Observation, detect_conflicts
 from src.extraction.fields import (
@@ -48,6 +49,7 @@ from src.extraction.fields import (
     asks_for_commitment,
     build_groups,
     grounded_value,
+    grounding_failure,
     load_prompt,
     schema_keys,
 )
@@ -56,6 +58,7 @@ from src.extraction.quotes import (
     is_number,
     names_text,
     normalise_text,
+    quantity_in_table_row,
     quote_in_text,
     record_containing,
 )
@@ -69,6 +72,7 @@ from src.shared.schemas import (
     FieldDef,
     FieldSchema,
     FieldValue,
+    RejectionReason,
     Status,
     TokenUsage,
 )
@@ -109,7 +113,13 @@ class Suggestion(BaseModel):
     unit: str | None
     source_ref: str
     quote: str
-    identified_by: list[Identifier]
+    identified_by: list[Identifier] = Field(
+        description=(
+            "Required. For a line item: the identifying known_values (kind designation) the "
+            "entry was selected by, copied from known_values; never empty. Empty only when "
+            "line_item is null."
+        )
+    )
 
 
 class SuggestionFieldResult(BaseModel):
@@ -272,17 +282,32 @@ class _Verified:
 
 def _verify(
     finding: Suggestion, field_def: FieldDef, chunks: Mapping[str, CatalogChunk]
-) -> _Verified | None:
+) -> _Verified | RejectionReason:
     chunk = chunks.get(finding.source_ref)
-    if chunk is None or not quote_in_text(finding.quote, chunk.content):
-        return None
+    if chunk is None:
+        return RejectionReason.SOURCE_UNKNOWN
+    if not quote_in_text(finding.quote, chunk.content):
+        return RejectionReason.QUOTE_NOT_IN_CATALOG
     quote = finding.quote.strip()
-    grounded = grounded_value(field_def, finding.value, finding.unit, quote)
+    plain = grounded_value(field_def, finding.value, finding.unit, quote)
+    grounded = plain
+    if is_number(finding.value.strip()):
+        # In a table row a number must be in the field's own column, whatever type the field was
+        # inferred as; a row has no unit of its own, so it may come from the header of that column.
+        number = finding.value.strip()
+        unit = (finding.unit or "").strip() or field_def.unit_hint
+        in_table = quantity_in_table_row(
+            quote, chunk.content, field_def.label, field_def.synonyms, number, unit
+        )
+        if in_table is not None:
+            grounded = (number, unit) if in_table else None
     if grounded is None:
-        return None
+        if plain is not None:
+            return RejectionReason.VALUE_NOT_IN_QUOTE  # stated, but in another column
+        return grounding_failure(field_def, finding.value, finding.unit, quote)
     value, unit = grounded
     if field_def.expected_type is ExpectedType.NUMBER and not is_number(value):
-        return None
+        return RejectionReason.TYPE_MISMATCH
     return _Verified(chunk, value, unit, quote)
 
 
@@ -306,43 +331,61 @@ def _is_designation(known: Mapping[str, str | None]) -> bool:
     )
 
 
-def _on_established_attributes(
+def _entry_rejection(
     finding: Suggestion,
     verified: _Verified,
     target: FieldDef,
     known: Sequence[Mapping[str, str | None]],
     unresolved: Sequence[FieldDef],
-) -> bool:
+) -> RejectionReason | None:
     """SUG-04: a line item's value comes only from the catalog entry its own attributes select.
 
-    The entry is the sentence or table row (with its header) that holds the quote. It must be
-    identified by at least one designation (orifice, model, series, ...) that the tender
-    established for this item: the model's claim has to equal the extracted value and be stated
-    in the entry as that very attribute (``designation_bound``: the matching table column, or not
-    following another attribute's name), as a whole identifier. An entry that names another
+    None when it does, else the reason code. The entry is the sentence or table row (with its
+    header) that holds the quote. It must be identified by at least one designation (orifice,
+    model, series, ...) that the tender established for this item: the model's claim has to equal
+    the extracted value and be stated in the entry as that very attribute (``designation_bound``:
+    the matching table column, the entry of that identifier in a run of entries, or not following
+    another attribute's name), as a whole identifier. A claim that names a quantity (inlet size)
+    is ignored: it neither selects an entry nor spoils the others. An entry that names another
     designation of the item that is still open (``vta``, ``vtc`` or ``not_specified``) is
     rejected, so no value that depends on an unresolved parameter is suggested; the open
     parameter itself (``target``) is exempt.
     """
+    designations = {k["field_id"]: k for k in known if _is_designation(k)}
+    quantities = {k["field_id"] for k in known if not _is_designation(k)}
+    claimed = [
+        i
+        for i in finding.identified_by
+        if i.field_id != target.field_id and i.field_id not in quantities
+    ]
+    if not claimed:
+        return RejectionReason.NO_IDENTIFYING_CLAIM
     entry = record_containing(verified.quote, verified.chunk.content)
+    if not entry:
+        return RejectionReason.QUOTE_SPANS_ENTRIES
     for other in unresolved:
         core = re.sub(r"\([^)]*\)", " ", other.label)
         if any(names_text(entry, name) for name in (core, *other.synonyms)):
-            return False
-    designations = {k["field_id"]: k for k in known if _is_designation(k)}
-    claimed = [i for i in finding.identified_by if i.field_id != target.field_id]
-    return bool(claimed) and all(
-        i.field_id in designations
-        and normalise_text(designations[i.field_id]["value"] or "").casefold()
-        == normalise_text(i.value).casefold()
-        and designation_bound(
-            verified.quote,
-            verified.chunk.content,
-            designations[i.field_id]["label"] or "",
-            i.value,
-        )
-        for i in claimed
-    )
+            return RejectionReason.ENTRY_NAMES_OPEN_DESIGNATION
+    for i in claimed:
+        established = designations.get(i.field_id)
+        if (
+            established is None
+            or normalise_text(established["value"] or "").casefold()
+            != normalise_text(i.value).casefold()
+        ):
+            return RejectionReason.DESIGNATION_NOT_ESTABLISHED
+    for i in claimed:
+        label = (designations[i.field_id]["label"]) or ""
+        if not designation_bound(verified.quote, verified.chunk.content, label, i.value):
+            return RejectionReason.DESIGNATION_NOT_BOUND
+    return None
+
+
+class Decision(NamedTuple):
+    value: FieldValue | None  # the suggestion, if any
+    reasons: list[RejectionReason]  # one per finding that was dropped
+    ambiguous: bool  # verified catalog passages disagree: nothing is suggested
 
 
 def decide(
@@ -352,23 +395,29 @@ def decide(
     chunks: Mapping[str, CatalogChunk],
     known: Sequence[Mapping[str, str | None]] = (),
     unresolved: Sequence[FieldDef] = (),
-) -> tuple[FieldValue | None, int, bool]:
-    """The suggestion for one field and line item (or None), rejected count, and ambiguity.
+) -> Decision:
+    """The suggestion for one field and line item (or None), a reason code per dropped finding,
+    and whether the catalog disagrees with itself.
 
     ``known`` are the item's extracted tender values and ``unresolved`` its other open fields;
-    for a line item a suggestion also needs ``_on_established_attributes``.
+    for a line item a suggestion also needs ``_entry_rejection`` to pass.
     """
     if not suggestable_field(field_def):  # also guards direct per-group calls
-        return None, len(findings), False
-    verified = [
-        v
-        for f in findings
-        if (v := _verify(f, field_def, chunks)) is not None
-        and (key[1] is None or _on_established_attributes(f, v, field_def, known, unresolved))
-    ]
-    rejected = len(findings) - len(verified)
+        return Decision(None, [RejectionReason.TYPE_MISMATCH] * len(findings), False)
+    verified: list[_Verified] = []
+    reasons: list[RejectionReason] = []
+    for f in findings:
+        checked = _verify(f, field_def, chunks)
+        if isinstance(checked, RejectionReason):
+            reasons.append(checked)
+        elif key[1] is not None and (
+            why := _entry_rejection(f, checked, field_def, known, unresolved)
+        ):
+            reasons.append(why)
+        else:
+            verified.append(checked)
     if not verified:
-        return None, rejected, False
+        return Decision(None, reasons, False)
     observations = [
         Observation(
             parameter=field_def.field_id,
@@ -383,29 +432,28 @@ def decide(
         )
         for v in verified
     ]
-    if detect_conflicts(observations):
-        return None, rejected, True  # catalog passages disagree: never pick one silently
+    if detect_conflicts(observations):  # catalog passages disagree: never pick one silently
+        conflict = [RejectionReason.CATALOG_CONFLICT] * len(verified)
+        return Decision(None, [*reasons, *conflict], True)
     first = min(
         verified, key=lambda v: (v.chunk.document, v.chunk.page or 0, v.chunk.locator or "")
     )
     notes = ["Suggested from the Manufacturer catalog; not stated in the tender package."]
     if len(verified) > 1:
         notes.append(f"Stated in {len(verified)} catalog places.")
-    return (
-        FieldValue(
-            field_id=key[0],
-            line_item_key=key[1],
-            value=first.value,
-            unit=first.unit,
-            status=Status.SUGGESTED,
-            catalog_reference=CatalogReference(
-                document=first.chunk.document, page=first.chunk.page, locator=first.chunk.locator
-            ),
-            notes=" ".join(notes),
+    value = FieldValue(
+        field_id=key[0],
+        line_item_key=key[1],
+        value=first.value,
+        unit=first.unit,
+        status=Status.SUGGESTED,
+        catalog_reference=CatalogReference(
+            document=first.chunk.document, page=first.chunk.page, locator=first.chunk.locator
         ),
-        rejected,
-        False,
+        notes=" ".join(notes),
+        rejected_reasons=reasons,
     )
+    return Decision(value, reasons, False)
 
 
 # --- eligibility ----------------------------------------------------------------------------
@@ -501,6 +549,8 @@ class SuggestionOutcome:
     ambiguous: int = 0  # catalog passages disagreed; no suggestion
     ignored_results: int = 0  # for fields that were not requested
     excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
+    # Reason code of every dropped finding per slot, whether or not the slot got a suggestion.
+    reasons: dict[FieldKey, list[RejectionReason]] = field(default_factory=dict)
     duration_seconds: float = 0.0
 
     def merge(self, other: SuggestionOutcome) -> None:
@@ -510,7 +560,14 @@ class SuggestionOutcome:
         self.ambiguous += other.ambiguous
         self.ignored_results += other.ignored_results
         self.excluded.extend(p for p in other.excluded if p not in self.excluded)
+        for key, codes in other.reasons.items():
+            self.reasons.setdefault(key, []).extend(codes)
         self.duration_seconds += other.duration_seconds
+
+    def rejection_counts(self) -> dict[str, int]:
+        """Dropped findings per reason code (counts only)."""
+        counts = Counter(r.value for codes in self.reasons.values() for r in codes)
+        return dict(sorted(counts.items()))
 
 
 async def suggest_group(
@@ -589,11 +646,14 @@ async def suggest_group(
     pool = [g for g in group.fields if not _is_quantity(g)] if unresolved is None else unresolved
     for f in group.fields:
         open_designations = [g for g in pool if g.field_id != f.field_id]
-        suggestion, rejected, ambiguous = decide(
-            f, group.key(f), findings[f.field_id], by_ref, known, open_designations
+        key = group.key(f)
+        suggestion, reasons, ambiguous = decide(
+            f, key, findings[f.field_id], by_ref, known, open_designations
         )
-        outcome.rejected_findings += rejected
+        outcome.rejected_findings += sum(r is not RejectionReason.CATALOG_CONFLICT for r in reasons)
         outcome.ambiguous += int(ambiguous)
+        if reasons:
+            outcome.reasons[key] = list(reasons)
         if suggestion is not None:
             outcome.suggestions.append(suggestion)
     outcome.duration_seconds = time.monotonic() - started
@@ -640,6 +700,23 @@ async def suggest_fields(
     produced = {(s.field_id, s.line_item_key): s for s in outcome.suggestions}
     outcome.suggestions = [produced[key] for key in schema_keys(schema) if key in produced]
     return outcome
+
+
+def record_rejections(
+    values: Sequence[FieldValue], reasons: Mapping[FieldKey, Sequence[RejectionReason]]
+) -> list[FieldValue]:
+    """``values`` with the reason code of every dropped catalog finding added to their slot.
+
+    Codes only: they show on the slot even when no suggestion was made, so a value the catalog
+    could not provide is explained next to the tender value, ``VTA``/``VTC`` marker or
+    ``not_specified`` it leaves unchanged.
+    """
+    return [
+        v.model_copy(update={"rejected_reasons": [*v.rejected_reasons, *codes]})
+        if (codes := reasons.get((v.field_id, v.line_item_key)))
+        else v
+        for v in values
+    ]
 
 
 def apply_suggestions(
