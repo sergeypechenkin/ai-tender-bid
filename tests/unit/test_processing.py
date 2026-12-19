@@ -927,6 +927,42 @@ async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
     assert not any(c in again.calls for c in ("summary_activity", "extract_group_activity"))
 
 
+async def test_a_stop_during_the_policy_cutover_cannot_keep_deleted_steps_marked_done(
+    functions: dict[str, Any], world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    blobs = world.outputs.blobs
+    blobs[policy_path(PACKAGE_ID)] = b"1"  # results saved by an earlier release
+    retry_of(world, JOB_ID, "proc-2")
+    assert "summary" in world.jobs["proc-2"].completed_steps
+
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    real = world.outputs.write
+
+    async def stop_at_marker(path: str, data: bytes, *args: Any, **kwargs: Any) -> Any:
+        if path == policy_path(PACKAGE_ID):
+            raise RuntimeError("host stopped")
+        return await real(path, data, *args, **kwargs)
+
+    world.outputs.write = stop_at_marker  # type: ignore[method-assign]
+    ids = {"package_id": PACKAGE_ID, "job_id": "proc-2"}
+    with pytest.raises(RuntimeError):
+        await functions["processing_start_activity"](ids)
+    assert summary_path(PACKAGE_ID) not in blobs
+    assert world.jobs["proc-2"].completed_steps == ["template_parsing", "indexing"]
+
+    # The same window with the marker already current: the persisted list is what matters.
+    world.outputs.write = real  # type: ignore[method-assign]
+    run = await world_run(world, "proc-2")
+    assert world.jobs["proc-2"].status is JobStatus.SUCCEEDED
+    assert world.jobs["proc-2"].completed_steps == list(STEPS)
+    assert "summary_activity" in run.calls and "extract_group_activity" in run.calls
+    assert "index_activity" not in run.calls
+
+
 async def test_a_cancel_during_template_parsing_is_honoured_before_any_other_work(
     world_run: Callable[..., Any],
 ) -> None:

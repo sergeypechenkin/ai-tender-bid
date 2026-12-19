@@ -693,6 +693,9 @@ async def _apply_evidence_policy(backend: ProcessingBackend, package_id: str, jo
             job.completed_steps.remove(step)
         reset_stage(job, step)
     await _remove_outputs(backend, package_id)
+    # The reset list is saved before the marker: once the marker is current the cleanup is not
+    # repeated, so a Job still listing these steps as done would skip work whose results are gone.
+    await backend.save_job(job)
     await store.write(marker, EVIDENCE_POLICY_VERSION.encode())
     log.info("processing.policy_cutover", package_id=package_id, job_id=job.job_id)
 
