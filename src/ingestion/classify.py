@@ -41,9 +41,13 @@ _FILENAME_NUMBER = re.compile(
     r"|\b[A-Z]{1,8}[-_ ]?\d{2,}"
     r"(?:[-_](?!REV(?:ISION)?(?:[_-]|$)|DATASHEET(?:[_-]|$))[A-Z0-9]+)*(?=[_-]|$)"
 )
+# A revision is a short code such as 0, B, B1 or C01, not a word: "Rev" must be a whole word
+# (so REVIEW, REVISION and REVIEWED are not read as "Rev IEW"), and the code is one or two
+# letters with optional digits, or digits with an optional letter, never a common word.
 _REVISION = re.compile(
-    r"(?<![A-Z0-9])(?:revision|rev\.?)[\s._-]*(?:(?:number|no\.?)[\s._-]*)?"
-    r"[:=#]?[\s._-]*(?!status\b)([A-Z0-9]{1,8})",
+    r"(?<![A-Z0-9])(?:revision|rev)(?![A-Z])\.?[\s._-]*(?:(?:number|no\.?)[\s._-]*)?"
+    r"[:=#]?[\s._-]*(?!status\b)(?!(?:OF|IN|TO|BY|AS|ON|AT|IS|OR|NO)(?![A-Z0-9]))"
+    r"([A-Z]{1,2}\d{0,3}|\d{1,3}[A-Z]?)(?![A-Z0-9])",
     re.IGNORECASE,
 )
 _REVISION_STATUS_LABEL = re.compile(

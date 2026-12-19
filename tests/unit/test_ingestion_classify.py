@@ -68,6 +68,19 @@ def test_uses_filename_for_document_number_and_revision_fallback() -> None:
     assert classified[0].doc_type == "datasheet"
 
 
+def test_words_starting_with_rev_are_not_read_as_revisions() -> None:
+    texts = {
+        "f1": "Issued for REVIEW. Revision history follows. REVISION OF this standard. Rev B1",
+        "f2": "Under REVIEWED status; REVISION; Revision of the form; Rev. C01 (approved)",
+        "f3": "Reviewed and revised. Revision history table only.",
+    }
+    files = [_file(f"f{i}", f"doc{i}.pdf", str(i)) for i in (1, 2, 3)]
+
+    by_id = {f.id: f.revision for f in classify_prepared_files(files, texts)}
+
+    assert by_id == {"f1": "B1", "f2": "C01", "f3": None}
+
+
 def test_preserves_existing_source_metadata_over_extracted_text() -> None:
     file = _file("f1", "datasheet.pdf", "a").model_copy(
         update={
