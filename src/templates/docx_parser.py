@@ -16,7 +16,13 @@ writable cell (`tableN/rowR/colC`), because separate column labels are separate 
 merged across columns stay one field (`colA:B`), and prefilled cells are never targets.
 A row that cannot be mapped without guessing (several empty cells, no distinct column labels) or
 has no writable cell is listed in `DocxFormParse.skipped` with the reason. Each row of a table is
-mapped on its own, so one unusual row never hides its neighbours.
+mapped on its own, so one unusual row never hides its neighbours. A cell merged across several
+rows is shared by all of them, so it is skipped and reported, never written for one row. A row
+whose first cell is empty or only a VTA/VTC marker is a blank row under its column labels; a
+blank row with no column labels at all is reported as skipped. In an entry list a prefilled
+identifier (item number) is kept: the entry is the run of writable cells after it. Fields of
+a single table column carry the ``cell_`` id prefix, so a price column titled "Alternative" is
+never taken for a deviation entry.
 Tables and paragraphs are counted in document order among body-level elements only.
 
 A readable form with no fillable position (static text only, or every row ambiguous) is a valid
@@ -78,6 +84,10 @@ _MERGED_REASON = (
     "merged cell spans columns with different labels, so it cannot be mapped to one response; "
     "no target guessed"
 )
+_VMERGED_REASON = "cell is merged across several rows, so no single row owns it; no target guessed"
+_NO_LABEL_REASON = "row has no label and no column header saying what to enter; no target guessed"
+# Field ids of cells named by a column header; these are ordinary answers, never entry rows.
+CELL_FIELD_PREFIX = "cell_"
 
 
 def _is_marker(text: str) -> bool:
@@ -227,6 +237,7 @@ class _Parser:
         self.fields: list[FieldDef] = []
         self.markers: list[Marker] = []
         self.skipped: list[SkippedRow] = []
+        self._shared: set[object] = set()  # cells merged across several rows of the table
         self._ids: set[str] = set()
         self._section_ids: set[str] = set()
         self.template_file_id = template_file_id
@@ -327,11 +338,6 @@ class _Parser:
         self._rows(t_no, table, first if has_header else None, body_rows, section_id)
 
     @staticmethod
-    def _row_is_blank(table: Table, r: int) -> bool:
-        """Blank = every cell empty or only an original VTA/VTC marker."""
-        return all(not (t := _text(c)) or _is_marker(t) for c in _row_cells(table, r))
-
-    @staticmethod
     def _contiguous(cols: list[int]) -> bool:
         return cols == list(range(cols[0], cols[-1] + 1))
 
@@ -383,39 +389,75 @@ class _Parser:
     ) -> None:
         """Choose the mapping per row, so one odd row never hides its neighbours.
 
-        A row with a filled first cell is a label row; a row without one is a blank row under
-        its column labels. Rows are never added or removed.
+        A row with a filled, non-marker first cell is a label row; a row without one is a blank
+        row under its column labels. In a free-form entry list every row is one entry, so a
+        prefilled item number is kept and the entry is the writable cells after it. Rows are
+        never added or removed.
         """
         title = self._table_label(t_no, section_id)
         entry = self._entry_kind(title, header)
+        self._shared = self._vertically_shared(table)
         for n, r in enumerate(rows, start=1):
             cells = _row_cells(table, r)
-            blank = self._row_is_blank(table, r)
-            if header is None or (not blank and _text(cells[0])):
+            label = _text(cells[0])
+            if header is None or (label and not _is_marker(label) and not entry):
                 self._label_row(t_no, r, cells, header, section_id)
             else:
-                self._blank_row(
-                    t_no,
-                    r,
-                    n,
-                    len(rows),
-                    cells,
-                    header,
-                    title,
-                    entry if blank else None,
-                    section_id,
-                )
+                self._blank_row(t_no, r, n, len(rows), cells, header, title, entry, section_id)
+
+    @staticmethod
+    def _vertically_shared(table: Table) -> set[object]:
+        """Cells that appear in more than one row (vertical merges)."""
+        first_row: dict[object, int] = {}
+        shared: set[object] = set()
+        for r in range(len(table.rows)):
+            for cell in _row_cells(table, r):
+                if first_row.setdefault(cell._tc, r) != r:
+                    shared.add(cell._tc)
+        return shared
 
     @staticmethod
     def _entry_kind(title: str, header: list[str] | None) -> str | None:
-        """Free-form entry lists (deviations, ...) are named by their heading or column roles."""
+        """Free-form entry lists (deviations, ...) are named by their heading or column roles.
+
+        By columns, the entry role and the clause/justification role must be different columns:
+        one header such as "Alternative reference" cannot be both.
+        """
         if m := FREE_FORM_ENTRY_LABEL.search(title):
             return m[0].lower()
-        if header and any(_ENTRY_SUPPORT.search(h) for h in header):
-            for h in header:
-                if m := FREE_FORM_ENTRY_LABEL.search(h):
-                    return m[0].lower()
+        for i, h in enumerate(header or []):
+            if (m := FREE_FORM_ENTRY_LABEL.search(h)) and any(
+                j != i and _ENTRY_SUPPORT.search(g) for j, g in enumerate(header or [])
+            ):
+                return m[0].lower()
         return None
+
+    def _drop_unmappable(
+        self,
+        t_no: int,
+        r: int,
+        label: str,
+        cells: list[_Cell],
+        header: list[str] | None,
+        spans: list[Span],
+    ) -> tuple[list[Span], bool]:
+        """Report writable spans that cannot be owned by one response; keep the others."""
+        kept: list[Span] = []
+        dropped = False
+        for span in spans:
+            reason = None
+            if self._writable(cells[span[0]]):
+                if _conflicting(header, span):
+                    reason = _MERGED_REASON
+                elif cells[span[0]]._tc in self._shared:
+                    reason = _VMERGED_REASON
+            if reason:
+                loc = _span_location(t_no, r + 1, span)
+                self.skipped.append(SkippedRow(loc, label, reason))
+                dropped = True
+            else:
+                kept.append(span)
+        return kept, dropped
 
     def _blank_row(
         self,
@@ -438,16 +480,24 @@ class _Parser:
         if entry:
             if not FREE_FORM_ENTRY_LABEL.search(title):
                 row_label = f"{title} - {entry} row {n}"
-            loc = f"table{t_no}/row{r + 1}/col1:{len(header)}"
-            fd = self._add_field("rows_", row_label, location=loc, section_id=section_id)
-            self._marker(fd.field_id, loc, cells)
+            free = [i for i, c in enumerate(cells) if self._writable(c)]
+            reason = _PREFILLED_REASON
+            if free:
+                inside = cells[free[0] : free[-1] + 1]
+                if all(self._writable(c) for c in inside):
+                    if any(c._tc in self._shared for c in inside):
+                        reason = _VMERGED_REASON
+                    else:
+                        loc = f"table{t_no}/row{r + 1}/col{free[0] + 1}:{free[-1] + 1}"
+                        fd = self._add_field(
+                            "rows_", row_label, location=loc, section_id=section_id
+                        )
+                        self._marker(fd.field_id, loc, inside)
+                        return
+            loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
+            self.skipped.append(SkippedRow(loc, row_label, reason))
             return
-        spans = _spans(cells, 0)
-        for span in spans:
-            if _conflicting(header, span) and self._writable(cells[span[0]]):
-                loc = _span_location(t_no, r + 1, span)
-                self.skipped.append(SkippedRow(loc, row_label, _MERGED_REASON))
-        spans = [s for s in spans if not _conflicting(header, s)]
+        spans, _ = self._drop_unmappable(t_no, r, row_label, cells, header, _spans(cells, 0))
         labels = [header[s[0]].casefold() for s in spans]
         if len(set(labels)) != len(labels):
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
@@ -457,7 +507,7 @@ class _Parser:
         for span in spans:
             if self._writable(cells[span[0]]):
                 label = f"{prefix}: {header[span[0]]}"
-                self._cell_field(t_no, r, span, label, header, cells, section_id)
+                self._cell_field(t_no, r, span, label, header, cells, section_id, qualified=True)
 
     @staticmethod
     def _writable(cell: _Cell) -> bool:
@@ -472,13 +522,14 @@ class _Parser:
         header: list[str] | None,
         cells: list[_Cell],
         section_id: str | None,
+        qualified: bool = False,
     ) -> FieldDef:
         etype, unit = ExpectedType.TEXT, None
         if header and header[span[0]]:
             etype, unit = _expected_type(header[span[0]])
         loc = _span_location(t_no, r + 1, span)
         fd = self._add_field(
-            "",
+            CELL_FIELD_PREFIX if qualified else "",
             label,
             location=loc,
             expected_type=etype,
@@ -506,31 +557,31 @@ class _Parser:
         texts = [_text(c) for c in cells]
         label = texts[0]
         if not label:
+            if any(self._writable(c) for c in cells):
+                loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
+                self.skipped.append(SkippedRow(loc, f"Table {t_no}", _NO_LABEL_REASON))
             return
         spans = _spans(cells, 1)
         # the column label names the response whenever the row has several answer columns
         named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
-        for span in spans:
-            if _conflicting(header, span) and self._writable(cells[span[0]]):
-                loc = _span_location(t_no, r + 1, span)
-                self.skipped.append(SkippedRow(loc, label, _MERGED_REASON))
-        had_conflict = any(_conflicting(header, s) and self._writable(cells[s[0]]) for s in spans)
-        spans = [s for s in spans if not (_conflicting(header, s) and self._writable(cells[s[0]]))]
-        if had_conflict and not spans:
+        spans, dropped = self._drop_unmappable(t_no, r, label, cells, header, spans)
+        if dropped and not spans:
             return
         targets = self._value_targets(texts, header, spans)
         if isinstance(targets, str):
             loc = f"table{t_no}/row{r + 1}/col1:{len(texts)}"
             self.skipped.append(SkippedRow(loc, label, targets))
             return
-        for k, span in enumerate(targets):
+        for span in targets:
             name = f"{label} - {header[span[0]]}" if header and named else label
-            fd = self._cell_field(t_no, r, span, name, header, cells, section_id)
-            if k == 0:
-                for i, h in enumerate(header or []):
-                    in_target = any(s[0] <= i <= s[1] for s in targets)
-                    if not in_target and i > 0 and texts[i] and _is_comment(h):
-                        self._marker(fd.field_id, f"table{t_no}/row{r + 1}/col{i + 1}", [cells[i]])
+            fd = self._cell_field(
+                t_no, r, span, name, header, cells, section_id, qualified=bool(header and named)
+            )
+            # a row-level advice marker in a comment column belongs to every response in the row
+            for i, h in enumerate(header or []):
+                in_target = any(s[0] <= i <= s[1] for s in targets)
+                if not in_target and i > 0 and texts[i] and _is_comment(h):
+                    self._marker(fd.field_id, f"table{t_no}/row{r + 1}/col{i + 1}", [cells[i]])
 
     @staticmethod
     def _value_targets(

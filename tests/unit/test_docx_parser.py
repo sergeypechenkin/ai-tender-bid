@@ -300,6 +300,7 @@ def test_header_is_recognised_from_a_later_blank_row() -> None:
         "table1/row2/col1:3",
         "table2/row1/col1:3",
         "table2/row2/col1:3",
+        "table2/row3/col1:3",
     ]
 
 
@@ -356,3 +357,100 @@ def test_grouped_entry_table_is_recognised_from_its_columns_without_a_heading() 
         _build(lambda d: _header_table(d, "Prices", ("Item", "Alternative", "Price"), 1)), "t"
     )
     assert len(plain.schema.fields) == 3
+
+
+def test_vertically_merged_response_cell_is_reported_not_written_per_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Team", ("Role", "Name", "Phone"), 2)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Lead"
+        t.cell(2, 0).text = "Deputy"
+        t.cell(1, 1).merge(t.cell(2, 1))
+
+    result = parse_docx_form(_build(build), "t")
+    assert {f.label: f.location for f in result.schema.fields} == {
+        "Lead - Phone": "table1/row2/col3",
+        "Deputy - Phone": "table1/row3/col3",
+    }
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row2/col2", "Lead"),
+        ("table1/row3/col2", "Deputy"),
+    ]
+    assert all("several rows" in s.reason for s in result.skipped)
+
+
+def test_marker_in_first_cell_does_not_hide_the_company_response() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Company", ("Company", "Address", "Contact"), 1)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "VTA"
+        t.cell(1, 1).text = "Prefilled address"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Company: Company", "table1/row2/col1"),
+        ("Company: Contact", "table1/row2/col3"),
+    ]
+    assert [(m.field_id, m.location, m.text) for m in result.markers] == [
+        ("cell_company_company", "table1/row2/col1", "VTA")
+    ]
+    assert result.skipped == []
+
+
+def test_numbered_entry_rows_stay_grouped_and_keep_the_prefilled_number() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Section 7", ("Item", "Clause", "Deviation", "Justification"), 3)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "1"
+        t.cell(2, 0).text = "2"
+        t.cell(2, 2).text = "4.1"  # prefilled cell inside the writable range: reported
+        t.cell(3, 0).text = "3"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == [
+        "table1/row2/col2:4",
+        "table1/row4/col2:4",
+    ]
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row3/col1:4", "Section 7 - deviation row 2")
+    ]
+
+
+def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> None:
+    for headers in (("Item", "Alternative reference", "Price"), ("Item", "Alternative", "Price")):
+
+        def build(doc: DocxDocument, h: tuple[str, ...] = headers) -> None:
+            _header_table(doc, "Prices", h, 1)
+
+        result = parse_docx_form(_build(build), "t")
+        assert [f.location for f in result.schema.fields] == [
+            "table1/row2/col1",
+            "table1/row2/col2",
+            "table1/row2/col3",
+        ]
+        assert all(f.field_id.startswith("cell_") for f in result.schema.fields)
+
+
+def test_blank_rows_without_any_header_are_reported() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Notes")
+        doc.add_table(rows=2, cols=2)
+
+    result = parse_docx_form(_build(build), "t")
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == ["table1/row1/col1:2", "table1/row2/col1:2"]
+    assert all("no label" in s.reason for s in result.skipped)
+
+
+def test_advice_marker_in_comment_column_belongs_to_every_response_in_the_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Data", ("Parameter", "Min", "Max", "Comments"), 1)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Set pressure"
+        t.cell(1, 3).text = "VTA"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == ["table1/row2/col2", "table1/row2/col3"]
+    assert sorted((m.field_id, m.location) for m in result.markers) == sorted(
+        (f.field_id, "table1/row2/col4") for f in result.schema.fields
+    )

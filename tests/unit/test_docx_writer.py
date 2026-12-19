@@ -483,3 +483,16 @@ def test_multi_cell_choice_and_merged_response_stay_single_responses() -> None:
     q = next(f for f in p2.schema.fields if f.label == "Is it certified?")
     assert q.expected_type.value == "choice"
     assert q.location == "table4/row2/col2:3"
+
+
+def test_withheld_bare_placeholder_is_not_shown_as_a_proposal() -> None:
+    p, result, out = _synthetic_write(
+        lambda p: [FieldValue(field_id=_fid(p, "table1/row2/col4"), status=Status.VTC)]
+    )
+    fid = _fid(p, "table1/row2/col4")
+    assert out.tables[0].rows[1].cells[3].text == "VTA"
+    assert fid not in result.written
+    assert "existing content" not in result.withheld[fid]
+    sources = next(t for t in out.tables if t.rows[0].cells[0].text == "Field")
+    row = next(r for r in sources.rows if r.cells[0].text.endswith("E-mail"))
+    assert not any(c.text.startswith("Proposal only") for c in row.cells)

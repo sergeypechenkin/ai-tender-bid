@@ -24,10 +24,16 @@ from src.shared.schemas import (
     FieldValue,
     Status,
 )
-from src.templates.docx_parser import FREE_FORM_ENTRY_LABEL, DocxFormError, resolve_location
+from src.templates.docx_parser import (
+    CELL_FIELD_PREFIX,
+    FREE_FORM_ENTRY_LABEL,
+    DocxFormError,
+    resolve_location,
+)
 from src.writers.docx_writer import ROW_SEPARATOR
 
 DEVIATION_LABEL: Final = FREE_FORM_ENTRY_LABEL
+MERGED_HEADER_SEP: Final = "\x1f"
 _NOT_A_DRAFT_FIELD: Final = re.compile(
     r"\b(?:contacts?|persons?|names?|e-?mails?|phones?|dates?|due|deadlines?)\b", re.IGNORECASE
 )
@@ -56,9 +62,14 @@ class DeviationPlacement:
 
 
 def is_deviation_field(field_def: FieldDef) -> bool:
-    """A free-text field that explicitly asks for deviations, exceptions or alternatives."""
+    """A free-text field that explicitly asks for deviations, exceptions or alternatives.
+
+    A field of one column of a table (``cell_`` ids) is a response to that column, not a draft
+    target, even when the column is titled "Alternative".
+    """
     return (
         field_def.expected_type is ExpectedType.TEXT
+        and not field_def.field_id.startswith(CELL_FIELD_PREFIX)
         and bool(DEVIATION_LABEL.search(field_def.label))
         and not _NOT_A_DRAFT_FIELD.search(field_def.label)
     )
@@ -98,17 +109,22 @@ def single_text(draft: DraftDeviation) -> str:
     return f"{_draft_text(draft)} ({_clean(draft.title)}. {_basis(draft)})"
 
 
-def _roles(headers: Sequence[str]) -> list[str | None]:
-    roles: list[str | None] = []
-    for header in headers:
-        roles.append(next((name for name, rx in _ROLES if rx.search(header)), None))
-    return roles
+def _roles(headers: Sequence[str]) -> list[list[str]]:
+    """Roles of each column; a cell merged over several columns carries every covered role."""
+    return [
+        [
+            role
+            for part in header.split(MERGED_HEADER_SEP)
+            if (role := next((name for name, rx in _ROLES if rx.search(part)), None))
+        ]
+        for header in headers
+    ]
 
 
-def _text_column(roles: Sequence[str | None]) -> int | None:
+def _text_column(roles: Sequence[Sequence[str]]) -> int | None:
     """Where the draft text goes: the deviation/alternative column, else a justification one."""
     for wanted in ("text", "justification"):
-        found = next((i for i, r in enumerate(roles) if r == wanted), None)
+        found = next((i for i, r in enumerate(roles) if wanted in r), None)
         if found is not None:
             return found
     return None
@@ -121,7 +137,8 @@ def row_segments(
 
     ``None`` when the column roles cannot be identified: the draft is then not placed in that
     row rather than put in a column by guesswork. The basis (clause, document, quote) is never
-    overwritten by the draft text: with a single suitable column both share that cell.
+    overwritten by the draft text: with a single suitable column both share that cell. A cell
+    merged over several columns gets the parts of every role it covers.
     """
     if width == 1:
         return [single_text(draft)]
@@ -136,13 +153,16 @@ def row_segments(
         "clause": _clean(draft.clause_reference) if draft.clause_reference else "[not stated]",
         "justification": _basis(draft),
     }
-    segments = ["" for _ in range(width)]
-    for i, role in enumerate(roles):
-        if role in parts:
-            segments[i] = parts[role]
     text = _draft_text(draft)
-    other_basis = any(r == "justification" and i != text_col for i, r in enumerate(roles))
-    segments[text_col] = text if other_basis else f"{text} ({_basis(draft)})"
+    other_basis = any("justification" in r for i, r in enumerate(roles) if i != text_col)
+    segments: list[str] = []
+    for i, cell_roles in enumerate(roles):
+        pieces = [parts[r] for r in dict.fromkeys(cell_roles) if r in ("item", "clause")]
+        if i == text_col:
+            pieces.append(text if other_basis else f"{text} ({parts['justification']})")
+        elif "justification" in cell_roles:
+            pieces.append(parts["justification"])
+        segments.append("; ".join(pieces))
     return segments
 
 
@@ -244,14 +264,19 @@ def docx_row_headers(source: bytes, schema: FieldSchema) -> dict[str, list[str]]
             try:
                 row = resolve_location(doc, f.location)
                 first = int(match[3])
-                heads = []
-                seen: set[int] = set()
+                heads: list[str] = []
+                positions: dict[int, int] = {}
                 for offset, cell in enumerate(row if isinstance(row, list) else []):
-                    if id(cell._tc) in seen:
-                        continue
-                    seen.add(id(cell._tc))
                     head = resolve_location(doc, f"table{match[1]}/row1/col{first + offset}")
-                    heads.append(" ".join(head[0].text.split()) if isinstance(head, list) else "")
+                    text = " ".join(head[0].text.split()) if isinstance(head, list) else ""
+                    if id(cell._tc) in positions:
+                        # a merged cell carries the header of every column it covers
+                        at = positions[id(cell._tc)]
+                        if text and text not in heads[at].split(MERGED_HEADER_SEP):
+                            heads[at] += MERGED_HEADER_SEP + text
+                        continue
+                    positions[id(cell._tc)] = len(heads)
+                    heads.append(text)
             except DocxFormError:
                 continue
             found[f.field_id] = heads

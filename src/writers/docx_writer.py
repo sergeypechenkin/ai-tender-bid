@@ -53,7 +53,7 @@ APPENDIX_TITLE = "Sources & Issues"
 COMMENT_AUTHOR = "Tender Response Assistant"
 COMMENT_INITIALS = "TRA"
 ROW_SEPARATOR = "\t"
-_NOTHING_TO_WRITE = "no text to write here; existing content or original marker kept"
+_NOTHING_TO_WRITE = "nothing was written: no text to put in this location"
 
 _MARKER_RE = re.compile(r"(VTA|VTC)", re.IGNORECASE)
 _COMMENT_WORDS = ("comment", "remark", "note", "justification", "explanation")
@@ -495,7 +495,12 @@ def _table(doc: DocxDocument, header: list[str], rows: list[list[str]]) -> list[
 
 
 def _proposal(fd: FieldDef, v: FieldValue) -> str:
-    """A value the writer did not put in the form, worded so it cannot pass as an answer."""
+    """A value the writer did not put in the form, worded so it cannot pass as an answer.
+
+    Only a real value is a proposal; a bare marker or placeholder is not.
+    """
+    if v.value is None or v.value == "":
+        return ""
     shown = _display(fd, v).replace(ROW_SEPARATOR, " / ")
     return f"Proposal only: {shown}" if shown else ""
 
