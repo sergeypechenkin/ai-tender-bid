@@ -19,6 +19,21 @@ export function rolesOf(accessToken: string): string[] {
   }
 }
 
+const SILENT_FALLBACK_CODES = new Set(["timed_out", "monitor_window_timeout", "empty_window_error"]);
+
+/**
+ * True when a silent token request cannot succeed and a visible redirect is needed. A blocked
+ * hidden iframe (third-party cookies) times out instead of reporting interaction required.
+ */
+export function needsInteraction(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  const code = (e as { errorCode?: unknown }).errorCode;
+  return (
+    e.name === "InteractionRequiredAuthError" ||
+    (typeof code === "string" && SILENT_FALLBACK_CODES.has(code))
+  );
+}
+
 /** Entra ID sign-in (authorisation-code flow with PKCE; no client secret exists or is needed). */
 export async function signIn(config: AppConfig): Promise<Session | null> {
   if (config.mode === "mock") {
@@ -53,7 +68,7 @@ export async function signIn(config: AppConfig): Promise<Session | null> {
     try {
       return (await msal.acquireTokenSilent({ scopes: [config.apiScope], account })).accessToken;
     } catch (e) {
-      if (!(e instanceof Error) || e.name !== "InteractionRequiredAuthError") throw e;
+      if (!needsInteraction(e)) throw e;
       await msal.acquireTokenRedirect({ scopes: [config.apiScope], account });
       return new Promise<string>(() => undefined);
     }
