@@ -1293,6 +1293,43 @@ def test_answers_with_parentheses_or_punctuation_are_judged_correctly() -> None:
     assert answer.status is Status.EXTRACTED
 
 
+def test_a_marker_spanning_records_or_in_a_mixed_row_is_judged_per_attribute() -> None:
+    def marker(label: str, text: str, quote: str) -> FieldValue:
+        got, _ = decide(
+            FieldDef(field_id="f", label=label, location="Q!B2"),
+            ("f", None),
+            [finding("C1", quote, outcome="vta")],
+            _ctx(text),
+            FILES,
+        )
+        return got
+
+    # The quote spans two sentences, so the Contractor label of the first is not in its record.
+    spanning = marker(
+        "Contact email",
+        "Contractor contact email: VTA. Supplier shall advise.",
+        "VTA. Supplier shall advise.",
+    )
+    assert spanning.status is Status.NOT_SPECIFIED
+    assert spanning.rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+    row = "| Supplier signature | VTA | Contractor signature | VTC |"
+    assert marker("Supplier signature", row, "VTA").status is Status.VTA
+    assert marker("Signature", row, "VTA").status is Status.VTA
+    contractor_marker = finding("C1", "VTC", outcome="vtc")
+    got, _ = decide(
+        FieldDef(field_id="s", label="Signature", location="Q!B3"),
+        ("s", None),
+        [contractor_marker],
+        _ctx(row),
+        FILES,
+    )
+    assert got.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    # Signature evidence never answers another attribute of the Manufacturer.
+    other = marker("Contact email", row, "VTA")
+    assert other.rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+
 def test_reasons_are_kept_next_to_a_verified_value_and_counted_per_code() -> None:
     good, bad = finding("C2", "valid for 120 days", "120"), finding("C2", "valid for 99 days", "99")
     value, rejected = decide(NUMBER, KEY, [bad, good], CHUNKS, FILES)

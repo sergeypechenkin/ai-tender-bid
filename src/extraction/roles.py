@@ -313,7 +313,7 @@ def repeats_prompt(field_def: FieldDef, value: str | None) -> bool:
 _NOUN = (
     r"(?:contact|person|name|e-?mail|address|phone|telephone|tel|fax|mobile|number|no|details"
     r"|information|company|legal|trading|registered|business|representative|authori[sz]ed"
-    r"|signatory|registration|vat|tax|id|bank|account|office)"
+    r"|signature|signatory|registration|vat|tax|id|bank|account|office)"
 )
 _LABEL_START = r"(?:^|(?<=[|;\n]))\s*(?:(?:[-*\u2022]|\(?\d+[.)])\s*)?"
 _ATTRIBUTION = re.compile(
@@ -331,8 +331,9 @@ _SPECIFIC: Final[dict[str, re.Pattern[str]]] = {
     "registration": re.compile(r"\bregistration\b", re.IGNORECASE),
     "tax": re.compile(r"\b(?:vat|tax)\b", re.IGNORECASE),
     "bank": re.compile(r"\b(?:bank|account|iban|swift)\b", re.IGNORECASE),
+    "signature": re.compile(r"\b(?:signature|signatory)\b", re.IGNORECASE),
 }
-_NAMEISH = re.compile(r"\b(?:name|person|representative|signatory)\b", re.IGNORECASE)
+_NAMEISH = re.compile(r"\b(?:name|person|representative)\b", re.IGNORECASE)
 # Between the label and the value only whitespace and a title may stand: the value is the
 # labelled one, not later prose or a later table cell.
 _ADJACENT = re.compile(r"\s*(?:(?:mr|mrs|ms|dr|prof|eng)\.?\s+)?", re.IGNORECASE)
@@ -410,7 +411,9 @@ def marker_failure(
         return None
     if found.ambiguous:
         return RejectionReason.WRONG_PARTY
-    text = record or quote
+    if record is not None and not record.strip():
+        return RejectionReason.WRONG_PARTY  # the quote spans records: its owner cannot be told
+    text = quote if record is None else record
     manufacturer, contractor = (
         bool(_MANUFACTURER_WORD.search(text)),
         bool(_CONTRACTOR_WORD.search(text)),
