@@ -250,6 +250,16 @@ def record_containing(quote: str, text: str) -> str:
     return normalise_text(f"{header} {raw}" if header else raw)
 
 
+def row_containing(quote: str, text: str) -> str:
+    """The sentence or table row of ``text`` that holds ``quote``, without its table header and
+    with its table pipes (so cells stay distinguishable).
+
+    Empty when no single record holds the quote.
+    """
+    located = _locate(quote, text)
+    return located[0] if located else ""
+
+
 _FILLER = frozenset("for of in with and the a an to by on at up or is are".split())
 
 

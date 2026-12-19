@@ -140,6 +140,8 @@
         "unit_mismatch",
         "type_mismatch",
         "marker_not_in_quote",
+        "prompt_as_answer",
+        "wrong_party",
         "quote_not_in_catalog",
         "quote_spans_entries",
         "no_identifying_claim",

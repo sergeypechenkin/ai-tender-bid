@@ -28,6 +28,7 @@ from src.extraction.fields import (
 )
 from src.extraction.fields import Finding as ModelFinding
 from src.extraction.quotes import normalise_text, quote_in_text, value_in_quote
+from src.extraction.roles import classify, is_contractor_party_field, profile_attributes_for
 from src.ingestion.extract import Block
 from src.ingestion.index import chunk_blocks, to_document
 from src.shared.schemas import (
@@ -989,6 +990,307 @@ def test_unit_type_marker_and_item_rejections_have_their_own_codes() -> None:
         item, ("p", "V1"), [finding("C4", "| V2 | 12 barg |", "12", unit="barg")], chunks, FILES
     )
     assert unnamed.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+
+
+def test_a_verbatim_quote_must_also_answer_the_field_for_the_right_party() -> None:
+    chunks = {
+        "C1": ContextChunk("C1", "fa", "Please state the delivery period for each item.", page=1),
+        "C2": ContextChunk(
+            "C2", "fa", "Contractor contact: Jane Doe, jane@example.invalid", page=1
+        ),
+        "C3": ContextChunk("C3", "fa", "Contact: Jane Doe, jane@example.invalid", page=1),
+        "C4": ContextChunk("C4", "fa", "Supplier contact person: John Roe", page=1),
+        "C5": ContextChunk("C5", "fa", "Delivery period: 12 weeks", page=1),
+    }
+    delivery = FieldDef(field_id="delivery", label="Delivery period", location="Q!B2")
+    contact = FieldDef(field_id="contact", label="Contact person", location="Q!B3")
+    contractor_contact = FieldDef(field_id="cc", label="Contractor contact person", location="Q!B4")
+
+    prompt, _ = decide(
+        delivery,
+        ("delivery", None),
+        [finding("C1", "Please state the delivery period", "Please state the delivery period")],
+        chunks,
+        FILES,
+    )
+    assert prompt.status is Status.NOT_SPECIFIED
+    assert prompt.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+    for ref in ("C2", "C3"):
+        wrong, rejected = decide(
+            contact, ("contact", None), [finding(ref, "Jane Doe", "Jane Doe")], chunks, FILES
+        )
+        assert wrong.status is Status.NOT_SPECIFIED and rejected == 1
+        assert wrong.rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+    # Evidence that names the Manufacturer's side, a Contractor-side field and an ordinary
+    # answer are all still extracted.
+    own, _ = decide(
+        contact, ("contact", None), [finding("C4", "John Roe", "John Roe")], chunks, FILES
+    )
+    assert (own.status, own.value) == (Status.EXTRACTED, "John Roe")
+    theirs, _ = decide(
+        contractor_contact, ("cc", None), [finding("C2", "Jane Doe", "Jane Doe")], chunks, FILES
+    )
+    assert (theirs.status, theirs.value) == (Status.EXTRACTED, "Jane Doe")
+    answer, _ = decide(
+        delivery, ("delivery", None), [finding("C5", "12 weeks", "12 weeks")], chunks, FILES
+    )
+    assert (answer.status, answer.value) == (Status.EXTRACTED, "12 weeks")
+
+
+def _ctx(*texts: str) -> dict[str, ContextChunk]:
+    return {f"C{i}": ContextChunk(f"C{i}", "fa", t, page=1) for i, t in enumerate(texts, 1)}
+
+
+def _extracted(label: str, text: str, value: str, *, section: str | None = None) -> FieldValue:
+    chunks = _ctx(text)
+    field_def = FieldDef(field_id="f", label=label, location="Q!B2")
+    got, _ = decide(
+        field_def,
+        ("f", None),
+        [finding("C1", text, value)],
+        chunks,
+        FILES,
+        section_title=section,
+    )
+    return got
+
+
+def test_manufacturer_signatures_are_never_filled_but_a_vta_marker_is_kept() -> None:
+    sign = FieldDef(field_id="s", label="Supplier signature", location="Q!B9")
+    chunks = _ctx("Supplier signature: Signer A", "Signature: to be advised by Manufacturer")
+    got, _ = decide(
+        sign,
+        ("s", None),
+        [finding("C1", "Supplier signature: Signer A", "Signer A")],
+        chunks,
+        FILES,
+    )
+    assert got.status is Status.MANUFACTURER_DECISION and got.value is None
+    marker, _ = decide(
+        sign,
+        ("s", None),
+        [finding("C2", "Signature: to be advised", outcome="vta")],
+        chunks,
+        FILES,
+    )
+    assert marker.status is Status.VTA
+
+
+def test_technical_and_commercial_labels_are_not_party_fields() -> None:
+    for label, text, value in [
+        (
+            "Material in contact with process fluid",
+            "Material in contact with process fluid: 316L",
+            "316L",
+        ),
+        ("Performance bank guarantee (%)", "Performance bank guarantee: 10%", "10%"),
+        ("Representative sample size", "Representative sample size: 5 pieces", "5 pieces"),
+    ]:
+        got = _extracted(label, text, value)
+        assert (got.status, got.value) == (Status.EXTRACTED, value), label
+
+
+def test_identity_labels_for_the_tenderer_need_attribution_to_the_manufacturer() -> None:
+    wrong = _extracted("Tenderer name", "Contractor name: Alpha Projects", "Alpha Projects")
+    assert wrong.status is Status.NOT_SPECIFIED
+    assert wrong.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    own = _extracted("Name of offeror", "Offeror name: Beta Valves", "Beta Valves")
+    assert (own.status, own.value) == (Status.EXTRACTED, "Beta Valves")
+
+
+def test_a_contact_is_attributed_by_the_field_and_the_section_not_stray_role_words() -> None:
+    # The field itself asks for the Manufacturer's contact, whatever else the label mentions.
+    label = "Manufacturer contact for Contractor correspondence"
+    wrong = _extracted(label, "Contractor contact: Jane Doe", "Jane Doe")
+    assert wrong.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    # A section about the Contractor makes a plain contact row a Contractor-side field.
+    theirs = _extracted(
+        "Contact person", "Contractor contact: Jane Doe", "Jane Doe", section="Contractor details"
+    )
+    assert (theirs.status, theirs.value) == (Status.EXTRACTED, "Jane Doe")
+    ours = _extracted(
+        "Contact person", "Contractor contact: Jane Doe", "Jane Doe", section="Supplier details"
+    )
+    assert ours.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    stray = _extracted(
+        "Contact email",
+        "Supplier shall send clarification requests to contact@example.invalid",
+        "contact@example.invalid",
+    )
+    assert stray.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    labelled = _extracted(
+        "Contact email", "Supplier e-mail: contact@example.invalid", "contact@example.invalid"
+    )
+    assert labelled.status is Status.EXTRACTED
+
+
+def test_evidence_must_be_the_labelled_value_of_the_right_attribute() -> None:
+    email = "inbox@example.invalid"
+    directive = _extracted(
+        "Contact email", f"Supplier email: Send correspondence to {email}", email
+    )
+    assert directive.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    later_cell = _extracted("Contact email", f"| Supplier phone | 1234 | {email} |", email)
+    assert later_cell.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    other_attribute = _extracted("Contact email", f"Supplier phone: {email}", email)
+    assert other_attribute.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    phone = _extracted("Telephone", f"| Supplier phone | 1234 | {email} |", "1234")
+    assert (phone.status, phone.value) == (Status.EXTRACTED, "1234")
+    cell = _extracted("Contact person", "| Supplier | John Roe |", "John Roe")
+    assert (cell.status, cell.value) == (Status.EXTRACTED, "John Roe")
+    titled = _extracted("Contact person", "Supplier contact person: Dr John Roe", "John Roe")
+    assert titled.status is Status.EXTRACTED
+
+
+def test_a_quote_spanning_records_cannot_establish_the_party() -> None:
+    chunks = _ctx("Supplier contact person: John Roe\nContractor contact person: Jane Doe")
+    contact = FieldDef(field_id="c", label="Contact person", location="Q!B3")
+    quote = "John Roe\nContractor contact person: Jane Doe"
+    got, _ = decide(contact, ("c", None), [finding("C1", quote, "Jane Doe")], chunks, FILES)
+    assert got.status is not Status.EXTRACTED
+
+
+def test_genuine_requirements_that_start_like_an_instruction_are_not_prompts() -> None:
+    cert = _extracted(
+        "Certificates", "Provide EN 10204 3.1 certificates.", "Provide EN 10204 3.1 certificates"
+    )
+    assert cert.status is Status.EXTRACTED
+    street = _extracted("Site address", "State Street 12", "State Street 12")
+    assert street.status is Status.EXTRACTED
+    code = _extracted("Design code (ASME VIII Div 1)", "ASME VIII Div 1", "ASME VIII Div 1")
+    assert code.status is Status.EXTRACTED
+    copy = _extracted("Please state the delivery period", "delivery period: tbd", "delivery period")
+    assert copy.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
+def test_profile_attributes_follow_the_field_wording() -> None:
+    def attrs(label: str, section: str | None = None) -> set[str]:
+        found = profile_attributes_for(
+            FieldDef(field_id="f", label=label, location="Q!B2"), section
+        )
+        assert found is not None
+        return set(found)
+
+    assert attrs("Fax number") == set()
+    assert attrs("Telephone") == {"contact_phone"}
+    assert attrs("Company name (legal)") == {"legal_name"}
+    assert attrs("Trading name") == {"trading_name"}
+    assert attrs("Email of authorised representative") == {"contact_email"}
+    assert attrs("Signature of authorised representative") == set()
+    customer = FieldDef(field_id="f", label="Customer contact person", location="Q!B2")
+    owner = classify(customer)
+    assert owner is not None and owner.contractor
+    assert is_contractor_party_field(customer, None)
+    assert profile_attributes_for(customer, None) is None
+
+
+def test_a_marker_in_a_source_must_belong_to_the_manufacturer_field() -> None:
+    def marker(label: str, text: str, section: str | None = None) -> FieldValue:
+        field_def = FieldDef(field_id="f", label=label, location="Q!B2")
+        got, _ = decide(
+            field_def,
+            ("f", None),
+            [finding("C1", "VTA", outcome="vta")],
+            _ctx(text),
+            FILES,
+            section_title=section,
+        )
+        return got
+
+    theirs = marker("Contact email", "Contractor contact email: VTA")
+    assert theirs.status is Status.NOT_SPECIFIED
+    assert theirs.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    assert marker("Contact email", "Supplier e-mail: VTA").status is Status.VTA
+    assert marker("Contact email", "E-mail: VTA").status is Status.VTA
+    assert marker("Contractor e-mail", "Contractor e-mail: VTA").status is Status.VTA
+    unclear = marker("Company name (Supplier or Contractor)", "Company name: VTA")
+    assert unclear.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    assert marker("Design pressure", "Contractor design pressure: VTA").status is Status.VTA
+
+
+def test_a_rejected_signature_finding_keeps_its_reasons() -> None:
+    sign = FieldDef(field_id="s", label="Supplier signature", location="Q!B9")
+    chunks = _ctx("Contractor signature: VTA")
+    bad = finding("C1", "Supplier signature: Signer A", "Signer A")
+    wrong = finding("C1", "VTA", outcome="vta")
+    got, rejected = decide(sign, ("s", None), [bad, wrong], chunks, FILES)
+    assert got.status is Status.MANUFACTURER_DECISION and got.value is None
+    assert got.rejected_reasons == [
+        RejectionReason.QUOTE_NOT_IN_SOURCE,
+        RejectionReason.WRONG_PARTY,
+    ]
+    assert rejected == 2
+
+
+def test_party_fields_are_only_requests_for_the_partys_own_details() -> None:
+    def kind(label: str, section: str | None = None, **extra: Any) -> tuple[str, str] | None:
+        found = classify(FieldDef(field_id="f", label=label, location="Q!B2", **extra), section)
+        return (found.kind, found.owner or "") if found else None
+
+    assert kind("Delivery notification by email") is None
+    assert kind("Is a signature required on test certificates?") is None
+    assert kind("Signature required on test certificates") is None
+    assert kind("E-mail confirmation", expected_type=ExpectedType.BOOLEAN) is None
+    assert kind("Supplier e-mail (required)") == ("contact", "manufacturer")
+    assert kind("Name") is None
+    assert kind("Name", "Supplier details") == ("identity", "manufacturer")
+    assert kind("Name", "Contractor details") == ("identity", "contractor")
+    assert kind("Name", "Delivery details") is None
+    assert kind("Supplier or Contractor company name") == ("identity", "ambiguous")
+    assert kind("Company name, Contractor / Supplier") == ("identity", "ambiguous")
+    assert kind("Supplier company name") == ("identity", "manufacturer")
+    # Recipient wording says who receives, not whose details are asked for.
+    section = "Supplier details"
+    recipient = "Contact person for Contractor correspondence"
+    assert kind(recipient, section) == ("contact", "manufacturer")
+    assert kind("Contractor contact person", section) == ("contact", "contractor")
+
+
+def test_bank_subfields_and_contact_numbers_use_the_right_profile_attribute() -> None:
+    def attrs(label: str, section: str | None = None) -> set[str]:
+        found = profile_attributes_for(
+            FieldDef(field_id="f", label=label, location="Q!B2"), section
+        )
+        assert found is not None
+        return set(found)
+
+    assert attrs("Contact number") == {"contact_phone"}
+    assert attrs("Bank details") == {"bank_details"}
+    assert attrs("Bank account details") == {"bank_details"}
+    for part in ("IBAN", "SWIFT code", "Bank name", "Bank address", "Bank account number"):
+        assert attrs(part) == set(), part
+    assert attrs("Address", "Supplier details") == {"registered_address"}
+    assert attrs("Name", "Supplier details") == {"legal_name", "trading_name"}
+    assert attrs("Supplier or Contractor company name") == set()
+
+
+def test_the_label_must_start_the_record_and_the_value_must_not_name_the_contractor() -> None:
+    partial = _extracted("Contact person", "Contractor contact for Supplier: Person A", "Person A")
+    assert partial.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    directive = _extracted(
+        "Contact person", "Supplier: Person A, Contractor project manager", "Person A"
+    )
+    assert directive.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    plain = _extracted("Contact person", "Supplier: Person A", "Person A")
+    assert (plain.status, plain.value) == (Status.EXTRACTED, "Person A")
+    listed = _extracted("Contact person", "- Supplier contact: Person A", "Person A")
+    assert listed.status is Status.EXTRACTED
+
+
+def test_answers_with_parentheses_or_punctuation_are_judged_correctly() -> None:
+    material = _extracted("Material", "Material (316L)", "Material (316L)")
+    assert material.status is Status.EXTRACTED
+    placeholder = _extracted(
+        "Remarks", "To be completed by the Manufacturer.", "To be completed by the Manufacturer"
+    )
+    assert placeholder.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+    label = "Please state the delivery period for each item"
+    fragment = _extracted(label, "delivery period: tbd", "delivery period")
+    assert fragment.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+    answer = _extracted(label, "Delivery period 12 weeks", "Delivery period 12 weeks")
+    assert answer.status is Status.EXTRACTED
 
 
 def test_reasons_are_kept_next_to_a_verified_value_and_counted_per_code() -> None:

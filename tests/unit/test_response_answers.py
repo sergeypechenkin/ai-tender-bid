@@ -33,6 +33,7 @@ from src.shared.schemas import (
     FieldSchema,
     FieldValue,
     RejectionReason,
+    Section,
     Status,
     SummaryItem,
     TenderSummary,
@@ -337,7 +338,8 @@ async def test_profile_and_suggestions_never_override_package_values() -> None:
     )
     got = _by_id(answers)
     assert got["company_name"] == extracted
-    assert got["contact_name"].status is Status.SUGGESTED
+    # A catalog suggestion never fills a field about the Manufacturer's own details.
+    assert got["contact_name"].status is Status.NOT_SPECIFIED
     # A commitment is never answered from a catalog suggestion.
     assert (
         got["q_can_the_manufacturer_comply_with_the_24_month"].status
@@ -379,7 +381,7 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     parse = parse_docx_form(template, "bid")
     codes = {
         "company_name": [RejectionReason.NO_IDENTIFYING_CLAIM],
-        "contact_name": [RejectionReason.QUOTE_NOT_IN_SOURCE, RejectionReason.CATALOG_CONFLICT],
+        "valves_in_scope": [RejectionReason.QUOTE_NOT_IN_SOURCE, RejectionReason.CATALOG_CONFLICT],
     }
     values = [
         v.model_copy(update={"rejected_reasons": codes.get(v.field_id, [])})
@@ -387,7 +389,7 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     ]
     # A suggestion carries the catalog codes itself; only the tender's extra code is added.
     suggestion = FieldValue(
-        field_id="contact_name",
+        field_id="valves_in_scope",
         value="Catalog name",
         status=Status.SUGGESTED,
         catalog_reference=CatalogReference(document="catalog.pdf", page=2),
@@ -406,8 +408,8 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     got = _by_id(answers)
     assert got["company_name"].status is Status.PROFILE
     assert got["company_name"].rejected_reasons == codes["company_name"]
-    assert got["contact_name"].status is Status.SUGGESTED
-    assert sorted(got["contact_name"].rejected_reasons) == sorted(codes["contact_name"])
+    assert got["valves_in_scope"].status is Status.SUGGESTED
+    assert sorted(got["valves_in_scope"].rejected_reasons) == sorted(codes["valves_in_scope"])
 
 
 async def test_xlsx_quote_every_slot_answered_and_written() -> None:
@@ -489,8 +491,11 @@ async def _answer(
     suggestions: list[FieldValue] | None = None,
     summary: TenderSummary | None = None,
     profile: Any = PROFILE,
+    sections: list[Section] | None = None,
 ) -> dict[str, FieldValue]:
-    schema = FieldSchema(template_file_id="t", template_hash="h", fields=fields)
+    schema = FieldSchema(
+        template_file_id="t", template_hash="h", fields=fields, sections=sections or []
+    )
     answers = await answer_form(
         schema=schema,
         values=values or [],
@@ -671,6 +676,243 @@ async def test_a_marker_is_kept_with_the_suggestion_beside_it_despite_a_profile_
     assert got["iso"].status is Status.VTC and got["iso"].value is None
     assert got["iso"].catalog_reference == ISO_SUGGESTION.catalog_reference
     assert "ISO 9001:2015" in (got["iso"].notes or "")
+
+
+def _item(label: str, quote: str, n: int) -> SummaryItem:
+    return SummaryItem(
+        label=label,
+        text=quote,
+        source_document="tender_conditions_rev1.docx",
+        locator=f"paragraph:{n}",
+        quote=quote,
+    )
+
+
+async def test_answers_need_the_right_party_and_not_the_forms_own_prompt() -> None:
+    summary = TenderSummary(
+        sdrl_items=[
+            _item("Contractor contact", "Contractor contact: Jane Doe, jane@example.invalid", 1),
+            _item("Delivery", "Delivery is required within 12 weeks after purchase order.", 2),
+            _item("Form prompt", "Please state the delivery period for each item.", 3),
+        ]
+    )
+    fields = [
+        FieldDef(field_id="mf_contact", label="Contact person", location="Quote!B2"),
+        FieldDef(field_id="mf_email", label="Contact email", location="Quote!B3"),
+        FieldDef(
+            field_id="mf_sign", label="Signature of authorised representative", location="Quote!B4"
+        ),
+        FieldDef(field_id="mf_name", label="Company name", location="Quote!B5"),
+        FieldDef(field_id="mf_wrong_attr", label="Company name (legal)", location="Quote!B6"),
+        FieldDef(field_id="delivery", label="Delivery time", location="Quote!B7"),
+        FieldDef(field_id="prompt", label="Delivery period", location="Quote!B8"),
+        FieldDef(field_id="cx_contact", label="Contractor contact person", location="Quote!B9"),
+    ]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    ids = {i["label"]: i["id"] for i in probe.payloads[0]["summary_items"]}
+    pointers = {
+        # The Contractor's contact must not become the Manufacturer's.
+        "mf_contact": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+        "mf_email": {"summary_id": ids["Contractor contact"], "value": "jane@example.invalid"},
+        "mf_sign": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+        "mf_name": {"profile_attribute": "legal_name"},
+        "mf_wrong_attr": {"profile_attribute": "standard_warranty"},
+        "delivery": {"summary_id": ids["Delivery"], "value": "12", "unit": "weeks"},
+        "prompt": {"summary_id": ids["Form prompt"], "value": "Please state the delivery period"},
+        "cx_contact": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
+    }
+    got = await _answer(fields, FakeModel(pointers), summary=summary)
+
+    for key in ("mf_contact", "mf_email"):
+        assert got[key].status is Status.NOT_SPECIFIED and got[key].value is None
+        assert got[key].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    assert got["mf_sign"].status is Status.MANUFACTURER_DECISION and got["mf_sign"].value is None
+    assert got["mf_sign"].rejected_reasons == []  # decided before any proposal is considered
+    assert (got["mf_name"].status, got["mf_name"].value) == (
+        Status.PROFILE,
+        "Fixture Manufacturer Ltd",
+    )
+    assert got["mf_wrong_attr"].status is Status.NOT_SPECIFIED
+    assert got["mf_wrong_attr"].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    # A genuine answer from a legitimate source, and a Contractor-side field, stay available.
+    assert (got["delivery"].status, got["delivery"].value) == (Status.EXTRACTED, "12")
+    assert got["delivery"].quote_verified and got["delivery"].locator == "paragraph:2"
+    assert (got["cx_contact"].status, got["cx_contact"].value) == (Status.EXTRACTED, "Jane Doe")
+    # The form's own prompt is not an answer.
+    assert got["prompt"].status is Status.NOT_SPECIFIED
+    assert got["prompt"].rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
+async def test_signatures_fax_and_unclear_ownership_are_never_filled_automatically() -> None:
+    summary = TenderSummary(
+        sdrl_items=[_item("Contact", "Contractor contact: Jane Doe", 1)],
+    )
+    fields = [
+        FieldDef(field_id="sign", label="Authorised signature", location="Q!B1"),
+        FieldDef(field_id="sign_vta", label="Signature of bidder", location="Q!B2"),
+        FieldDef(field_id="fax", label="Fax number", location="Q!B3"),
+        FieldDef(field_id="legal", label="Company name (legal)", location="Q!B4"),
+        FieldDef(field_id="trading", label="Trading name", location="Q!B5"),
+        FieldDef(field_id="both", label="Company name (Supplier or Contractor)", location="Q!B6"),
+        FieldDef(field_id="person", label="Contact person", location="Q!B7", section_id="cx"),
+    ]
+    pointers = {
+        "sign": {"profile_attribute": "legal_name"},
+        "fax": {"profile_attribute": "contact_phone"},
+        "legal": {"profile_attribute": "trading_name"},
+        "trading": {"profile_attribute": "trading_name"},
+        "both": {"profile_attribute": "legal_name"},
+    }
+    marker = marker_value(("sign_vta", None), "VTA")
+    got = await _answer(
+        fields,
+        FakeModel(pointers),
+        values=[marker],
+        summary=summary,
+        sections=[Section(section_id="cx", title="Contractor details")],
+    )
+    assert got["sign"].status is Status.MANUFACTURER_DECISION and got["sign"].value is None
+    assert got["sign_vta"].status is Status.VTA and got["sign_vta"].value is None
+    assert got["fax"].status is Status.NOT_SPECIFIED
+    assert got["legal"].status is Status.NOT_SPECIFIED
+    assert (got["trading"].status, got["trading"].value) == (Status.PROFILE, "Fixture Valves")
+    assert got["both"].status is Status.NOT_SPECIFIED
+    # Under a Contractor heading the plain contact row is not the Manufacturer's to fill.
+    assert got["person"].status is not Status.PROFILE
+
+
+async def test_a_contractor_owned_contact_never_takes_profile_or_catalog_data() -> None:
+    summary = TenderSummary(sdrl_items=[_item("Contact", "Contractor contact: Jane Doe", 1)])
+    fields = [
+        FieldDef(field_id="own", label="Contact person", location="Q!B1", section_id="cx"),
+        FieldDef(field_id="plain", label="Customer contact person", location="Q!B2"),
+        FieldDef(field_id="evidence", label="Customer contact person", location="Q!B3"),
+        FieldDef(field_id="marked", label="Customer contact person", location="Q!B4"),
+    ]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    contact = next(i["id"] for i in probe.payloads[0]["summary_items"] if i["label"] == "Contact")
+    pointers = {
+        "own": {"profile_attribute": "contact_name"},
+        "plain": {"profile_attribute": "contact_name"},
+        "evidence": {"summary_id": contact, "value": "Jane Doe"},
+    }
+    suggestions = [
+        FieldValue(
+            field_id=fid,
+            value="Catalog name",
+            status=Status.SUGGESTED,
+            catalog_reference=CatalogReference(document="catalog.pdf", page=1),
+        )
+        for fid in ("own", "plain", "evidence", "marked")
+    ]
+    got = await _answer(
+        fields,
+        FakeModel(pointers),
+        values=[marker_value(("marked", None), "VTC")],
+        suggestions=suggestions,
+        summary=summary,
+        sections=[Section(section_id="cx", title="Contractor details")],
+    )
+    for key in ("own", "plain"):
+        assert got[key].status is Status.NOT_SPECIFIED and got[key].value is None
+        assert got[key].rejected_reasons == [RejectionReason.WRONG_PARTY]
+    # The Contractor's own contact stays available as evidence; a marker takes no suggestion.
+    assert (got["evidence"].status, got["evidence"].value) == (Status.EXTRACTED, "Jane Doe")
+    assert got["marked"].status is Status.VTC and got["marked"].catalog_reference is None
+
+
+async def test_a_known_conflict_about_the_manufacturers_details_is_never_replaced() -> None:
+    quote = "Supplier e-mail: a@example.invalid or b@example.invalid"
+    item = _item("Contact", quote, 1)
+    candidates = [
+        Candidate(
+            value="a@example.invalid",
+            source_document=item.source_document,
+            locator="paragraph:1",
+            quote=quote,
+        ),
+        Candidate(
+            value="b@example.invalid",
+            source_document="other.docx",
+            locator="p2",
+            quote="Supplier e-mail: b@example.invalid",
+        ),
+    ]
+    summary = TenderSummary(
+        sdrl_items=[item], conflicts=[Conflict(label="Contact", candidates=candidates)]
+    )
+    fields = [
+        FieldDef(field_id="mail", label="Contact email", location="Q!B1"),
+        FieldDef(field_id="sig", label="Supplier signature", location="Q!B2"),
+    ]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    sid = _id_of(probe, "Contact")
+    pointers = {"mail": {"summary_id": sid, "profile_attribute": "contact_email"}}
+    conflict = FieldValue(field_id="sig", status=Status.CONFLICT, candidates=candidates)
+    got = await _answer(fields, FakeModel(pointers), summary=summary, values=[conflict])
+    assert got["mail"].status is Status.CONFLICT and len(got["mail"].candidates) == 2
+    assert got["mail"].value is None
+    # A conflict already recorded for a signature stays reported, not replaced by a decision.
+    assert got["sig"].status is Status.CONFLICT
+
+
+async def test_bank_subfields_and_bare_labels_follow_the_party_policy() -> None:
+    fields = [
+        FieldDef(field_id="bank", label="Bank details", location="Q!B1"),
+        FieldDef(field_id="iban", label="IBAN", location="Q!B2"),
+        FieldDef(field_id="bank_addr", label="Bank address", location="Q!B3"),
+        FieldDef(field_id="name", label="Name", location="Q!B4", section_id="sup"),
+        FieldDef(field_id="cx_name", label="Name", location="Q!B5", section_id="cx"),
+    ]
+    pointers = {
+        "bank": {"profile_attribute": "bank_details"},
+        "iban": {"profile_attribute": "bank_details"},
+        "bank_addr": {"profile_attribute": "registered_address"},
+        "name": {"profile_attribute": "legal_name"},
+        "cx_name": {"profile_attribute": "legal_name"},
+    }
+    got = await _answer(
+        fields,
+        FakeModel(pointers),
+        sections=[
+            Section(section_id="sup", title="Supplier details"),
+            Section(section_id="cx", title="Contractor details"),
+        ],
+    )
+    assert got["bank"].status is Status.MANUFACTURER_DECISION  # the whole block, as before
+    assert got["bank"].rejected_reasons == []
+    for key in ("iban", "bank_addr", "cx_name"):
+        assert got[key].status is Status.NOT_SPECIFIED, key
+        assert got[key].rejected_reasons == [RejectionReason.WRONG_PARTY], key
+    assert got["name"].status is Status.PROFILE
+
+
+async def test_a_signature_is_resolved_before_deviation_drafts_are_placed() -> None:
+    fields = [
+        FieldDef(field_id="sig", label="Signature for deviations", location="Q!B1"),
+        FieldDef(field_id="sig_vta", label="Signature for exceptions", location="Q!B2"),
+        FieldDef(field_id="dev", label="Deviations", location="Q!B3"),
+    ]
+    schema = FieldSchema(template_file_id="t", template_hash="h", fields=fields)
+    answers = await answer_form(
+        schema=schema,
+        values=[marker_value(("sig_vta", None), "VTA")],
+        summary=TenderSummary(),
+        drafts=[_draft("deviation", 1)],
+        profile=PROFILE,
+        model=FakeModel(),
+        settings=SETTINGS,
+    )
+    got = _by_id(answers)
+    for key in ("sig", "sig_vta"):
+        assert got[key].value is None
+        assert not (got[key].notes or "").count("DRAFT")
+    assert got["sig"].status is Status.MANUFACTURER_DECISION
+    assert got["sig_vta"].status is Status.VTA
+    assert got["dev"].value is not None and "[DRAFT" in got["dev"].value
 
 
 def test_deviation_columns_are_recognised_by_header_words() -> None:
