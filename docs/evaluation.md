@@ -51,15 +51,26 @@ response cells and the correct sourced answer for each. Two things are scored se
   per-item slots.
 
 It also reports two demonstrated limitations of the shared extraction, which this check does not
-fix: the source may name an item by a tag the form cannot express (`PSV-301` against `Item 3`), and
-the value stays unresolved rather than guessed; and every per-line-item field is requested for the
+fix. First, the source may name an item by a tag the form cannot express (`PSV-301` against
+`Item 3`), or by a generic name that several grids share (`Item 3` without the grid's title) and the
+value stays unresolved rather than guessed. Both must come back as exactly `not_specified`, with no
+value, unit, quote, source document or candidates. A generic item name reused by several grids is
+attributed only by a source record that names both the item and the grid's section title, and only
+when no other section has the same title. Second, every per-line-item field is requested for the
 items of every grid, so with two grids half of the requested pairs have no slot (30 requested, 15
 slots here) and their answers are reported as unplaced. A grid with blank response cells for which
-no field-label column can be inferred (none, or several equally likely, such as a repeated label column beside a prefilled "existing value" column) is reported (job issue
+no field-label column can be inferred (none, or several equally likely) is reported (job issue
 `template_grid_without_slots` and a row on the `Sources & Issues` sheet) instead of being skipped
 silently. So is a lone unboxed line directly above a repeated header that sits in or right of the
 field-label column: it could be a grid title or the previous grid's last field, the layout cannot
 say, so it is neither filled nor treated as a target. Repeated headers may differ in item count.
+
+Column roles come from structure, never from existing responses: columns headed like a unit
+(`Unit`, `UoM`) or context (`Section`, `Notes`, `Existing value`...) are never response columns; if
+some columns have identifier headers (`Item 1`, `V-101`) only those are responses; the label
+column is the one with a label-word header (`Parameter`, `Description`...), otherwise the densest
+text column before the first response column, including one with a blank header. Placeholders
+(`____`, `...`) are fillable cells, not label text.
 
 ### Safety checks
 

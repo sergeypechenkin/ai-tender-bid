@@ -65,7 +65,7 @@ from src.shared.schemas import (
     TokenUsage,
 )
 from src.templates.docx_parser import DocxFormParse
-from src.templates.xlsx_parser import ParsedXlsxTemplate, parse_location
+from src.templates.xlsx_parser import ParsedXlsxTemplate, is_generic_item, parse_location
 
 PROMPT_PATH: Final = Path(__file__).resolve().parent.parent / "prompts" / "field_extraction.md"
 MAX_FIELDS_PER_CALL: Final = 12
@@ -227,6 +227,9 @@ class FieldGroup:
     # know which other items a page or section must not name.
     peers: tuple[str, ...] = ()
     section_title: str | None = None
+    # The section title when no other section of the template has it: the only thing that can tie
+    # a generic item name ("Item 1", reused by several grids) to one grid.
+    grid_title: str | None = None
 
     def key(self, field_def: FieldDef) -> FieldKey:
         return (field_def.field_id, self.line_item.key if self.line_item else None)
@@ -288,13 +291,24 @@ def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[F
     groups: list[FieldGroup] = []
     peers = tuple(source_identifier(i.key) for i in schema.line_items)
     titles = {s.section_id: s.title for s in schema.sections}
+    title_counts = Counter(t.casefold() for t in titles.values())
+    unique_titles = {k: t for k, t in titles.items() if title_counts[t.casefold()] == 1}
 
     def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
         key = item.key if item else None
         wanted = [f for f in fields if (f.field_id, key) not in skip]
         for start in range(0, len(wanted), MAX_FIELDS_PER_CALL):
             batch = tuple(wanted[start : start + MAX_FIELDS_PER_CALL])
-            groups.append(FieldGroup(section, batch, item, peers, titles.get(section or "")))
+            groups.append(
+                FieldGroup(
+                    section,
+                    batch,
+                    item,
+                    peers,
+                    titles.get(section or ""),
+                    unique_titles.get(section or ""),
+                )
+            )
 
     for section in ordered:
         fields = by_section[section]
@@ -491,14 +505,29 @@ def grounding_failure(
     return RejectionReason.VALUE_NOT_IN_QUOTE
 
 
-def _names_item(chunk: ContextChunk, quote: str, key: FieldKey, peers: Collection[str]) -> bool:
+def _names_item(
+    chunk: ContextChunk,
+    quote: str,
+    key: FieldKey,
+    peers: Collection[str],
+    grid_title: str | None = None,
+) -> bool:
     """The quote's own record names the line item, or the chunk's heading scope is that item's.
 
     Heading-scoped attribution (a page or section titled with the item, values on their own
     lines) needs the schema's other items so it can refuse a scope that names more than one.
+    A generic item name shared by several grids ("Item 1" under a table-qualified key) is
+    attributed only by a record that also names the field's grid title; without one (or when
+    two sections share the title) the evidence could belong to any grid, so it is not attributed.
     """
     assert key[1] is not None
     name = source_identifier(key[1])
+    if name != key[1] and is_generic_item(name):
+        return (
+            grid_title is not None
+            and record_mentions(quote, chunk.content, name)
+            and record_mentions(quote, chunk.content, grid_title)
+        )
     if record_mentions(quote, chunk.content, name):
         return True
     # The tag must be a real item reference (a generated key such as "1" is not) and identify
@@ -528,6 +557,7 @@ def _verify(
     files: Mapping[str, PackageFile],
     peers: Collection[str] = (),
     section_title: str | None = None,
+    grid_title: str | None = None,
 ) -> _Verified | RejectionReason:
     chunk = chunks.get(finding.source_ref)
     if chunk is None or (chunk.page is None and not chunk.locator):
@@ -537,7 +567,7 @@ def _verify(
     quote = finding.quote.strip()
     # A value for one line item must come from a sentence or row that names that item, or from
     # text under a heading that names only that item.
-    if key[1] is not None and not _names_item(chunk, quote, key, peers):
+    if key[1] is not None and not _names_item(chunk, quote, key, peers, grid_title):
         return RejectionReason.ITEM_NOT_NAMED
     file = files[chunk.file_id]
     outcome = finding.outcome
@@ -605,15 +635,20 @@ def decide(
     files: Mapping[str, PackageFile],
     peers: Collection[str] = (),
     section_title: str | None = None,
+    grid_title: str | None = None,
 ) -> tuple[FieldValue, int]:
     """The final value for one field and line item, and how many findings were rejected.
 
     ``peers`` are the source identifiers of all the template's line items (``FieldGroup.peers``);
     without them only a record that names the item itself can be attributed to it.
     ``section_title`` is the template section holding the field; it says whose field it is when
-    the label does not.
+    the label does not. ``grid_title`` is that title when it is unique in the template
+    (``FieldGroup.grid_title``); it attributes generic item names shared by several grids.
     """
-    checked = [_verify(f, field_def, key, chunks, files, peers, section_title) for f in findings]
+    checked = [
+        _verify(f, field_def, key, chunks, files, peers, section_title, grid_title)
+        for f in findings
+    ]
     verified = [c for c in checked if isinstance(c, _Verified)]
     reasons = [c for c in checked if isinstance(c, RejectionReason)]
     rejected = len(reasons)
@@ -776,7 +811,14 @@ async def extract_group(
     by_ref = {c.ref: c for c in chunks if c.ref not in excluded}
     for f in group.fields:
         value, rejected = decide(
-            f, group.key(f), findings[f.field_id], by_ref, files, group.peers, group.section_title
+            f,
+            group.key(f),
+            findings[f.field_id],
+            by_ref,
+            files,
+            group.peers,
+            group.section_title,
+            group.grid_title,
         )
         if excluded and value.status is Status.NOT_SPECIFIED:
             value = value.model_copy(

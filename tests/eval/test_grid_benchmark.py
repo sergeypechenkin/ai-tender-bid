@@ -22,7 +22,7 @@ async def test_grid_slots_are_found_and_answers_stay_verified() -> None:
 async def test_item_names_the_form_cannot_express_stay_unresolved() -> None:
     result = await run_grid_benchmark()
     # the correct value exists in the source, but only under a tag: never attributed to a slot
-    assert result.unattributable == result.unattributable_unresolved == 1
+    assert result.unattributable == result.unattributable_unresolved == 2
     # shared extraction still crosses every field with every grid's items
     assert result.requested == 30 and result.slotless_requests == 15
 

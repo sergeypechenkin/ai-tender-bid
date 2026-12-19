@@ -374,8 +374,8 @@ def test_tied_label_columns_are_reported_not_guessed() -> None:
     wb = Workbook()
     ws = wb.active
     assert ws is not None
-    for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2"], 1):
-        ws.cell(1, col, head)
+    for col, head in enumerate(["Block", "Name", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)  # no header word says which of the two filled columns is the label
     for r, (section, label) in enumerate([("Process", "Pressure"), ("Mechanical", "Weight")], 2):
         ws.cell(r, 1, section)
         ws.cell(r, 2, label)
@@ -497,12 +497,9 @@ def test_prefilled_existing_value_column_is_not_promoted_to_labels() -> None:
         ws.cell(r, 2, existing)
         ws.cell(r, 3).border = BOX
     parsed = parse_xlsx_template(_to_bytes(wb), "tpl-r")
-    assert not {f.label for f in parsed.schema.fields} & {"Steel", "Iron", "Bronze"}
-    assert parsed.slots == {} or all(
-        c[0] == "C" for slots in parsed.slots.values() for c in slots.values()
-    )
-    assert [w.location for w in parsed.warnings] == ["Sheet!A1:C1"]
-    assert "equally likely" in parsed.warnings[0].message
+    assert [f.label for f in parsed.schema.fields] == ["Material"] * 3
+    assert sorted(c for s in parsed.slots.values() for c in s.values()) == ["C2", "C3", "C4"]
+    assert not parsed.warnings
 
 
 def test_repeated_header_with_a_prefilled_first_row_keeps_the_grids_item_keys() -> None:
@@ -570,3 +567,141 @@ def test_huge_merged_range_is_rejected() -> None:
     ws.merge_cells("A1:Z5000")
     with pytest.raises(TemplateParseError):
         parse_xlsx_template(_to_bytes(wb), "merge")
+
+
+def _box(ws: Worksheet, r: int, cols: range) -> None:
+    for col in cols:
+        ws.cell(r, col).border = BOX
+
+
+def _all_cells(parsed: ParsedXlsxTemplate) -> set[str]:
+    return {c for slots in parsed.slots.values() for c in slots.values()}
+
+
+@pytest.mark.parametrize("unit_populated", [False, True])
+def test_unit_column_is_context_not_a_response(unit_populated: bool) -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Parameter", "Unit", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    for r, label in ((2, "Pressure"), (3, "Flow")):
+        ws.cell(r, 2, label)
+        if unit_populated or r == 2:
+            ws.cell(r, 3, "bar")
+        _box(ws, r, range(3, 6))
+    ws["A2"] = "Process"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-u")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure", "Flow"]
+    assert _all_cells(parsed) == {"D2", "E2", "D3", "E3"}
+    assert not parsed.warnings
+
+
+def test_scalar_before_a_header_without_a_body_keeps_its_response_cell() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"] = "Offer number"
+    for col, head in enumerate(["Alpha", "Beta", "Gamma"], 1):
+        ws.cell(2, col, head)  # three text cells and an empty row after them: not a grid header
+    ws["A5"] = "Valid until"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-v")
+    assert {f.label: f.location for f in parsed.schema.fields}["Offer number"] == "Sheet!B1"
+
+
+def test_plain_single_item_grids_are_detected_but_scalar_rows_are_not() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["A1"], ws["B1"] = "Parameter", "Item 1"
+    ws["A2"], ws["A3"] = "Pressure", "Flow"
+    ws["A5"], ws["B5"] = "Parameter", "Item 1"
+    ws["A6"], ws["A7"] = "Weight", "Length"
+    ws["A9"], ws["B9"] = "Document no", "A-1234"
+    ws["A10"] = "Revision"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-w")
+    assert _cells(parsed, "Pressure") == ["B2"]
+    assert _cells(parsed, "Length") == ["B7"]
+    revision = next(f for f in parsed.schema.fields if f.label == "Revision")
+    assert not revision.per_line_item and revision.location == "Sheet!B10"
+    assert "B1" not in _all_cells(parsed) and "B5" not in _all_cells(parsed)
+
+
+def test_title_above_a_repeated_header_with_a_prefilled_first_row_is_never_a_field() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2"], ["Pressure", "Flow"])
+    ws["A4"] = "Mechanical data"
+    for col, head in enumerate(["Parameter", "Item 1", "Item 2"], 1):
+        ws.cell(5, col, head)
+    ws["A6"], ws["B6"], ws["C6"] = "Weight", "Steel", "Iron"
+    ws["A7"] = "Length"
+    _box(ws, 7, range(2, 4))
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-x")
+    assert "Mechanical data" not in [f.label for f in parsed.schema.fields]
+    assert not _all_cells(parsed) & {"B4", "C4"}
+    assert _cells(parsed, "Length") == ["B7", "C7"]
+    assert [w.location for w in parsed.warnings] == ["Sheet!A4"]  # title or field: reported
+
+
+def test_one_row_borderless_grid_before_a_repeated_header_keeps_its_field() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for r in (1, 3):
+        for col, head in enumerate(["Parameter", "Item 1", "Item 2"], 1):
+            ws.cell(r, col, head)
+    ws["A2"], ws["A4"] = "Pressure", "Weight"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-y")
+    assert _cells(parsed, "Pressure") == ["B2", "C2"]
+    assert _cells(parsed, "Weight") == ["B4", "C4"]
+    assert not _all_cells(parsed) & {"B3", "C3"}
+
+
+def test_label_column_with_a_blank_header_cell_is_found() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in ((1, "Section"), (3, "Item 1"), (4, "Item 2")):
+        ws.cell(1, col, head)
+    ws["A2"], ws["B2"], ws["B3"] = "Process", "Pressure", "Flow"
+    for r in (2, 3):
+        _box(ws, r, range(3, 5))
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-z")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure", "Flow"]
+    assert _all_cells(parsed) == {"C2", "D2", "C3", "D3"}
+    assert not parsed.warnings
+
+
+def test_placeholder_cells_do_not_count_as_label_text() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Parameter", "Minimum", "Maximum"], 1):
+        ws.cell(1, col, head)
+    for r, label in ((2, "Pressure"), (3, "Temperature")):
+        ws.cell(r, 1, label)
+        ws.cell(r, 2, "____")
+        ws.cell(r, 3, "...")
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-aa")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure", "Temperature"]
+    assert _all_cells(parsed) == {"B2", "C2", "B3", "C3"}
+
+
+def test_blank_context_column_does_not_make_a_completed_grid_a_warning() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    heads = ["Section", "Subsection", "Parameter", "Item 1", "Item 2"]
+    for col, head in enumerate(heads, 1):
+        ws.cell(1, col, head)
+    ws["A2"], ws["C2"] = "Process", "Pressure"
+    _box(ws, 2, range(4, 6))
+    for col, head in enumerate(heads, 1):
+        ws.cell(4, col, head)
+    ws["A5"], ws["C5"], ws["D5"], ws["E5"] = "Process", "Weight", "10", "12"
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-ab")
+    assert _cells(parsed, "Pressure") == ["D2", "E2"]
+    assert [s.label for s in parsed.skipped] == ["Weight"]
+    assert not parsed.warnings

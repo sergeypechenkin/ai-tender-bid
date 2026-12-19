@@ -39,14 +39,17 @@ from tests.unit.test_xlsx_template_parser import repeated_grids_workbook
 EXPECTED_CELLS = frozenset(f"{col}{row}" for col in "CDE" for row in (3, 4, 7, 8, 9))
 NOT_TARGETS = frozenset({"A1", "B1", "A2", "B2", "A5", "B5", "A6", "B6"})
 
+# "Item N" is reused by both grids, so a record only counts for a grid when it names the grid's
+# section ("Process", "Connection") as well.
 REV_A = [
-    "For Item 1, Pressure is 10 barg.",
-    "For Item 2, Temperature is 150 C.",
-    "For Item 1, Inlet size is 4 inch.",
-    "For Item 2, Material is A216 WCB.",
+    "In Process, Item 1 Pressure is 10 barg.",
+    "In Process, Item 2 Temperature is 150 C.",
+    "In Connection, Item 1 Inlet size is 4 inch.",
+    "In Connection, Item 2 Material is A216 WCB.",
     "PSV-301 has Inlet size 6 inch.",  # a tag no slot is named after
+    "Item 3 Pressure is 12 barg.",  # names an item shared by both grids but neither grid
 ]
-REV_B = ["For Item 2, Material is A351 CF8M."]
+REV_B = ["In Connection, Item 2 Material is A351 CF8M."]
 
 
 @dataclass(frozen=True)
@@ -84,8 +87,10 @@ LABELS = [
             Evidence("A351 CF8M", None, DOC_B, 1, REV_B[0], "B"),
         ),
     ),
-    # correct value, but the source names the item by a tag the form cannot express
+    # a correct-looking value that must stay unresolved: the source names the item by a tag the
+    # form cannot express (E7), or by a generic name shared by two grids without naming one (E3)
     Label("E7", "unattributable", (Evidence("6", "inch", DOC_A, 5, REV_A[4]),)),
+    Label("E3", "unattributable", (Evidence("12", "barg", DOC_A, 6, REV_A[5]),)),
 ]
 
 
@@ -113,8 +118,8 @@ class GridBenchmark:
             f"conflicts correct; {self.answered_correct}/{self.answered} slots correct overall",
             f"unverified `extracted` values: {self.unverified_extracted}",
             f"retrieval limitation: {self.unattributable_unresolved}/{self.unattributable} "
-            "tag-identified values left unresolved (the form's item names do not match the "
-            "source's)",
+            "values left as not_specified without a value (the form's item names do not match "
+            "the source's, or a generic item name shared by two grids is not tied to one)",
             f"shared extraction requests {self.requested} (field, item) pairs; "
             f"{self.slotless_requests} have no slot "
             "(every field is crossed with every grid's items)",
@@ -185,7 +190,14 @@ def _check(label: Label | None, value: FieldValue | None) -> bool:
     if value is None:
         return False
     if label.status == "unattributable":
-        return value.status is not Status.EXTRACTED
+        return (
+            value.status is Status.NOT_SPECIFIED
+            and value.value is None
+            and value.unit is None
+            and value.quote is None
+            and value.source_document is None
+            and not value.candidates
+        )
     if label.status == "conflict":
         expected = {
             (e.value, e.unit, e.document, e.page, e.revision, e.quote) for e in label.evidence
