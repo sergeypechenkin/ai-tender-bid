@@ -363,13 +363,14 @@ def processing_orchestration(context: OrchestrationContext) -> Generator[object,
                 if not _proceeds((yield record(step, results))):
                     return
         step = "writing"
-        results = yield from _fan_out(
+        templates_written = yield from _fan_out(
             context,
             retry,
-            [("write_template_activity", {**ids, "file_id": file_id}) for file_id, _ in templates]
-            + [("write_report_activity", dict(ids))],
+            [("write_template_activity", {**ids, "file_id": file_id}) for file_id, _ in templates],
         )
-        if not _proceeds((yield record(step, results))):
+        # The report reads the coverage each template write stored, so it runs after them.
+        report_written = yield from _fan_out(context, retry, [("write_report_activity", dict(ids))])
+        if not _proceeds((yield record(step, templates_written + report_written))):
             return
         step = "completion"
         yield context.call_activity_with_retry("processing_complete_activity", retry, ids)

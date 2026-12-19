@@ -89,6 +89,7 @@ from src.shared.usage import estimate_cost, merge_usage
 from src.suggestions.suggest import CatalogRetriever, record_rejections, suggest_fields
 from src.templates.docx_parser import DocxFormError, DocxFormParse, parse_docx_form
 from src.templates.xlsx_parser import ParsedXlsxTemplate, TemplateParseError, parse_xlsx_template
+from src.writers.coverage import TemplateCoverage, docx_coverage, xlsx_coverage
 from src.writers.docx_writer import write_docx_form
 from src.writers.summary_report import summary_report_bytes
 from src.writers.xlsx_writer import write_xlsx
@@ -135,6 +136,11 @@ KIND_SUMMARY_REPORT: Final = "summary_report"
 OUTPUT_KINDS: Final = (KIND_FILLED_TEMPLATE, KIND_DRAFT_ANSWERS, KIND_SUMMARY_REPORT)
 REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
+# Bump when a change to the evidence rules (extraction, role validation, answering) means stored
+# step results could differ; a retry then recomputes them instead of reusing the old ones.
+EVIDENCE_POLICY_VERSION: Final = "2"
+# Step results derived from the evidence rules; indexing depends on the files alone and is kept.
+_POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}\Z")
@@ -203,6 +209,16 @@ class AnswerArtifact(StepUsage):
     notes: list[str] = Field(default_factory=list)  # fixed, content-free remarks for the report
 
 
+class CoverageArtifact(BaseModel):
+    """Counts only: the writer outcome behind a saved form, for the report to read back."""
+
+    required: int = Field(ge=0)
+    extracted: int = Field(ge=0)
+    suggested: int = Field(ge=0)
+    profile: int = Field(ge=0)
+    skipped: int = Field(ge=0)
+
+
 class ProcessingStore(IndexOutputs, Protocol):
     async def write(self, path: str, data: bytes) -> None: ...
 
@@ -264,6 +280,11 @@ def indexed_path(package_id: str, file_id: str) -> str:
     return f"{WORK_PREFIX}/{package_id}/indexed/{file_id}.json"
 
 
+def policy_path(package_id: str) -> str:
+    _check(package_id)
+    return f"{WORK_PREFIX}/{package_id}/policy.json"
+
+
 def group_path(package_id: str, file_id: str, group_no: int) -> str:
     return _template_path(package_id, file_id, f"groups/{group_no}.json")
 
@@ -274,6 +295,10 @@ def suggestions_path(package_id: str, file_id: str) -> str:
 
 def answers_path(package_id: str, file_id: str) -> str:
     return _template_path(package_id, file_id, "answers.json")
+
+
+def coverage_path(package_id: str, file_id: str) -> str:
+    return _template_path(package_id, file_id, "coverage.json")
 
 
 def template_kind(file: PackageFile) -> Literal["xlsx", "docx"] | None:
@@ -544,17 +569,24 @@ async def _require_current(backend: ProcessingBackend, message: JobMessage) -> P
 def _sources(package: PreparedPackage) -> dict[str, PackageFile]:
     """Files whose content counts as source material, decided by role assignment.
 
-    A duplicate shares the extraction and index entries of its first copy. When the user marked
-    the first copy as a template but kept a duplicate as a source, the first copy's content is
-    used as that source (otherwise the only source copy would be dropped).
+    A duplicate shares the extraction and index entries of its first copy, so a source copy is
+    represented by its first copy. A file with the same bytes as a template to fill is never
+    evidence, whichever copy the user marked as the template: the form's own prompts would
+    otherwise be quoted back as its answers. Only identical bytes count; similar names or
+    distinct revisions stay usable.
     """
     by_id = {f.id: f for f in package.files}
+    templates = [f for f in package.files if f.role is FileRole.TEMPLATE_TO_FILL]
+    template_hashes = {f.sha256 for f in templates}
+    template_ids = {f.duplicate_of or f.id for f in templates}
     found: dict[str, PackageFile] = {}
     for file in package.files:
         if file.role is not FileRole.SOURCE:
             continue
         canonical = by_id.get(file.duplicate_of) if file.duplicate_of else file
         if canonical is None:
+            continue
+        if canonical.id in template_ids or {file.sha256, canonical.sha256} & template_hashes:
             continue
         if canonical.role is FileRole.SOURCE:
             found[canonical.id] = canonical
@@ -738,6 +770,32 @@ def _named(files: Sequence[PackageFile]) -> str:
 # --- activities -----------------------------------------------------------------------------
 
 
+async def _apply_evidence_policy(backend: ProcessingBackend, package_id: str, job: Job) -> None:
+    """Discard stored step results made under another evidence-policy version.
+
+    A retry reuses a package's stored results, so results from before a rule change (for example
+    a value later rejected as the wrong party's) would otherwise reach the writer unchecked.
+    Repeatable: the marker is written last, so an interrupted cleanup runs again.
+    """
+    marker = policy_path(package_id)
+    if await backend.outputs.read(marker) == EVIDENCE_POLICY_VERSION.encode():
+        return
+    store = backend.outputs
+    await store.delete_prefix(summary_path(package_id))
+    await store.delete_prefix(f"{WORK_PREFIX}/{package_id}/templates/")
+    for step in (*_POLICY_STEPS, "writing"):
+        await store.delete_prefix(step_path(package_id, step))
+        if step in job.completed_steps:
+            job.completed_steps.remove(step)
+        reset_stage(job, step)
+    await _remove_outputs(backend, package_id)
+    # The reset list is saved before the marker: once the marker is current the cleanup is not
+    # repeated, so a Job still listing these steps as done would skip work whose results are gone.
+    await backend.save_job(job)
+    await store.write(marker, EVIDENCE_POLICY_VERSION.encode())
+    log.info("processing.policy_cutover", package_id=package_id, job_id=job.job_id)
+
+
 async def start_processing(
     message: JobMessage, backend: ProcessingBackend, settings: Settings
 ) -> Plan:
@@ -756,6 +814,7 @@ async def start_processing(
         if _cancel_requested(package, message.job_id):
             await _cancel(backend, job)
             return Plan(stop=True)
+        await _apply_evidence_policy(backend, package.id, job)
         records = await _records(backend.outputs, package.id)
         _sync(job, records, settings, _job_issues(package, records))
         # A retry carries the earlier attempt's list; its writing is done only once written again.
@@ -1036,6 +1095,27 @@ async def answer_template(
         return _usage_of(artifact)
 
 
+def _fill_template(
+    template: LoadedTemplate, values: Sequence[FieldValue]
+) -> tuple[bytes, TemplateCoverage]:
+    """Run the deterministic writer; its outcome, not the proposal, decides answer coverage."""
+    if template.kind == "xlsx" and template.xlsx is not None:
+        slots = template.xlsx.slots
+        exposed: list[FieldValue] = []
+        unplaced: list[FieldValue] = []
+        for v in values:
+            has_slot = v.line_item_key is None or v.line_item_key in slots.get(v.field_id, {})
+            (exposed if has_slot else unplaced).append(v)
+        result = write_xlsx(template.data, template.xlsx, exposed, unplaced)
+        return result.content, xlsx_coverage(template.xlsx, values, result.written)
+    if template.docx is not None:
+        docx_result = write_docx_form(template.data, template.docx, values)
+        return docx_result.content, docx_coverage(
+            template.data, template.docx, values, docx_result.written
+        )
+    raise ValueError("Unsupported template format")
+
+
 async def write_template(
     message: JobMessage, file_id: str, backend: ProcessingBackend, settings: Settings
 ) -> StepUsage:
@@ -1045,20 +1125,21 @@ async def write_template(
         package = await _require_current(backend, message)
         template = await _load_template(backend, package, file_id)
         answers = await _require(backend.outputs, answers_path(package.id, file_id), AnswerArtifact)
-        if template.kind == "xlsx" and template.xlsx is not None:
-            slots = template.xlsx.slots
-            exposed: list[FieldValue] = []
-            unplaced: list[FieldValue] = []
-            for v in answers.values:
-                has_slot = v.line_item_key is None or v.line_item_key in slots.get(v.field_id, {})
-                (exposed if has_slot else unplaced).append(v)
-            content = write_xlsx(template.data, template.xlsx, exposed, unplaced).content
-        elif template.docx is not None:
-            content = write_docx_form(template.data, template.docx, answers.values).content
-        else:
-            raise ValueError("Unsupported template format")
+        content, coverage = _fill_template(template, answers.values)
         kind, name = output_names(package.files)[file_id]
         await backend.outputs.write(output_path(package.id, kind, name), content)
+        # The report reads the outcome of this very write; a retry rewrites identical counts.
+        await _write(
+            backend.outputs,
+            coverage_path(package.id, file_id),
+            CoverageArtifact(
+                required=coverage.required,
+                extracted=coverage.extracted,
+                suggested=coverage.suggested,
+                profile=coverage.profile,
+                skipped=coverage.skipped,
+            ),
+        )
         await record_unit(backend, message, "writing", file_id, step="writing")
         return StepUsage(seconds=time.monotonic() - started)
 
@@ -1073,6 +1154,8 @@ async def write_report(
         summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
+        coverage: list[tuple[str, TemplateCoverage]] = []
+        names = output_names(package.files)
         notes: list[str] = list(summary.notes)
         notes.extend(
             _excluded_notes(_job_issues(package, await _records(backend.outputs, package.id)))
@@ -1091,8 +1174,12 @@ async def write_report(
                 v.model_copy(update={"field_id": f"t{number}:{v.field_id}"}) for v in answers.values
             )
             notes.extend(answers.notes)
+            saved = await _require(
+                backend.outputs, coverage_path(package.id, file.id), CoverageArtifact
+            )
+            coverage.append((names[file.id][1], TemplateCoverage(**saved.model_dump())))
         content = summary_report_bytes(
-            summary.summary, values, labels, drafts=summary.drafts, notes=notes
+            summary.summary, values, labels, drafts=summary.drafts, notes=notes, coverage=coverage
         )
         await backend.outputs.write(
             output_path(package.id, KIND_SUMMARY_REPORT, REPORT_NAME), content

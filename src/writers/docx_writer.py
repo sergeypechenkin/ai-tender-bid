@@ -263,6 +263,9 @@ def _writable(cell: _Cell) -> bool:
     return not text or _is_marker(text)
 
 
+is_writable_cell = _writable
+
+
 def _put(cell: _Cell, text: str) -> Run:
     """Append text to a writable cell; an original marker is kept and the text follows it."""
     existing = _cell_text(cell)

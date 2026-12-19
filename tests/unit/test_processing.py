@@ -27,12 +27,15 @@ from openpyxl import load_workbook
 from src.commercial.model import ModelResponse
 from src.extraction.fields import FieldKey
 from src.functions.processing import (
+    EVIDENCE_POLICY_VERSION,
     REPORT_NAME,
     AnswerArtifact,
     SummaryArtifact,
     answers_path,
+    coverage_path,
     group_path,
     output_names,
+    policy_path,
     step_path,
     summary_path,
     template_kind,
@@ -484,7 +487,11 @@ async def test_pipeline_produces_all_outputs_and_a_complete_job(
         assert _check_filled_workbook(filled) >= 1
     else:
         assert Document(io.BytesIO(filled)).tables
-    assert Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    coverage_rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert coverage_rows[0][:3] == ["Template", "Detected required slots", "Answered"]
+    assert coverage_rows[-1][0] == "Package total" and int(coverage_rows[-1][1]) >= 1
+    assert coverage_rows[-1][6].endswith("%")
 
     answers = AnswerArtifact.model_validate_json(
         world.outputs.blobs[answers_path(PACKAGE_ID, template_id)]
@@ -692,6 +699,32 @@ async def test_every_activity_is_safe_to_replay(
     assert summary_path(PACKAGE_ID) in paths and group_path(PACKAGE_ID, template, 0) in paths
 
 
+async def test_report_reads_the_coverage_stored_by_the_template_write(
+    world_run: Callable[..., Any], functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    run = await world_run(world)
+    assert run.calls.index("write_template_activity") < run.calls.index("write_report_activity")
+    path = coverage_path(PACKAGE_ID, world.template_ids()[0])
+    assert set(json.loads(world.outputs.blobs[path])) == {
+        "required",
+        "extracted",
+        "suggested",
+        "profile",
+        "skipped",
+    }
+    world.outputs.blobs[path] = json.dumps(
+        {"required": 8, "extracted": 2, "suggested": 0, "profile": 0, "skipped": 1}
+    ).encode()
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["write_report_activity"]({"package_id": PACKAGE_ID, "job_id": JOB_ID})
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    row = [c.text for c in report.tables[0].rows[1].cells]
+    assert row[1:3] == ["8", "2"] and row[6] == "25.0%"
+
+
 async def test_a_retry_attempt_skips_recorded_steps_and_never_double_counts(
     world_run: Callable[..., Any],
 ) -> None:
@@ -895,6 +928,72 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert world.jobs[JOB_ID].status is JobStatus.CANCELLED  # the earlier attempt stays as it ended
     prompts = [u.prompt_version for u in done.token_usage]
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
+
+
+async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    template = world.template_ids()[0]
+    stale = [summary_path(PACKAGE_ID), group_path(PACKAGE_ID, template, 0)]
+    blobs = world.outputs.blobs
+    assert all(p in blobs for p in stale)
+    assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
+
+    # Results saved by an earlier release carry no marker for the current policy.
+    blobs[policy_path(PACKAGE_ID)] = b"1"
+    docs, extraction_calls = len(world.index.docs), len(world.field_model.payloads)
+    retry_of(world, JOB_ID, "proc-2")
+    run = await world_run(world, "proc-2")
+
+    done = world.jobs["proc-2"]
+    assert done.status is JobStatus.SUCCEEDED and done.completed_steps == list(STEPS)
+    assert "summary_activity" in run.calls and "extract_group_activity" in run.calls
+    assert "index_activity" not in run.calls and len(world.index.docs) == docs
+    assert len(world.field_model.payloads) > extraction_calls
+    assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
+
+    # Under the current policy the next retry reuses what is recorded.
+    retry_of(world, "proc-2", "proc-3")
+    again = await world_run(world, "proc-3")
+    assert not any(c in again.calls for c in ("summary_activity", "extract_group_activity"))
+
+
+async def test_a_stop_during_the_policy_cutover_cannot_keep_deleted_steps_marked_done(
+    functions: dict[str, Any], world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    blobs = world.outputs.blobs
+    blobs[policy_path(PACKAGE_ID)] = b"1"  # results saved by an earlier release
+    retry_of(world, JOB_ID, "proc-2")
+    assert "summary" in world.jobs["proc-2"].completed_steps
+
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    real = world.outputs.write
+
+    async def stop_at_marker(path: str, data: bytes, *args: Any, **kwargs: Any) -> Any:
+        if path == policy_path(PACKAGE_ID):
+            raise RuntimeError("host stopped")
+        return await real(path, data, *args, **kwargs)
+
+    world.outputs.write = stop_at_marker  # type: ignore[method-assign]
+    ids = {"package_id": PACKAGE_ID, "job_id": "proc-2"}
+    with pytest.raises(RuntimeError):
+        await functions["processing_start_activity"](ids)
+    assert summary_path(PACKAGE_ID) not in blobs
+    assert world.jobs["proc-2"].completed_steps == ["template_parsing", "indexing"]
+
+    # The same window with the marker already current: the persisted list is what matters.
+    world.outputs.write = real  # type: ignore[method-assign]
+    run = await world_run(world, "proc-2")
+    assert world.jobs["proc-2"].status is JobStatus.SUCCEEDED
+    assert world.jobs["proc-2"].completed_steps == list(STEPS)
+    assert "summary_activity" in run.calls and "extract_group_activity" in run.calls
+    assert "index_activity" not in run.calls
 
 
 async def test_a_cancel_during_template_parsing_is_honoured_before_any_other_work(
@@ -1208,28 +1307,45 @@ async def test_failing_a_job_needs_no_search_or_foundry_client(
     assert world.services_started == 0
 
 
-async def test_a_duplicate_keeps_the_only_source_when_its_first_copy_is_a_template(
+async def test_a_copy_of_the_template_is_never_source_evidence_in_either_direction(
     world_run: Callable[..., Any],
 ) -> None:
     from src.functions.processing import _sources
 
     world = build_world("package_b_docx_form")
-    sources = [f for f in world.package.files if f.role is FileRole.SOURCE]
-    first = sources[0]
-    copy = first.model_copy(update={"id": "s9", "name": "copy.docx", "duplicate_of": first.id})
-    world.package.files.append(copy)
-    assert set(_sources(world.package)) == {f.id for f in sources}  # first copy is a source
+    files = world.package.files
+    template = next(f for f in files if f.role is FileRole.TEMPLATE_TO_FILL)
+    others = [f for f in files if f.role is FileRole.SOURCE]
+    unrelated = {f.id for f in others}
+    assert unrelated and set(_sources(world.package)) == unrelated
 
-    # The user marks the first copy as a form and keeps the duplicate as the source.
-    first.role = FileRole.TEMPLATE_TO_FILL
-    promoted = _sources(world.package)
-    assert first.id in promoted and promoted[first.id].role is FileRole.SOURCE
-    assert promoted[first.id].duplicate_of is None and "s9" not in promoted
-    assert {f.id for f in sources[1:]} <= set(promoted)
+    # The user selected the first copy as the form; the identical duplicate stays a source.
+    copy = template.model_copy(
+        update={
+            "id": "s9",
+            "name": "copy.docx",
+            "role": FileRole.SOURCE,
+            "duplicate_of": template.id,
+        }
+    )
+    files.append(copy)
+    assert set(_sources(world.package)) == unrelated
 
-    # Only duplicates of templates are promoted: a duplicate of a missing file is ignored.
-    copy.duplicate_of = "missing"
-    assert first.id not in _sources(world.package)
+    # The user selected the duplicate as the form; its first copy is marked as a source.
+    template.role, copy.role = FileRole.SOURCE, FileRole.TEMPLATE_TO_FILL
+    assert set(_sources(world.package)) == unrelated
+
+    # A distinct revision with a similar name (different bytes) is not a copy and stays usable.
+    revision = template.model_copy(
+        update={"id": "s10", "name": template.name, "sha256": "0" * 64, "duplicate_of": None}
+    )
+    files.append(revision)
+    assert set(_sources(world.package)) == unrelated | {"s10"}
+
+    # A source that is a duplicate of an unrelated source is still represented by its first copy.
+    twin = others[0].model_copy(update={"id": "s11", "duplicate_of": others[0].id})
+    files.append(twin)
+    assert set(_sources(world.package)) == unrelated | {"s10"}
 
 
 async def test_index_replay_does_not_embed_again(
@@ -1270,6 +1386,67 @@ async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
     assert any(
         "No writable slot" in str(cell) for row in sheet.iter_rows(values_only=True) for cell in row
     )
+
+
+async def test_same_named_templates_get_distinct_coverage_rows(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    original = next(f for f in world.package.files if f.role is FileRole.TEMPLATE_TO_FILL)
+    copy = original.model_copy(update={"id": "t-copy", "name": f"other/{original.name}"})
+    world.package.files.append(copy)
+    world.prepared[copy.id] = world.prepared[original.id]
+    await world_run(world)
+    assert world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    labels = [r.cells[0].text for r in report.tables[0].rows[1:-1]]
+    expected = {name for _, name in output_names(world.package.files).values()}
+    assert len(labels) == 2 and set(labels) == expected
+
+
+async def test_a_template_without_detected_slots_reports_not_applicable_coverage(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing as processing
+
+    real = processing.parse_template
+
+    def no_slots(file: PackageFile, data: bytes) -> Any:
+        template = real(file, data)
+        assert template.xlsx is not None
+        template.xlsx.schema.fields.clear()
+        template.xlsx.slots.clear()
+        return template
+
+    world = build_world("package_a_xlsx_quote")
+    monkeypatch.setattr(processing, "parse_template", no_slots)
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
+
+
+async def test_a_static_only_docx_form_reports_not_applicable_coverage(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    template_id = world.template_ids()[0]
+    static = Document()
+    static.add_paragraph("General conditions. No response is requested in this document.")
+    buffer = io.BytesIO()
+    static.save(buffer)
+    data = buffer.getvalue()
+    world.prepared[template_id] = data
+    file = next(f for f in world.package.files if f.id == template_id)
+    file.sha256 = hashlib.sha256(data).hexdigest()
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
 
 
 async def test_unplaced_drafts_and_form_notes_reach_the_downloadable_report(

@@ -78,6 +78,8 @@ class WriteIssue:
 class XlsxWriteResult:
     content: bytes
     issues: list[WriteIssue] = field(default_factory=list)
+    # (field_id, line_item_key) of every cell that actually received text or a number
+    written: list[tuple[str, str | None]] = field(default_factory=list)
 
 
 def write_xlsx(
@@ -109,12 +111,15 @@ def write_xlsx(
 
     rows: list[list[Any]] = []
     issues: list[WriteIssue] = []
+    written_keys: list[tuple[str, str | None]] = []
     for value, fdef, (sheet, cell_ref) in targets:
         if sheet not in wb.sheetnames:
             raise XlsxWriteError(f"sheet {sheet!r} not found in workbook")
         cell = wb[sheet][cell_ref]
         written, issue, _ = _fill_cell(cell, fdef, value)
         location = f"{sheet}!{cell_ref}"
+        if written:
+            written_keys.append((value.field_id, value.line_item_key))
         if issue:
             issues.append(WriteIssue(location, value.field_id, value.line_item_key, issue))
         rows.append(_source_row(location, fdef, value, written, issue))
@@ -135,7 +140,7 @@ def write_xlsx(
     _add_sources_sheet(wb, rows)
     out = io.BytesIO()
     wb.save(out)
-    return XlsxWriteResult(content=out.getvalue(), issues=issues)
+    return XlsxWriteResult(content=out.getvalue(), issues=issues, written=written_keys)
 
 
 def _resolve(
@@ -164,6 +169,9 @@ def _resolve(
 
 def _clean(text: str) -> str:
     return _CONTROL_CHARS.sub("", text)
+
+
+clean_cell_text = _clean
 
 
 def _set_text(cell: Cell, text: str) -> None:
