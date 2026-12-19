@@ -146,7 +146,8 @@
         "designation_not_established",
         "designation_not_bound",
         "entry_names_open_designation",
-        "catalog_conflict"
+        "catalog_conflict",
+        "no_basis_to_look_up"
       ],
       "title": "RejectionReason",
       "type": "string"

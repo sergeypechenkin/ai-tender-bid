@@ -182,7 +182,7 @@ def provenance(v: FieldValue) -> str:
         parts.append(f'Quote: "{v.quote}"')
     elif v.status is Status.SUGGESTED and v.catalog_reference:
         ref = v.catalog_reference
-        parts.append(f"Catalog: {ref.document}, {_where(ref.page, ref.locator)}")
+        parts.append(f"Catalog: {ref.display()}")
     elif v.status is Status.PROFILE:
         parts.append(f"Manufacturer profile: {v.profile_reference}")
     elif v.status is Status.CONFLICT:
@@ -194,8 +194,8 @@ def provenance(v: FieldValue) -> str:
                 f"Candidate {i}: {c.value}{unit} ({c.source_document}{rev}, "
                 f"{_where(c.page, c.locator)}){quote}"
             )
-    if v.notes:
-        parts.append(f"Notes: {v.notes}")
+    if notes := v.display_notes():
+        parts.append(f"Notes: {notes}")
     return "; ".join(parts) if v.status is not Status.CONFLICT else "\n".join(parts)
 
 

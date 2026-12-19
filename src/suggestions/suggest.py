@@ -31,7 +31,7 @@ import json
 import re
 import time
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, NamedTuple, Protocol
@@ -551,6 +551,9 @@ class SuggestionOutcome:
     excluded: list[ExcludedPassage] = field(default_factory=list)  # rejected by the content filter
     # Reason code of every dropped finding per slot, whether or not the slot got a suggestion.
     reasons: dict[FieldKey, list[RejectionReason]] = field(default_factory=dict)
+    # Open line-item slots with no suggestion and no dropped finding, whose item has no
+    # established designation to look the catalog up by (not a rejection; never counted as one).
+    no_basis: set[FieldKey] = field(default_factory=set)
     duration_seconds: float = 0.0
 
     def merge(self, other: SuggestionOutcome) -> None:
@@ -562,12 +565,38 @@ class SuggestionOutcome:
         self.excluded.extend(p for p in other.excluded if p not in self.excluded)
         for key, codes in other.reasons.items():
             self.reasons.setdefault(key, []).extend(codes)
+        self.no_basis |= other.no_basis
         self.duration_seconds += other.duration_seconds
 
     def rejection_counts(self) -> dict[str, int]:
         """Dropped findings per reason code (counts only)."""
         counts = Counter(r.value for codes in self.reasons.values() for r in codes)
         return dict(sorted(counts.items()))
+
+
+def _mark_no_basis(
+    outcome: SuggestionOutcome,
+    group: FieldGroup,
+    known: Sequence[Mapping[str, str | None]],
+    unresolved: Sequence[FieldDef] | None,
+) -> None:
+    """Flag open line-item slots that got neither a suggestion nor a reason code.
+
+    The catalog is looked up through the item's established designation (SUG-04). Without one,
+    or while another designation of the item is still open, there is nothing to select an entry
+    by, and the reviewer is told so instead of seeing an unexplained ``not_specified``.
+    """
+    if group.line_item is None:
+        return
+    pool = [g for g in group.fields if not _is_quantity(g)] if unresolved is None else unresolved
+    identified = any(_is_designation(k) for k in known)
+    made = {(s.field_id, s.line_item_key) for s in outcome.suggestions}
+    for f in group.fields:
+        key = group.key(f)
+        if key in made or key in outcome.reasons:
+            continue
+        if not identified or any(g.field_id != f.field_id for g in pool):
+            outcome.no_basis.add(key)
 
 
 async def suggest_group(
@@ -587,6 +616,30 @@ async def suggest_group(
 
     Raises ``ModelOutputError`` on invalid model output so the activity is retried.
     """
+    outcome = await _suggest_group(
+        group,
+        known,
+        catalog=catalog,
+        embedder=embedder,
+        model=model,
+        settings=settings,
+        unresolved=unresolved,
+    )
+    usable = replace(group, fields=tuple(f for f in group.fields if suggestable_field(f)))
+    _mark_no_basis(outcome, usable, known, unresolved)
+    return outcome
+
+
+async def _suggest_group(
+    group: FieldGroup,
+    known: Sequence[Mapping[str, str | None]],
+    *,
+    catalog: CatalogRetriever,
+    embedder: Embedder,
+    model: FieldExtractor,
+    settings: Settings,
+    unresolved: Sequence[FieldDef] | None = None,
+) -> SuggestionOutcome:
     started = time.monotonic()
     outcome = SuggestionOutcome()
     group = replace(group, fields=tuple(f for f in group.fields if suggestable_field(f)))
@@ -703,20 +756,26 @@ async def suggest_fields(
 
 
 def record_rejections(
-    values: Sequence[FieldValue], reasons: Mapping[FieldKey, Sequence[RejectionReason]]
+    values: Sequence[FieldValue],
+    reasons: Mapping[FieldKey, Sequence[RejectionReason]],
+    no_basis: Collection[FieldKey] = (),
 ) -> list[FieldValue]:
     """``values`` with the reason code of every dropped catalog finding added to their slot.
 
     Codes only: they show on the slot even when no suggestion was made, so a value the catalog
     could not provide is explained next to the tender value, ``VTA``/``VTC`` marker or
-    ``not_specified`` it leaves unchanged.
+    ``not_specified`` it leaves unchanged. ``no_basis`` slots get ``no_basis_to_look_up``.
     """
-    return [
-        v.model_copy(update={"rejected_reasons": [*v.rejected_reasons, *codes]})
-        if (codes := reasons.get((v.field_id, v.line_item_key)))
-        else v
-        for v in values
-    ]
+    recorded: list[FieldValue] = []
+    for v in values:
+        key = (v.field_id, v.line_item_key)
+        codes = [*reasons.get(key, ())]
+        if key in no_basis and RejectionReason.NO_BASIS_TO_LOOK_UP not in v.rejected_reasons:
+            codes.append(RejectionReason.NO_BASIS_TO_LOOK_UP)
+        recorded.append(
+            v.model_copy(update={"rejected_reasons": [*v.rejected_reasons, *codes]}) if codes else v
+        )
+    return recorded
 
 
 def apply_suggestions(
@@ -746,11 +805,10 @@ def apply_suggestions(
         elif v.status in MARKER_STATUSES:
             ref = offer.catalog_reference
             assert ref is not None  # validated above
-            where = f"page {ref.page}" if ref.page is not None else ref.locator
             shown = " ".join(p for p in (offer.value, offer.unit) if p)
             note = (
                 f"Catalog suggestion (not applied; {v.status.value.upper()} marker kept): "
-                f"{shown} ({ref.document}, {where})."
+                f"{shown} ({ref.display()})."
             )
             if note in (v.notes or ""):  # already applied: keep re-runs idempotent
                 merged.append(v)

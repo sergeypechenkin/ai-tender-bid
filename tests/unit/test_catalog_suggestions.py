@@ -47,6 +47,7 @@ from src.suggestions.suggest import (
     apply_suggestions,
     decide,
     eligible_keys,
+    record_rejections,
     suggest_fields,
     suggest_group,
 )
@@ -292,7 +293,8 @@ async def test_suggestions_carry_a_catalog_reference_and_markers_survive() -> No
     kept = merged[("orifice", "PSV-103")]  # marker kept, suggestion recorded next to it
     assert kept.status is Status.VTA and kept.value is None and kept.catalog_reference is None
     assert "not applied" in (kept.notes or "") and "VTA" in (kept.notes or "")
-    assert "J" in (kept.notes or "") and PDF in (kept.notes or "")
+    assert "J" in (kept.notes or "") and "product_catalog.pdf, page 2" in (kept.notes or "")
+    assert PDF not in (kept.notes or "")  # the folder prefix is not shown
     assert merged[("body_material", "PSV-103")].status is Status.VTC  # nothing offered: unchanged
     assert merged[("outlet_size", "PSV-103")].status is Status.NOT_SPECIFIED  # no match: unchanged
     assert len(merged) == len(values)
@@ -341,6 +343,39 @@ async def test_no_match_and_empty_catalog_produce_nothing_and_keep_markers() -> 
     assert merged[("orifice", "PSV-103")].status is Status.VTA
     assert merged[("body_material", "PSV-103")].status is Status.VTC
     assert merged[("outlet_size", "PSV-102")].status is Status.NOT_SPECIFIED
+
+
+async def test_a_slot_without_a_basis_to_look_up_is_explained_not_counted_as_dropped() -> None:
+    values = package_a_values()
+    for catalog in (None, OverlapCatalog()):  # model found nothing; empty catalog
+        outcome = await run(ScriptedModel({}), values, catalog)
+        # PSV-103's orifice and body material are still VTA/VTC: nothing identifies its entry.
+        assert ("outlet_size", "PSV-103") in outcome.no_basis
+        assert ("outlet_size", "PSV-102") not in outcome.no_basis  # item fully identified
+        assert all(key[1] is not None for key in outcome.no_basis)
+        assert outcome.rejection_counts() == {} and outcome.rejected_findings == 0
+
+        final = by_key(record_rejections(values, outcome.reasons, outcome.no_basis))
+        d19 = final[("outlet_size", "PSV-103")]
+        assert d19.status is Status.NOT_SPECIFIED and d19.value is None
+        assert d19.rejected_reasons == [RejectionReason.NO_BASIS_TO_LOOK_UP]
+        note = d19.display_notes() or ""
+        assert note.startswith("No catalog suggestion: ") and "Orifice" not in note
+        assert final[("outlet_size", "PSV-102")].display_notes() is None
+
+
+async def test_a_slot_with_a_suggestion_or_a_dropped_finding_is_not_marked_no_basis() -> None:
+    values = package_a_values()
+    outcome = await run(ScriptedModel({**GOOD, **MISATTRIBUTED}), values)
+    assert ("orifice", "PSV-103") not in outcome.no_basis  # suggested
+    assert ("outlet_size", "PSV-103") not in outcome.no_basis  # dropped finding has its own code
+    assert ("outlet_size", "PSV-103") in outcome.reasons
+    final = by_key(record_rejections(values, outcome.reasons, outcome.no_basis))
+    assert (
+        RejectionReason.NO_BASIS_TO_LOOK_UP
+        not in final[("outlet_size", "PSV-103")].rejected_reasons
+    )
+    assert "No catalog suggestion: " in (final[("outlet_size", "PSV-103")].display_notes() or "")
 
 
 # --------------------------------------------------------------------------------------
@@ -872,7 +907,7 @@ def test_apply_keeps_a_marker_even_when_the_suggestion_has_a_value() -> None:
     (kept,) = apply_suggestions([marker], [suggestion_for("outlet_size", None)])
     assert kept.status is Status.VTC and kept.value is None and kept.catalog_reference is None
     assert "Original template marker VTC preserved." in (kept.notes or "")
-    assert "6 inch" in (kept.notes or "") and "catalog/doc.pdf" in (kept.notes or "")
+    assert "6 inch" in (kept.notes or "") and "(doc.pdf, page 1)" in (kept.notes or "")
 
 
 def test_apply_refuses_anything_that_is_not_a_referenced_suggestion() -> None:

@@ -65,8 +65,7 @@ def field_value_source(fv: FieldValue) -> str:
     if fv.status is Status.EXTRACTED:
         return format_source(fv.source_document, fv.page, fv.locator)
     if fv.status is Status.SUGGESTED and fv.catalog_reference is not None:
-        ref = fv.catalog_reference
-        return "Catalog: " + format_source(ref.document, ref.page, ref.locator)
+        return "Catalog: " + fv.catalog_reference.display()
     if fv.status is Status.PROFILE and fv.profile_reference:
         return f"Manufacturer profile: {fv.profile_reference}"
     if fv.status is Status.CONFLICT:
@@ -197,7 +196,7 @@ def _field_values_section(
                 fv.status.value,
                 (fv.value or "") + (f" {fv.unit}" if fv.value and fv.unit else ""),
                 field_value_source(fv),
-                fv.notes or "",
+                fv.display_notes() or "",
             ]
             for fv in matching
         ],

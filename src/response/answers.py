@@ -439,7 +439,7 @@ def _marker_with_suggestion(marker: FieldValue, suggestion: FieldValue) -> Field
     assert ref is not None
     note = (
         f"Catalog suggestion, not applied because the marker stands: {suggestion.value} "
-        f"({ref.document}, {_where(ref.page, ref.locator)})."
+        f"({ref.display()})."
     )
     return marker.model_copy(
         update={

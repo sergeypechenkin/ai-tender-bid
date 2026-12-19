@@ -887,7 +887,7 @@ async def suggest_template(
             settings=settings,
         )
         artifact = SuggestionArtifact(
-            values=record_rejections(values, outcome.reasons),
+            values=record_rejections(values, outcome.reasons, outcome.no_basis),
             suggestions=outcome.suggestions,
             usage=_labelled(outcome.token_usage, "catalog_suggestion"),
             seconds=outcome.duration_seconds,

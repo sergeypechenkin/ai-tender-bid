@@ -181,6 +181,41 @@ def test_markers_need_no_invented_source() -> None:
         assert _fv(status).source_document is None
 
 
+def test_catalog_reference_shows_the_plain_file_name_and_keeps_the_blob_path() -> None:
+    ref = CatalogReference(document="6773156c77cf4fc9adc420cee8f2405b/product_catalog.pdf", page=2)
+    assert ref.display() == "product_catalog.pdf, page 2"
+    assert ref.document.startswith("6773156c77cf4fc9adc420cee8f2405b/")
+    assert CatalogReference(document="a/b/c.xlsx", locator="Sheet1!B4").display() == (
+        "c.xlsx, Sheet1!B4"
+    )
+    assert CatalogReference(document="plain.pdf", page=1).display() == "plain.pdf, page 1"
+
+
+def test_a_not_specified_slot_explains_why_no_catalog_suggestion_was_made() -> None:
+    no_basis = _fv(Status.NOT_SPECIFIED, notes="Kept.", rejected_reasons=["no_basis_to_look_up"])
+    note = no_basis.no_suggestion_note()
+    assert note is not None and note.startswith("No catalog suggestion: ")
+    assert "not established in the tender or is awaiting Manufacturer advice" in note
+    assert no_basis.display_notes() == f"Kept. {note}"
+    assert no_basis.rejection_issue() is None  # nothing was dropped
+
+    dropped = _fv(
+        Status.NOT_SPECIFIED,
+        rejected_reasons=["no_identifying_claim", "designation_not_bound", "unit_mismatch"],
+    )
+    assert dropped.no_suggestion_note() == (
+        "No catalog suggestion: a catalog entry could not be tied to the line item's "
+        "established attributes."
+    )  # one sentence per distinct reason; shared extraction codes are not narrated
+    assert dropped.rejection_issue() == (
+        "Dropped finding(s): no_identifying_claim, designation_not_bound, unit_mismatch"
+    )
+    assert _fv(Status.NOT_SPECIFIED).display_notes() is None
+    assert _fv(Status.NOT_SPECIFIED, rejected_reasons=["unit_mismatch"]).display_notes() is None
+    marker = _fv(Status.VTA, notes="M", rejected_reasons=["no_basis_to_look_up"])
+    assert marker.display_notes() == "M"  # only a not_specified slot is explained
+
+
 def test_profile_rejects_bad_days_and_blank_values() -> None:
     data = ManufacturerProfile.tbd().model_dump()
     for bad in (0, -5, "soon"):

@@ -276,7 +276,7 @@ def _provenance_lines(fdef: FieldDef, v: FieldValue, issue: str | None) -> list[
         lines.append(f'Quote: "{v.quote}"')
     elif v.status is Status.SUGGESTED and v.catalog_reference:
         ref = v.catalog_reference
-        lines.append(f"Catalog reference: {ref.document}, {_where(ref.page, ref.locator)}")
+        lines.append(f"Catalog reference: {ref.display()}")
     elif v.status is Status.PROFILE:
         lines.append(f"Profile reference: {v.profile_reference}")
     elif v.status is Status.CONFLICT:
@@ -285,8 +285,8 @@ def _provenance_lines(fdef: FieldDef, v: FieldValue, issue: str | None) -> list[
             unit = f" {c.unit}" if c.unit else ""
             rev = f", revision {c.revision}" if c.revision else ""
             lines.append(f"Candidate {i}: {c.value}{unit} ({c.source_document}, {where}{rev})")
-    if v.notes:
-        lines.append(f"Notes: {v.notes}")
+    if notes := v.display_notes():
+        lines.append(f"Notes: {notes}")
     if issue:
         lines.append(f"Issue: {issue}")
     return lines
@@ -322,8 +322,8 @@ def _source_row(
         location, fdef.label, v.line_item_key, v.status.value, v.value, v.unit,
         "yes" if written else "no", v.source_document, v.page, v.locator, v.quote,
         v.quote_verified if v.status is Status.EXTRACTED else None,
-        f"{ref.document}, {_where(ref.page, ref.locator)}" if ref else None,
-        v.profile_reference, candidates or None, v.notes,
+        ref.display() if ref else None,
+        v.profile_reference, candidates or None, v.display_notes(),
         "; ".join(p for p in (issue, v.rejection_issue()) if p) or None,
     ]  # fmt: skip
 
