@@ -38,12 +38,12 @@ from src.extraction.conflicts import Observation, detect_conflicts, to_field_val
 from src.extraction.quotes import (
     is_number,
     quote_in_text,
-    record_containing,
     record_mentions,
+    row_containing,
     scope_mentions_only,
     value_in_quote,
 )
-from src.extraction.roles import role_failure
+from src.extraction.roles import is_manufacturer_signature, role_failure, signature_decision
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -221,6 +221,7 @@ class FieldGroup:
     # Source identifiers of every line item of the template: heading-scoped evidence needs to
     # know which other items a page or section must not name.
     peers: tuple[str, ...] = ()
+    section_title: str | None = None
 
     def key(self, field_def: FieldDef) -> FieldKey:
         return (field_def.field_id, self.line_item.key if self.line_item else None)
@@ -281,13 +282,14 @@ def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[F
 
     groups: list[FieldGroup] = []
     peers = tuple(source_identifier(i.key) for i in schema.line_items)
+    titles = {s.section_id: s.title for s in schema.sections}
 
     def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
         key = item.key if item else None
         wanted = [f for f in fields if (f.field_id, key) not in skip]
         for start in range(0, len(wanted), MAX_FIELDS_PER_CALL):
             batch = tuple(wanted[start : start + MAX_FIELDS_PER_CALL])
-            groups.append(FieldGroup(section, batch, item, peers))
+            groups.append(FieldGroup(section, batch, item, peers, titles.get(section or "")))
 
     for section in ordered:
         fields = by_section[section]
@@ -520,6 +522,7 @@ def _verify(
     chunks: Mapping[str, ContextChunk],
     files: Mapping[str, PackageFile],
     peers: Collection[str] = (),
+    section_title: str | None = None,
 ) -> _Verified | RejectionReason:
     chunk = chunks.get(finding.source_ref)
     if chunk is None or (chunk.page is None and not chunk.locator):
@@ -533,14 +536,16 @@ def _verify(
         return RejectionReason.ITEM_NOT_NAMED
     file = files[chunk.file_id]
     outcome = finding.outcome
-    if outcome == "extracted" and is_commitment(field_def):
+    if outcome == "extracted" and (
+        is_commitment(field_def) or is_manufacturer_signature(field_def, section_title)
+    ):
         outcome = "manufacturer_decision"
     if outcome == "extracted":
         grounded = grounded_value(field_def, finding.value, finding.unit, quote)
         if grounded is None:
             return grounding_failure(field_def, finding.value, finding.unit, quote)
         wrong_role = role_failure(
-            field_def, grounded[0], quote, record_containing(quote, chunk.content)
+            field_def, grounded[0], quote, row_containing(quote, chunk.content), section_title
         )
         if wrong_role is not None:
             return wrong_role
@@ -589,14 +594,22 @@ def decide(
     chunks: Mapping[str, ContextChunk],
     files: Mapping[str, PackageFile],
     peers: Collection[str] = (),
+    section_title: str | None = None,
 ) -> tuple[FieldValue, int]:
     """The final value for one field and line item, and how many findings were rejected.
 
     ``peers`` are the source identifiers of all the template's line items (``FieldGroup.peers``);
     without them only a record that names the item itself can be attributed to it.
+    ``section_title`` is the template section holding the field; it says whose field it is when
+    the label does not.
     """
-    checked = [_verify(f, field_def, key, chunks, files, peers) for f in findings]
+    checked = [_verify(f, field_def, key, chunks, files, peers, section_title) for f in findings]
     verified = [c for c in checked if isinstance(c, _Verified)]
+    if is_manufacturer_signature(field_def, section_title):
+        # A signature is never written from a document: only a stated VTA/VTC survives.
+        verified = [v for v in verified if v.outcome in ("vta", "vtc")]
+        if not verified:
+            return signature_decision(key), 0
     reasons = [c for c in checked if isinstance(c, RejectionReason)]
     rejected = len(reasons)
     note = (
@@ -751,7 +764,9 @@ async def extract_group(
 
     by_ref = {c.ref: c for c in chunks if c.ref not in excluded}
     for f in group.fields:
-        value, rejected = decide(f, group.key(f), findings[f.field_id], by_ref, files, group.peers)
+        value, rejected = decide(
+            f, group.key(f), findings[f.field_id], by_ref, files, group.peers, group.section_title
+        )
         if excluded and value.status is Status.NOT_SPECIFIED:
             value = value.model_copy(
                 update={"notes": " ".join(n for n in (value.notes, EXCLUDED_NOTE) if n)}

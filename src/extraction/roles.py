@@ -1,143 +1,297 @@
 """Answer-role validation (code, not prompts).
 
 A verbatim quote proves only that some text exists. It does not prove that the text *answers* a
-field for the right party. Two checks close that gap for the Contractor's forms:
+field for the right party. Three narrow checks close that gap for the Contractor's forms:
 
-* A value that merely repeats the field's own prompt (or reads as an instruction to the person
-  filling the form) is not an answer.
-* A field about the Manufacturer itself (contact, signature, company identity) can only be
-  answered from text that is about the Manufacturer. Tender documents are written by the
-  Contractor, so their contacts and names belong to the Contractor. Evidence that names the
-  Contractor, or names no party at all, fails closed.
+* A value that merely repeats the field's own question (or an instruction to the person filling
+  the form) is not an answer.
+* A field about the Manufacturer itself (contact, signature, company identity) is answered only
+  from text that *labels* the value as the Manufacturer's (``Supplier e-mail: ...``). A party
+  word that merely appears nearby does not count, and a quote that spans records, or a field
+  whose owner is unclear, fails closed.
+* A Manufacturer signature is never written automatically: it stays an open decision.
 
-Both checks return a ``RejectionReason`` code; text is never kept or logged.
+Whose field it is comes from the field's own label, else its section title. Each check returns a
+``RejectionReason`` code; text is never kept or logged.
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Final, Literal
 
-from src.shared.schemas import FieldDef, RejectionReason
+from src.extraction.quotes import normalise_text
+from src.shared.schemas import FieldDef, FieldValue, RejectionReason, Status
 
-PartyKind = Literal["signature", "contact", "identity"]
+FieldKind = Literal["signature", "contact", "identity"]
+Owner = Literal["manufacturer", "contractor", "ambiguous"]
 
-_MANUFACTURER_PARTY = re.compile(
-    r"\b(?:manufacturer|supplier|vendor|bidder|tenderer|seller|offeror|respondent)\b",
+_MANUFACTURER = r"(?:manufacturer|supplier|vendor|bidder|tenderer|seller|offeror|respondent)"
+_CONTRACTOR = (
+    r"(?:contractor|customer|purchaser|buyer|client|employer|owner|principal|end[- ]user"
+    r"|operator|procurement|issuer|enquirer|inquirer|epc)"
+)
+_MANUFACTURER_WORD = re.compile(rf"\b{_MANUFACTURER}\b", re.IGNORECASE)
+_CONTRACTOR_WORD = re.compile(rf"\b{_CONTRACTOR}\b", re.IGNORECASE)
+_LEADING_PARTY = re.compile(rf"^\W*(?:the\s+)?({_MANUFACTURER}|{_CONTRACTOR})\b", re.IGNORECASE)
+
+# Field kinds name personal communication or company/account details, never a bare word such as
+# "contact", "bank" or "representative" (``Material in contact with process fluid``,
+# ``Performance bank guarantee``, ``Representative sample size`` are technical or commercial).
+_SIGNATURE = re.compile(r"\b(?:signature|signatory|sign(?:ed|ing)?\s+(?:by|off))\b", re.IGNORECASE)
+_CONTACT = re.compile(
+    r"\b(?:e-?mail|phone|telephone|tel|fax)\b"
+    r"|\bmobile\s+(?:phone|number|no)\b"
+    r"|\bcontact\s+(?:person|name|details|information|info|number|for|at)\b"
+    r"|\b(?:name|person)\s+of\s+(?:the\s+)?contact\b"
+    r"|^\W*(?:\w+(?:'s)?\s+)?contact\W*$",
     re.IGNORECASE,
 )
-_CONTRACTOR_PARTY = re.compile(
-    r"\b(?:contractor|purchaser|buyer|client|employer|owner|principal|end[- ]user|operator"
-    r"|procurement|issuer|enquirer|inquirer|epc)\b",
-    re.IGNORECASE,
-)
-_SIGNATURE = re.compile(
-    r"\b(?:signature|signed|signatory|sign(?:ing)?\s+(?:by|off)"
-    r"|authori[sz]ed\s+(?:person|representative|signatory))\b",
-    re.IGNORECASE,
-)
-_CONTACT = re.compile(r"\b(?:contact|e-?mail|phone|telephone|tel|fax|mobile)\b", re.IGNORECASE)
 _IDENTITY = re.compile(
-    r"\b(?:company|legal|trading|registered)\s+(?:name|address)\b"
-    r"|\b(?:company|bidder|supplier|manufacturer|vendor)\s+(?:name|address)\b"
-    r"|\bname\s+of\s+(?:the\s+)?(?:company|bidder|supplier|manufacturer|vendor|representative)\b"
-    r"|\b(?:registration|vat|tax)\s+(?:no|number|id)\b"
-    r"|\bbank\b|\brepresentative\b",
+    r"\b(?:company|legal|trading|registered|business)\s+(?:name|address)\b"
+    rf"|\b{_MANUFACTURER}(?:'s)?\s+(?:name|address)\b"
+    rf"|\bname\s+of\s+(?:the\s+)?(?:company|{_MANUFACTURER}|representative)\b"
+    r"|\b(?:authori[sz]ed\s+)?representative(?:'s)?\s+name\b"
+    r"|\b(?:company\s+)?registration\s+(?:no|number|id)\b|\b(?:vat|tax)\s+(?:no|number|id)\b"
+    r"|\bbank\s+(?:name|account|details|address)\b|\b(?:iban|swift)\b",
     re.IGNORECASE,
 )
-# Which Manufacturer profile attributes can answer which kind of party field. The first matching
-# hint decides; a signature has none, because only the Manufacturer can give it.
-_ATTRIBUTE_HINTS: Final[tuple[tuple[re.Pattern[str], frozenset[str]], ...]] = (
+
+# Which Manufacturer profile attributes can answer a field. The first matching hint decides.
+# There is no fax attribute, so a fax field stays open; a legal or trading qualifier picks its
+# own name, and only an unqualified name accepts either.
+_FAX = re.compile(r"\bfax\b", re.IGNORECASE)
+_HINTS: Final[tuple[tuple[re.Pattern[str], frozenset[str]], ...]] = (
     (re.compile(r"e-?mail", re.IGNORECASE), frozenset({"contact_email"})),
     (
-        re.compile(r"\b(?:phone|telephone|tel|fax|mobile)\b", re.IGNORECASE),
+        re.compile(r"\b(?:phone|telephone|tel|mobile)\b", re.IGNORECASE),
         frozenset({"contact_phone"}),
     ),
     (re.compile(r"address", re.IGNORECASE), frozenset({"registered_address"})),
     (re.compile(r"\b(?:vat|tax)\b", re.IGNORECASE), frozenset({"vat_no"})),
     (re.compile(r"registration", re.IGNORECASE), frozenset({"company_registration_no"})),
-    (re.compile(r"\bbank\b", re.IGNORECASE), frozenset({"bank_details"})),
+    (re.compile(r"\bbank\b|\b(?:iban|swift)\b", re.IGNORECASE), frozenset({"bank_details"})),
     (
         re.compile(r"\b(?:contact|representative|person)\b", re.IGNORECASE),
         frozenset({"contact_name"}),
     ),
-    (re.compile(r"\bname\b", re.IGNORECASE), frozenset({"legal_name", "trading_name"})),
 )
-# A value that starts like an instruction to the form's filler is the form's own text.
-_INSTRUCTION = re.compile(
-    r"^\s*(?:please\s+|kindly\s+)?(?:state|provide|enter|specify|indicate|describe|insert"
-    r"|fill\s+in|advise|attach)\s+\w+"
-    r"|\bto\s+be\s+(?:filled|completed)\s+(?:in\s+|out\s+)?by\b",
-    re.IGNORECASE,
-)
-_WORDS = re.compile(r"[a-z0-9]+")
-MIN_SUBSET_WORDS: Final = 4
+_LEGAL = re.compile(r"\blegal\b", re.IGNORECASE)
+_TRADING = re.compile(r"\btrading\b", re.IGNORECASE)
+_NAME = re.compile(r"\bname\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class PartyField:
+    """A field about one party's own details: what it asks for, and whether whose is unclear."""
+
+    kind: FieldKind
+    ambiguous: bool = False
+
+
+def _owner(text: str) -> Owner | None:
+    """Which party ``text`` names. Both parties named: the one it starts with, else unclear."""
+    manufacturer = bool(_MANUFACTURER_WORD.search(text))
+    contractor = bool(_CONTRACTOR_WORD.search(text))
+    if manufacturer != contractor:
+        return "manufacturer" if manufacturer else "contractor"
+    if not manufacturer:
+        return None
+    lead = _LEADING_PARTY.match(text)
+    if lead is None:
+        return "ambiguous"
+    return "manufacturer" if _MANUFACTURER_WORD.fullmatch(lead.group(1)) else "contractor"
 
 
 def _text(field_def: FieldDef) -> str:
     return " ".join([field_def.label, *field_def.synonyms])
 
 
+def classify(field_def: FieldDef, section_title: str | None = None) -> PartyField | None:
+    """The Manufacturer-side field kind, or None for any other field (including one whose label
+    or section names the Contractor side). The label decides who owns the field; the section
+    title is consulted only when the label names no party. A form fills in the Manufacturer's
+    own details, so a field naming no party at all is the Manufacturer's."""
+    text = _text(field_def)
+    if _SIGNATURE.search(text):
+        kind: FieldKind = "signature"
+    elif _CONTACT.search(text):
+        kind = "contact"
+    elif _IDENTITY.search(text):
+        kind = "identity"
+    else:
+        return None
+    owner = _owner(text) or (_owner(section_title) if section_title else None)
+    if owner == "contractor":
+        return None
+    return PartyField(kind, ambiguous=owner == "ambiguous")
+
+
+def manufacturer_party_field(
+    field_def: FieldDef, section_title: str | None = None
+) -> FieldKind | None:
+    found = classify(field_def, section_title)
+    return found.kind if found else None
+
+
+def is_manufacturer_signature(field_def: FieldDef, section_title: str | None = None) -> bool:
+    return manufacturer_party_field(field_def, section_title) == "signature"
+
+
+def profile_attributes_for(
+    field_def: FieldDef, section_title: str | None = None
+) -> frozenset[str] | None:
+    """The profile attributes that may answer a Manufacturer-side field; None when the field is
+    not one. A signature, a field of unclear ownership and one without a matching attribute
+    (fax) get an empty set: they are never filled automatically."""
+    found = classify(field_def, section_title)
+    if found is None:
+        return None
+    if found.kind == "signature" or found.ambiguous:
+        return frozenset()
+    text = _text(field_def)
+    if _FAX.search(text):
+        return frozenset()
+    for rx, names in _HINTS:
+        if rx.search(text):
+            return names
+    if _NAME.search(text):
+        legal, trading = bool(_LEGAL.search(text)), bool(_TRADING.search(text))
+        if legal != trading:
+            return frozenset({"legal_name" if legal else "trading_name"})
+        return frozenset() if legal else frozenset({"legal_name", "trading_name"})
+    return frozenset()
+
+
+def signature_decision(key: tuple[str, str | None]) -> FieldValue:
+    """A signature is the Manufacturer's to give: open, never taken from a document, the profile
+    or the catalog."""
+    return FieldValue(
+        field_id=key[0],
+        line_item_key=key[1],
+        status=Status.MANUFACTURER_DECISION,
+        notes="Signature or authorisation by the Manufacturer; left open.",
+    )
+
+
+# --- the field's own question ------------------------------------------------------------------
+
+_INSTRUCTION = re.compile(
+    r"^\s*(?:(?:please|kindly)\s+)?(?:state|provide|enter|specify|indicate|describe|insert"
+    r"|fill\s+in|advise|attach|confirm|give)\b",
+    re.IGNORECASE,
+)
+_PLACEHOLDER = re.compile(
+    r"^\s*to\s+be\s+(?:filled|completed)(?:\s+(?:in|out))?\s+by(?:\s+the)?\s+\w+\s*$", re.IGNORECASE
+)
+_LEAD_WORDS = frozenset(
+    "please kindly state provide enter specify indicate describe insert fill in advise attach "
+    "confirm give the a an your".split()
+)
+_WORDS = re.compile(r"[a-z0-9]+")
+_PARENTHESES = re.compile(r"\([^)]*\)")
+
+
 def _words(text: str) -> list[str]:
     return _WORDS.findall(text.casefold())
 
 
-def manufacturer_party_field(field_def: FieldDef) -> PartyKind | None:
-    """What kind of Manufacturer-side field this is (contact, signature or company identity),
-    or None for any other field, including fields that name a Contractor-side party."""
-    text = _text(field_def)
-    if _CONTRACTOR_PARTY.search(text):
-        return None
-    if _SIGNATURE.search(text):
-        return "signature"
-    if _CONTACT.search(text):
-        return "contact"
-    if _IDENTITY.search(text):
-        return "identity"
-    return None
-
-
-def profile_attributes_for(field_def: FieldDef) -> frozenset[str] | None:
-    """The profile attributes that may answer a Manufacturer-side field; None when the field is
-    not one (any attribute the model points to is then left to the existing rules)."""
-    kind = manufacturer_party_field(field_def)
-    if kind is None:
-        return None
-    if kind == "signature":
-        return frozenset()
-    text = _text(field_def)
-    return next((names for rx, names in _ATTRIBUTE_HINTS if rx.search(text)), frozenset())
+def _question(text: str) -> list[str]:
+    """The words of the question itself: without a parenthesised hint (``Design code (ASME VIII
+    Div 1)`` asks for the code; the standard is what an answer says) and without leading
+    instruction wording."""
+    words = _words(_PARENTHESES.sub(" ", text))
+    start = 0
+    while start < len(words) and words[start] in _LEAD_WORDS:
+        start += 1
+    return words[start:]
 
 
 def repeats_prompt(field_def: FieldDef, value: str | None) -> bool:
-    """The value is the field's own label or synonym, only words of it, or an instruction."""
-    words = _words(value or "")
+    """The value is the field's own question or a placeholder, not an answer to it.
+
+    A value that only starts like an instruction (``Provide EN 10204 3.1 certificates``,
+    ``State Street 12``) is an answer unless everything it says is already in the question.
+    """
+    text = value or ""
+    words = _words(text)
     if not words:
         return False
-    if _INSTRUCTION.search(value or ""):
+    if _PLACEHOLDER.match(text):
         return True
-    prompts = [_words(t) for t in (field_def.label, *field_def.synonyms)]
-    if any(words == p for p in prompts):
+    labels = [field_def.label, *field_def.synonyms]
+    if words in [_words(t) for t in labels]:
         return True
-    vocabulary = {w for p in prompts for w in p}
-    return len(words) >= MIN_SUBSET_WORDS and set(words) <= vocabulary
+    body = _question(text)
+    if body and body in [q for q in (_question(t) for t in labels) if q]:
+        return True
+    if _INSTRUCTION.match(text) and len(words) > 1:
+        vocabulary = {w for t in labels for w in _question(t)}
+        return set(body) <= vocabulary
+    return False
 
 
-def about_manufacturer(evidence: str) -> bool:
-    """The evidence names the Manufacturer's side and not the Contractor's; anything else
-    (no party, or both) cannot tell whose contact or name it is."""
-    return bool(_MANUFACTURER_PARTY.search(evidence)) and not _CONTRACTOR_PARTY.search(evidence)
+# --- who the evidence is about -----------------------------------------------------------------
+
+# A label that attributes what follows to the Manufacturer: ``Supplier e-mail:``, ``Name of
+# bidder:`` or a table cell ``| Supplier |``. Only attribute nouns may sit between the party
+# word and the separator, so ``Supplier shall send requests to ...`` is not a label.
+_NOUN = (
+    r"(?:contact|person|name|e-?mail|address|phone|telephone|tel|fax|mobile|number|no|details"
+    r"|information|company|legal|trading|registered|business|representative|authori[sz]ed"
+    r"|signatory|registration|vat|tax|id|bank|account|office)"
+)
+_ATTRIBUTION = re.compile(
+    rf"\b{_MANUFACTURER}\b(?:['\u2019]s)?(?:\s+{_NOUN})*\s*[:|=]"
+    rf"|\b{_NOUN}(?:\s+{_NOUN})*\s+(?:of|for|at)\s+(?:the\s+)?{_MANUFACTURER}\b\s*[:|=]",
+    re.IGNORECASE,
+)
+_BREAK = re.compile(r"[;!?]")
+
+
+def attributed_to_manufacturer(record: str, quote: str, value: str | None) -> bool:
+    """The record labels the value as the Manufacturer's.
+
+    The nearest attribution label before the value must name the Manufacturer, with no other
+    party word and no sentence break between the label and the value.
+    """
+    text = normalise_text(record)
+    folded = text.casefold()
+    quoted = normalise_text(quote).casefold()
+    at = folded.find(quoted) if quoted else -1
+    if at < 0:
+        return False
+    inside = quoted.find(normalise_text(value or "").casefold()) if value else -1
+    start = at + max(inside, 0)
+    labels = [m for m in _ATTRIBUTION.finditer(text) if m.end() <= start]
+    if not labels:
+        return False
+    gap = text[labels[-1].end() : start]
+    return not (
+        _MANUFACTURER_WORD.search(gap) or _CONTRACTOR_WORD.search(gap) or _BREAK.search(gap)
+    )
 
 
 def role_failure(
-    field_def: FieldDef, value: str | None, quote: str, record: str | None = None
+    field_def: FieldDef,
+    value: str | None,
+    quote: str,
+    record: str | None = None,
+    section_title: str | None = None,
 ) -> RejectionReason | None:
     """Why verified text still does not answer the field for the right party, else None.
 
-    ``record`` is the sentence or table row holding the quote; the quote alone stands in for it.
+    ``record`` is the sentence or table row holding the quote. An empty record (the quote spans
+    records) fails a Manufacturer-side field; only ``None`` (none supplied) stands in the quote.
     """
     if repeats_prompt(field_def, value):
         return RejectionReason.PROMPT_AS_ANSWER
-    if manufacturer_party_field(field_def) is not None and not about_manufacturer(record or quote):
+    found = classify(field_def, section_title)
+    if found is None:
+        return None
+    if found.ambiguous or not attributed_to_manufacturer(
+        quote if record is None else record, quote, value
+    ):
         return RejectionReason.WRONG_PARTY
     return None

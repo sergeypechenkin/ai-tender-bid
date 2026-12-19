@@ -33,6 +33,7 @@ from src.shared.schemas import (
     FieldSchema,
     FieldValue,
     RejectionReason,
+    Section,
     Status,
     SummaryItem,
     TenderSummary,
@@ -337,7 +338,8 @@ async def test_profile_and_suggestions_never_override_package_values() -> None:
     )
     got = _by_id(answers)
     assert got["company_name"] == extracted
-    assert got["contact_name"].status is Status.SUGGESTED
+    # A catalog suggestion never fills a field about the Manufacturer's own details.
+    assert got["contact_name"].status is Status.NOT_SPECIFIED
     # A commitment is never answered from a catalog suggestion.
     assert (
         got["q_can_the_manufacturer_comply_with_the_24_month"].status
@@ -379,7 +381,7 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     parse = parse_docx_form(template, "bid")
     codes = {
         "company_name": [RejectionReason.NO_IDENTIFYING_CLAIM],
-        "contact_name": [RejectionReason.QUOTE_NOT_IN_SOURCE, RejectionReason.CATALOG_CONFLICT],
+        "valves_in_scope": [RejectionReason.QUOTE_NOT_IN_SOURCE, RejectionReason.CATALOG_CONFLICT],
     }
     values = [
         v.model_copy(update={"rejected_reasons": codes.get(v.field_id, [])})
@@ -387,7 +389,7 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     ]
     # A suggestion carries the catalog codes itself; only the tender's extra code is added.
     suggestion = FieldValue(
-        field_id="contact_name",
+        field_id="valves_in_scope",
         value="Catalog name",
         status=Status.SUGGESTED,
         catalog_reference=CatalogReference(document="catalog.pdf", page=2),
@@ -406,8 +408,8 @@ async def test_a_profile_or_suggestion_answer_keeps_the_dropped_finding_reason_c
     got = _by_id(answers)
     assert got["company_name"].status is Status.PROFILE
     assert got["company_name"].rejected_reasons == codes["company_name"]
-    assert got["contact_name"].status is Status.SUGGESTED
-    assert sorted(got["contact_name"].rejected_reasons) == sorted(codes["contact_name"])
+    assert got["valves_in_scope"].status is Status.SUGGESTED
+    assert sorted(got["valves_in_scope"].rejected_reasons) == sorted(codes["valves_in_scope"])
 
 
 async def test_xlsx_quote_every_slot_answered_and_written() -> None:
@@ -489,8 +491,11 @@ async def _answer(
     suggestions: list[FieldValue] | None = None,
     summary: TenderSummary | None = None,
     profile: Any = PROFILE,
+    sections: list[Section] | None = None,
 ) -> dict[str, FieldValue]:
-    schema = FieldSchema(template_file_id="t", template_hash="h", fields=fields)
+    schema = FieldSchema(
+        template_file_id="t", template_hash="h", fields=fields, sections=sections or []
+    )
     answers = await answer_form(
         schema=schema,
         values=values or [],
@@ -688,7 +693,7 @@ async def test_answers_need_the_right_party_and_not_the_forms_own_prompt() -> No
         sdrl_items=[
             _item("Contractor contact", "Contractor contact: Jane Doe, jane@example.invalid", 1),
             _item("Delivery", "Delivery is required within 12 weeks after purchase order.", 2),
-            _item("Form prompt", "Please state the delivery time for each item.", 3),
+            _item("Form prompt", "Please state the delivery period for each item.", 3),
         ]
     )
     fields = [
@@ -714,7 +719,7 @@ async def test_answers_need_the_right_party_and_not_the_forms_own_prompt() -> No
         "mf_name": {"profile_attribute": "legal_name"},
         "mf_wrong_attr": {"profile_attribute": "standard_warranty"},
         "delivery": {"summary_id": ids["Delivery"], "value": "12", "unit": "weeks"},
-        "prompt": {"summary_id": ids["Form prompt"], "value": "Please state the delivery time"},
+        "prompt": {"summary_id": ids["Form prompt"], "value": "Please state the delivery period"},
         "cx_contact": {"summary_id": ids["Contractor contact"], "value": "Jane Doe"},
     }
     got = await _answer(fields, FakeModel(pointers), summary=summary)
@@ -737,6 +742,44 @@ async def test_answers_need_the_right_party_and_not_the_forms_own_prompt() -> No
     # The form's own prompt is not an answer.
     assert got["prompt"].status is Status.NOT_SPECIFIED
     assert got["prompt"].rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
+async def test_signatures_fax_and_unclear_ownership_are_never_filled_automatically() -> None:
+    summary = TenderSummary(
+        sdrl_items=[_item("Contact", "Contractor contact: Jane Doe", 1)],
+    )
+    fields = [
+        FieldDef(field_id="sign", label="Authorised signature", location="Q!B1"),
+        FieldDef(field_id="sign_vta", label="Signature of bidder", location="Q!B2"),
+        FieldDef(field_id="fax", label="Fax number", location="Q!B3"),
+        FieldDef(field_id="legal", label="Company name (legal)", location="Q!B4"),
+        FieldDef(field_id="trading", label="Trading name", location="Q!B5"),
+        FieldDef(field_id="both", label="Company name (Supplier or Contractor)", location="Q!B6"),
+        FieldDef(field_id="person", label="Contact person", location="Q!B7", section_id="cx"),
+    ]
+    pointers = {
+        "sign": {"profile_attribute": "legal_name"},
+        "fax": {"profile_attribute": "contact_phone"},
+        "legal": {"profile_attribute": "trading_name"},
+        "trading": {"profile_attribute": "trading_name"},
+        "both": {"profile_attribute": "legal_name"},
+    }
+    marker = marker_value(("sign_vta", None), "VTA")
+    got = await _answer(
+        fields,
+        FakeModel(pointers),
+        values=[marker],
+        summary=summary,
+        sections=[Section(section_id="cx", title="Contractor details")],
+    )
+    assert got["sign"].status is Status.MANUFACTURER_DECISION and got["sign"].value is None
+    assert got["sign_vta"].status is Status.VTA and got["sign_vta"].value is None
+    assert got["fax"].status is Status.NOT_SPECIFIED
+    assert got["legal"].status is Status.NOT_SPECIFIED
+    assert (got["trading"].status, got["trading"].value) == (Status.PROFILE, "Fixture Valves")
+    assert got["both"].status is Status.NOT_SPECIFIED
+    # Under a Contractor heading the plain contact row is not the Manufacturer's to fill.
+    assert got["person"].status is not Status.PROFILE
 
 
 def test_deviation_columns_are_recognised_by_header_words() -> None:

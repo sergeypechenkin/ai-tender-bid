@@ -43,7 +43,13 @@ from src.extraction.fields import (
     grounded_value,
     schema_keys,
 )
-from src.extraction.roles import manufacturer_party_field, profile_attributes_for, repeats_prompt
+from src.extraction.roles import (
+    is_manufacturer_signature,
+    manufacturer_party_field,
+    profile_attributes_for,
+    repeats_prompt,
+    signature_decision,
+)
 from src.response.deviations import is_deviation_field, place_drafts
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -175,16 +181,6 @@ def _not_specified(
         status=Status.NOT_SPECIFIED,
         notes=notes,
         rejected_reasons=list(reasons),
-    )
-
-
-def _signature_open(key: FieldKey) -> FieldValue:
-    """A signature is the Manufacturer's to give: open, never taken from a document or profile."""
-    return FieldValue(
-        field_id=key[0],
-        line_item_key=key[1],
-        status=Status.MANUFACTURER_DECISION,
-        notes="Signature or authorisation by the Manufacturer; left open.",
     )
 
 
@@ -506,6 +502,11 @@ async def answer_form(
     slots = schema_keys(schema)
     keys = set(slots)
     defs = {f.field_id: f for f in schema.fields}
+    titles = {s.section_id: s.title for s in schema.sections}
+
+    def section(fd: FieldDef) -> str | None:
+        return titles.get(fd.section_id or "")
+
     existing = _index(values, defs, keys, "extracted")
     suggested = {
         k: v
@@ -549,7 +550,16 @@ async def answer_form(
         if not _open(current):
             assert current is not None
             marker_kept = current.status in (Status.VTA, Status.VTC)
-            if marker_kept and key in suggested and not needs_decision(fd):
+            if is_manufacturer_signature(fd, section(fd)):
+                # Only an explicit VTA/VTC marker stands; any other value is set open.
+                resolved[key] = current if marker_kept else signature_decision(key)
+                continue
+            if (
+                marker_kept
+                and key in suggested
+                and not needs_decision(fd)
+                and manufacturer_party_field(fd, section(fd)) is None
+            ):
                 current = _marker_with_suggestion(current, suggested[key])
             resolved[key] = current
         elif (
@@ -589,26 +599,23 @@ async def answer_form(
             continue
         answer: FieldValue | None = None
         reasons: list[RejectionReason] = []
-        party = profile_attributes_for(fd)
+        party = profile_attributes_for(fd, section(fd))
         if party is not None:
             # A field about the Manufacturer itself: the tender summary describes the
-            # Contractor's package, so only the profile can answer it, and only with a
+            # Contractor's package, and a catalog suggestion is no statement of the
+            # Manufacturer's own details, so only the profile can answer it, and only with a
             # matching attribute. A signature is only ever the Manufacturer's to give.
             attribute = proposal.profile_attribute if proposal else None
             if selected is not None or (attribute in PROFILE_ATTRIBUTES and attribute not in party):
                 reasons.append(RejectionReason.WRONG_PARTY)
                 rejected += 1
-            from_profile = (
+            answer = (
                 _from_profile(profile, fd, key, attribute)
                 if attribute in party and proposal
                 else None
             )
-            if from_profile is not None and from_profile.status is Status.PROFILE:
-                answer = from_profile
-            else:
-                answer = suggested.get(key) or from_profile
-            if answer is None and manufacturer_party_field(fd) == "signature":
-                answer = _signature_open(key)
+            if answer is None and is_manufacturer_signature(fd, section(fd)):
+                answer = signature_decision(key)
         elif conflict is not None:
             answer = _from_conflict(key, conflict)  # a reported conflict is never hidden
         elif selected is not None:
