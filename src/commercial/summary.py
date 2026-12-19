@@ -480,27 +480,22 @@ def _html_cells(row: str) -> list[str]:
 class _Rows:
     """Row context of the table being read: its place, header and how far it has been read."""
 
-    def __init__(self, base: str, header: list[str], *, aligned: bool) -> None:
-        self.base, self.header, self.aligned, self.data_row = base, header, aligned, 0
+    def __init__(self, base: str, titles: list[str], *, aligned: bool) -> None:
+        # ``titles`` is only set where the source marks its first row as a header (HTML ``th``);
+        # a Markdown or extracted first row is just row 1, which may be data.
+        self.base, self.titles, self.aligned, self.row = base, titles, aligned, 1
 
-    def locate(self, cells: list[str], column: int, *, header_row: bool) -> str:
-        # Row and column names are only given where cells line up with the header; a header that
-        # is blank, repeated or itself a marker cannot tell its column apart, so it gets a number.
-        named = self.header[column] if column < len(self.header) else ""
-        unique = bool(named) and not _MARKER.search(named) and self.header.count(named) == 1
-        number = f" {column + 1}" if self.aligned else ""
-        if header_row:
-            return f"{self.base}, header row" + (f", column{number}" if self.aligned else "")
-        detail = f"{self.base}, data row {self.data_row} below the header"
-        label = cells[0] if cells and not _MARKER.search(cells[0]) else ""
-        if self.aligned:
-            detail += f' ("{_short(label)}")' if label else ""
-            if unique:
-                detail += f', column "{_short(named)}"'
-            else:
-                detail += f", column{number}" + (
-                    f' ("{_short(named)}")' if named and not _MARKER.search(named) else ""
-                )
+    def locate(self, cells: list[str], column: int) -> str:
+        # Every cell is identified by the ordinal of its extracted row and cell, which is not a
+        # physical column across row/column spans. The first cell (row label) and a source-marked
+        # column title are added only where cells line up with the first row.
+        detail = f"{self.base}, row {self.row}"
+        if self.aligned and column > 0 and cells and not _MARKER.search(cells[0]):
+            detail += f' ("{_short(cells[0])}")' if cells[0] else ""
+        detail += f", cell {column + 1}"
+        title = self.titles[column] if self.aligned and column < len(self.titles) else ""
+        if self.row > 1 and title and not _MARKER.search(title) and self.titles.count(title) == 1:
+            detail += f' (column "{_short(title)}")'
         return detail
 
 
@@ -514,9 +509,11 @@ def _marker_lines(
     row is returned too, so a passage excluded from analysis can be matched against it. The
     location is built only from
     what is present: the block's own locator, the enclosing Markdown heading, and for a table
-    row its number among the block's tables, its ordinal below the header, its first cell and
-    the column header of that cell. Row ordinals count the rows of the extracted table, not
-    worksheet rows; the block locator carries any worksheet range.
+    row its number among the block's tables, its row and cell ordinals, its first cell and, for
+    an HTML table whose first row is marked as a header (``th``), the column title of that cell.
+    Ordinals count the rows and cells of the extracted table (a first row is not assumed to be
+    a header, and a cell number is not a column across spans), not worksheet rows; the block
+    locator carries any worksheet range.
     """
     found: list[tuple[str, str | None, str]] = []
     heading: str | None = section if section and section not in (locator or "") else None
@@ -540,11 +537,9 @@ def _marker_lines(
             elif _TABLE_ROW.match(line):
                 if rows is None:
                     table_no += 1
-                    rows = _Rows(base(), _cells(line), aligned=True)
-                    header_row = True
+                    rows = _Rows(base(), [], aligned=True)
                 else:
-                    rows.data_row += 1
-                    header_row = False
+                    rows.row += 1
             else:
                 rows = None
             if not _MARKER.search(line):
@@ -556,7 +551,7 @@ def _marker_lines(
             cells = _cells(line)
             hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
             for column in hits:
-                where = rows.locate(cells, column, header_row=header_row)
+                where = rows.locate(cells, column)
                 found.append((cells[column], "; ".join([where, *tail()]), line))
 
     def scan_html(chunk: str) -> None:
@@ -566,14 +561,15 @@ def _marker_lines(
         rows: _Rows | None = None
         for row in _HTML_ROW.findall(chunk):
             cells = _html_cells(row)
-            header_row = rows is None
             if rows is None:
-                rows = _Rows(base(), cells, aligned=not spans)
+                tags = re.findall(r"<(t[hd])\b", row, re.IGNORECASE)
+                titled = bool(tags) and all(t.lower() == "th" for t in tags)
+                rows = _Rows(base(), cells if titled else [], aligned=not spans)
             else:
-                rows.data_row += 1
+                rows.row += 1
             for column, cell in enumerate(cells):
                 if _MARKER.search(cell):
-                    where = rows.locate(cells, column, header_row=header_row)
+                    where = rows.locate(cells, column)
                     found.append((cell, "; ".join([where, *tail()]), row))
 
     position = 0
@@ -588,18 +584,19 @@ def _marker_lines(
 def find_markers(
     file: PackageFile,
     blocks: Sequence[MarkerBlock],
-    excluded_texts: Sequence[str] = (),
+    excluded: Sequence[tuple[int | None, str | None, str]] = (),
 ) -> list[SummaryItem]:
     """``VTA`` / ``VTC`` markers in (text, page, locator[, section]) blocks.
 
     The quote is the whole marker line (whitespace collapsed; or, when several cells of a table
     row hold markers, each marker cell on its own with its own column), never a paraphrase or
     a cut. The location is the page or block locator plus, where the text shows it, the
-    enclosing heading and the table row and column. An identical
-    quote at the same location is listed once with its count in the locator. A line that is
-    part of an excluded passage (``excluded_texts``) is skipped.
+    enclosing heading and the table row and cell. An identical
+    quote at the same location is listed once with its count in the locator. A line is skipped
+    when it is part of an excluded passage, given as (page, locator, text) of the passage
+    itself: only that page and locator is affected, never an identical line elsewhere.
     """
-    skipped = [_norm(t) for t in excluded_texts]
+    skipped = [(p, loc, _norm(t)) for p, loc, t in excluded]
     basis = quote_basis_of(file)
     seen: dict[tuple[int | None, str | None, str], int] = {}  # key -> index in ``items``
     repeats: Counter[int] = Counter()
@@ -612,7 +609,7 @@ def find_markers(
         for line, where, source in _marker_lines(
             text, locator, section, paginated=page is not None
         ):
-            if any(_norm(source) in t for t in skipped):
+            if any(p == page and loc == locator and _norm(source) in t for p, loc, t in skipped):
                 continue
             markers = sorted(set(_MARKER.findall(line)))
             quote = _norm(line)
@@ -846,10 +843,10 @@ class _Run:
             except (ValueError, KeyError, TypeError):
                 self.issues.append(SummaryIssue("extraction_invalid", file_id=file.id))
                 continue
-            excluded_texts = [k[3] for k in self.excluded if k[0] == file.id]
+            excluded = [(k[1], k[2], k[3]) for k in self.excluded if k[0] == file.id]
             items.extend(
                 find_markers(
-                    file, [(b.text, b.page, b.locator, b.section) for b in blocks], excluded_texts
+                    file, [(b.text, b.page, b.locator, b.section) for b in blocks], excluded
                 )
             )
         return items

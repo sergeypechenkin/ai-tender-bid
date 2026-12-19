@@ -822,16 +822,8 @@ def test_markers_in_a_docx_table_cite_the_row_and_column_and_the_heading() -> No
         ],
     )
     assert [(i.label, i.locator) for i in items] == [
-        (
-            "VTA",
-            'table 1, data row 2 below the header ("Set pressure"), '
-            'column "Requirement"; under "4 Technical data"',
-        ),
-        (
-            "VTC",
-            'table 1, data row 3 below the header ("Orifice"), '
-            'column "Remark"; under "4 Technical data"',
-        ),
+        ("VTA", 'table 1, row 3 ("Set pressure"), cell 2; under "4 Technical data"'),
+        ("VTC", 'table 1, row 4 ("Orifice"), cell 3; under "4 Technical data"'),
     ]
     assert [i.quote_basis for i in items] == ["verbatim", "verbatim"]
     assert items[0].quote == "VTA"  # the source cell, not the rendered row
@@ -846,8 +838,8 @@ def test_markers_in_different_cells_of_one_row_are_cited_per_column() -> None:
     items = find_markers(file, [(table, None, "table 2", "Data")])
     assert [(i.label, i.quote) for i in items] == [("VTA", "VTA"), ("VTC", "VTC - confirm grade")]
     assert [i.locator for i in items] == [
-        'table 2, data row 1 below the header ("Valve 1"), column "Pressure"; under "Data"',
-        'table 2, data row 1 below the header ("Valve 1"), column "Material"; under "Data"',
+        'table 2, row 2 ("Valve 1"), cell 2; under "Data"',
+        'table 2, row 2 ("Valve 1"), cell 3; under "Data"',
     ]
 
 
@@ -855,9 +847,7 @@ def test_an_escaped_pipe_is_cell_text_not_a_column_separator() -> None:
     file = pf("rfq.docx", "m6")
     table = "| Item | Requirement | Remark |\n| --- | --- | --- |\n| Pipe \\| fitting | VTA | |"
     [item] = find_markers(file, [(table, None, "table 1")])
-    assert item.locator == (
-        'table 1, data row 1 below the header ("Pipe | fitting"), column "Requirement"'
-    )
+    assert item.locator == 'table 1, row 2 ("Pipe | fitting"), cell 2'
 
 
 def test_markers_in_a_layout_html_table_cite_the_row_and_column() -> None:
@@ -869,28 +859,39 @@ def test_markers_in_a_layout_html_table_cite_the_row_and_column() -> None:
     )
     items = find_markers(file, [(page, 4, None)])
     assert [(i.label, i.quote, i.locator) for i in items] == [
-        (
-            "VTA",
-            "VTA",
-            'table 1, data row 1 below the header ("Set pressure"), column "Requirement"',
-        ),
-        (
-            "VTC",
-            "VTC & confirm",
-            'table 1, data row 2 below the header ("Orifice"), column "Remark"',
-        ),
+        ("VTA", "VTA", 'table 1, row 2 ("Set pressure"), cell 2 (column "Requirement")'),
+        ("VTC", "VTC & confirm", 'table 1, row 3 ("Orifice"), cell 3 (column "Remark")'),
     ]
     assert {i.quote_basis for i in items} == {"layout_normalized"}
 
 
-def test_html_table_with_spans_gives_no_column_or_row_names() -> None:
+def test_a_headerless_table_gets_no_invented_header_or_column_caption() -> None:
+    file = pf("rfq.pdf", "m14")
+    page = (
+        "<table><tr><td>Pressure</td><td>VTA</td></tr>"
+        "<tr><td>Material</td><td>VTA</td></tr></table>"
+    )
+    items = find_markers(file, [(page, 2, None)])
+    assert [i.locator for i in items] == [
+        'table 1, row 1 ("Pressure"), cell 2',
+        'table 1, row 2 ("Material"), cell 2',
+    ]
+    markdown = "| Pressure | VTA |\n| --- | --- |\n| Material | VTC |"
+    items = find_markers(pf("rfq.docx", "m15"), [(markdown, None, "table 1")])
+    assert [i.locator for i in items] == [
+        'table 1, row 1 ("Pressure"), cell 2',
+        'table 1, row 2 ("Material"), cell 2',
+    ]
+
+
+def test_html_table_with_spans_gives_cell_ordinals_without_names() -> None:
     file = pf("rfq.pdf", "m8")
     page = (
         '<table><tr><th colspan="2">Item</th><th>Remark</th></tr>'
-        "<tr><td>Set pressure</td><td>x</td><td>VTA</td></tr></table>"
+        "<tr><td>Set pressure</td><td>VTA</td><td>VTA</td></tr></table>"
     )
-    [item] = find_markers(file, [(page, 1, None)])
-    assert item.locator == "table 1, data row 1 below the header"
+    items = find_markers(file, [(page, 1, None)])
+    assert [i.locator for i in items] == ["table 1, row 2, cell 2", "table 1, row 2, cell 3"]
 
 
 def test_a_long_marker_line_is_quoted_in_full() -> None:
@@ -908,34 +909,38 @@ def test_long_lines_that_differ_only_after_the_first_300_characters_stay_separat
     assert [i.quote for i in items] == [f"{head}one", f"{head}two"]
 
 
-def test_blank_or_repeated_column_headers_are_told_apart_by_column_number() -> None:
+def test_blank_or_repeated_column_headers_are_told_apart_by_cell_number() -> None:
     file = pf("rfq.docx", "m10")
     table = "| Item | | Remark | Remark |\n| --- | --- | --- | --- |\n| Valve | VTA | VTC | VTA |"
     items = find_markers(file, [(table, None, "table 1")])
     assert [i.locator for i in items] == [
-        'table 1, data row 1 below the header ("Valve"), column 2',
-        'table 1, data row 1 below the header ("Valve"), column 3 ("Remark")',
-        'table 1, data row 1 below the header ("Valve"), column 4 ("Remark")',
+        'table 1, row 2 ("Valve"), cell 2',
+        'table 1, row 2 ("Valve"), cell 3',
+        'table 1, row 2 ("Valve"), cell 4',
     ]
 
 
-def test_marker_cells_in_a_header_row_keep_their_column() -> None:
+def test_marker_cells_in_the_first_row_keep_their_cell() -> None:
     file = pf("rfq.docx", "m11")
     items = find_markers(file, [("| VTA | VTA |\n| --- | --- |\n| a | b |", None, "table 1")])
-    assert [i.locator for i in items] == [
-        "table 1, header row, column 1",
-        "table 1, header row, column 2",
-    ]
+    assert [i.locator for i in items] == ["table 1, row 1, cell 1", "table 1, row 1, cell 2"]
 
 
 def test_an_excluded_row_is_matched_whole_not_by_its_marker_cell() -> None:
     file = pf("rfq.docx", "m12")
     table = "| Item | A | B |\n| --- | --- | --- |\n| Valve | VTA | VTC |\n| Seat | VTA | x |"
-    rejected = ["| Valve | VTA | VTC |"]
-    items = find_markers(file, [(table, None, "table 1")], excluded_texts=rejected)
-    assert [i.locator for i in items] == [
-        'table 1, data row 2 below the header ("Seat"), column "A"'
-    ]
+    rejected = [(None, "table 1", "| Valve | VTA | VTC |")]
+    items = find_markers(file, [(table, None, "table 1")], excluded=rejected)
+    assert [i.locator for i in items] == ['table 1, row 3 ("Seat"), cell 2']
+
+
+def test_an_exclusion_only_hides_the_same_line_at_the_same_page_and_locator() -> None:
+    file = pf("rfq.pdf", "m16")
+    row = "<table><tr><td>Valve</td><td>VTC &amp; confirm</td></tr></table>"
+    blocks = [(row, 1, None), (row, 2, None)]
+    excluded = [(1, None, "Scope " + row)]
+    items = find_markers(file, blocks, excluded=excluded)
+    assert [(i.page, i.quote) for i in items] == [(2, "VTC & confirm")]
 
 
 def test_a_marker_heading_is_quoted_without_the_rendered_hash() -> None:

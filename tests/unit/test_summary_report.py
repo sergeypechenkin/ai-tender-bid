@@ -271,8 +271,8 @@ def test_statements_differing_only_in_case_are_not_merged() -> None:
 
 def test_bare_markers_under_different_fields_stay_separate_statements() -> None:
     items = [
-        _marker("VTA", locator='table 1, data row 1 below the header ("Pressure")'),
-        _marker("VTA", locator='table 1, data row 2 below the header ("Material")'),
+        _marker("VTA (Manufacturer to advise)", locator='table 1, row 2 ("Pressure"), cell 2'),
+        _marker("VTA (Manufacturer to advise)", locator='table 1, row 3 ("Material"), cell 2'),
     ]
     summary = TenderSummary(vta_vtc=items)
     paragraphs, _ = _text(summary_report_bytes(summary))

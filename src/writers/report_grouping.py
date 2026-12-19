@@ -7,6 +7,7 @@ and no source, location or quote is dropped or invented.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -53,6 +54,9 @@ class RiskGroup:
     evidence: tuple[Evidence, ...]
 
 
+_CELL_LOCATOR = re.compile(r'\brow \d+(?: \("[^"]*"\))?, cell \d+')
+
+
 def _squash(text: str | None) -> str:
     """Whitespace-only normalisation: case is kept because engineering values are case-sensitive."""
     return " ".join((text or "").split())
@@ -61,7 +65,7 @@ def _squash(text: str | None) -> str:
 def _is_context_free(item: SummaryItem) -> bool:
     """A marker whose quote cannot tell it apart: a lone ``VTA`` or the text of a table cell."""
     rest = _squash(item.quote).replace("VTA", " ").replace("VTC", " ")
-    in_cell = any(w in (item.locator or "") for w in ("data row", "header row"))
+    in_cell = bool(_CELL_LOCATOR.search(item.locator or ""))
     return in_cell or not any(ch.isalnum() for ch in rest)
 
 
