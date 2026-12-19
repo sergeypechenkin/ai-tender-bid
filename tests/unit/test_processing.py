@@ -1343,6 +1343,27 @@ async def test_a_template_without_detected_slots_reports_not_applicable_coverage
     assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
 
 
+async def test_a_static_only_docx_form_reports_not_applicable_coverage(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    template_id = world.template_ids()[0]
+    static = Document()
+    static.add_paragraph("General conditions. No response is requested in this document.")
+    buffer = io.BytesIO()
+    static.save(buffer)
+    data = buffer.getvalue()
+    world.prepared[template_id] = data
+    file = next(f for f in world.package.files if f.id == template_id)
+    file.sha256 = hashlib.sha256(data).hexdigest()
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
+
+
 async def test_unplaced_drafts_and_form_notes_reach_the_downloadable_report(
     world_run: Callable[..., Any],
 ) -> None:
