@@ -8,13 +8,19 @@ Location convention (all indices 1-based, stable for a given file, never hard-co
 A blank-row block of free-form entries (deviations, exceptions, alternatives, clarifications) is
 represented as one field per row, never as a single row-range field: an expected range
 `tableN/rowA:B/colC:D` corresponds to the fields at `tableN/rowR/colC:D` for R in A..B.
-`resolve_location` still accepts range locations.
+`resolve_location` still accepts range locations. A table is a free-form entry list when its
+heading names deviations/exceptions/alternatives/clarifications, or a column does and a clause or
+justification column accompanies it.
 Any other row whose columns carry distinct labels (a header cell above each) gets one field per
 writable cell (`tableN/rowR/colC`), because separate column labels are separate responses; cells
 merged across columns stay one field (`colA:B`), and prefilled cells are never targets.
 A row that cannot be mapped without guessing (several empty cells, no distinct column labels) or
-has no writable cell is listed in `DocxFormParse.skipped` with the reason.
+has no writable cell is listed in `DocxFormParse.skipped` with the reason. Each row of a table is
+mapped on its own, so one unusual row never hides its neighbours.
 Tables and paragraphs are counted in document order among body-level elements only.
+
+A readable form with no fillable position (static text only, or every row ambiguous) is a valid
+result: an empty schema, with any skipped rows reported. Only an unreadable file raises.
 
 The parser never modifies the document. Pre-filled marker text inside a fill position
 (e.g. an original VTA) is reported in ``DocxFormParse.markers`` so writers can preserve it.
@@ -56,6 +62,11 @@ _MARKER_RE = re.compile(r"^(VTA|VTC)\b", re.IGNORECASE)
 FREE_FORM_ENTRY_LABEL = re.compile(
     r"\b(?:deviations?|exceptions?|alternatives?|clarifications?)\b", re.IGNORECASE
 )
+# A free-form entry table also names a clause or justification column.
+_ENTRY_SUPPORT = re.compile(
+    r"clause|section|article|reference|justif|reason|remark|explanation|basis|comment",
+    re.IGNORECASE,
+)
 _PREFILLED_REASON = "no unambiguous writable cell; row has prefilled content"
 _AMBIGUOUS_REASON = (
     "several empty cells and no distinct column labels to tell them apart; no target guessed"
@@ -70,7 +81,7 @@ def _is_marker(text: str) -> bool:
 
 
 class DocxFormError(ValueError):
-    """The file is not a readable DOCX or contains no fillable positions."""
+    """The file is not a readable DOCX."""
 
 
 @dataclass(frozen=True)
@@ -228,8 +239,6 @@ class _Parser:
                 if heading and section_id is None:
                     section_id = self._add_section(heading)
                 self._parse_table(no, section_id)
-        if not self.fields:
-            raise DocxFormError("no fillable positions found in the DOCX form")
         line_items = [
             LineItem(key=f.field_id, label=f.label) for f in self.fields if f.per_line_item
         ]
@@ -304,10 +313,7 @@ class _Parser:
             if len(choice_cols) >= 2 and self._contiguous(choice_cols):
                 self._questionnaire(t_no, table, first, choice_cols, body_rows, section_id)
                 return
-            if all(self._row_is_blank(table, r) for r in body_rows):
-                self._free_rows(t_no, table, first, body_rows, section_id)
-                return
-        self._label_value(t_no, table, first if has_header else None, body_rows, section_id)
+        self._rows(t_no, table, first if has_header else None, body_rows, section_id)
 
     @staticmethod
     def _row_is_blank(table: Table, r: int) -> bool:
@@ -351,41 +357,86 @@ class _Parser:
                 cloc = f"table{t_no}/row{r + 1}/col{comment_col + 1}"
                 self._marker(fd.field_id, cloc, [cells[comment_col]])
 
-    def _free_rows(
-        self, t_no: int, table: Table, header: list[str], rows: list[int], section_id: str | None
+    def _rows(
+        self,
+        t_no: int,
+        table: Table,
+        header: list[str] | None,
+        rows: list[int],
+        section_id: str | None,
     ) -> None:
-        """Blank rows under column labels; rows are never added or removed.
+        """Choose the mapping per row, so one odd row never hides its neighbours.
 
-        Free-form entry lists (deviations, ...) get one grouped field per row. Otherwise each
-        writable cell under a distinct column label is its own field, since separate labels are
-        separate responses; without distinct labels no target is guessed.
+        A row with a filled first cell is a label row; a row without one is a blank row under
+        its column labels. Rows are never added or removed.
         """
         title = self._table_label(t_no, section_id)
-        grouped = bool(FREE_FORM_ENTRY_LABEL.search(title))
+        entry = self._entry_kind(title, header)
         for n, r in enumerate(rows, start=1):
             cells = _row_cells(table, r)
-            row_label = f"{title} row {n}"
-            if grouped:
-                loc = f"table{t_no}/row{r + 1}/col1:{len(header)}"
-                fd = self._add_field("rows_", row_label, location=loc, section_id=section_id)
-                self._marker(fd.field_id, loc, cells)
-                continue
-            spans = _spans(cells, 0)
-            labels = [header[s[0]].casefold() for s in spans]
-            if len(set(labels)) != len(labels):
-                self.skipped.append(
-                    SkippedRow(
-                        f"table{t_no}/row{r + 1}/col1:{len(cells)}", row_label, _UNLABELLED_REASON
-                    )
+            blank = self._row_is_blank(table, r)
+            if header is None or (not blank and _text(cells[0])):
+                self._label_row(t_no, r, cells, header, section_id)
+            else:
+                self._blank_row(
+                    t_no,
+                    r,
+                    n,
+                    len(rows),
+                    cells,
+                    header,
+                    title,
+                    entry if blank else None,
+                    section_id,
                 )
-                continue
-            prefix = title if len(rows) == 1 else row_label
-            for span in spans:
-                if not (self._writable(cells[span[0]])):
-                    continue
-                self._cell_field(
-                    t_no, r, span, f"{prefix}: {header[span[0]]}", header, cells, section_id
-                )
+
+    @staticmethod
+    def _entry_kind(title: str, header: list[str] | None) -> str | None:
+        """Free-form entry lists (deviations, ...) are named by their heading or column roles."""
+        if m := FREE_FORM_ENTRY_LABEL.search(title):
+            return m[0].lower()
+        if header and any(_ENTRY_SUPPORT.search(h) for h in header):
+            for h in header:
+                if m := FREE_FORM_ENTRY_LABEL.search(h):
+                    return m[0].lower()
+        return None
+
+    def _blank_row(
+        self,
+        t_no: int,
+        r: int,
+        n: int,
+        total: int,
+        cells: list[_Cell],
+        header: list[str],
+        title: str,
+        entry: str | None,
+        section_id: str | None,
+    ) -> None:
+        """A row without a label: grouped when it is a free-form entry, else one field per cell.
+
+        Separate distinct column labels are separate responses; without distinct labels no
+        target is guessed. Prefilled cells are never targets.
+        """
+        row_label = f"{title} row {n}"
+        if entry:
+            if not FREE_FORM_ENTRY_LABEL.search(title):
+                row_label = f"{title} - {entry} row {n}"
+            loc = f"table{t_no}/row{r + 1}/col1:{len(header)}"
+            fd = self._add_field("rows_", row_label, location=loc, section_id=section_id)
+            self._marker(fd.field_id, loc, cells)
+            return
+        spans = _spans(cells, 0)
+        labels = [header[s[0]].casefold() for s in spans]
+        if len(set(labels)) != len(labels):
+            loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
+            self.skipped.append(SkippedRow(loc, row_label, _UNLABELLED_REASON))
+            return
+        prefix = title if total == 1 else row_label
+        for span in spans:
+            if self._writable(cells[span[0]]):
+                label = f"{prefix}: {header[span[0]]}"
+                self._cell_field(t_no, r, span, label, header, cells, section_id)
 
     @staticmethod
     def _writable(cell: _Cell) -> bool:
@@ -422,39 +473,35 @@ class _Parser:
                 return s.title
         return f"Table {t_no}"
 
-    def _label_value(
+    def _label_row(
         self,
         t_no: int,
-        table: Table,
+        r: int,
+        cells: list[_Cell],
         header: list[str] | None,
-        rows: list[int],
         section_id: str | None,
     ) -> None:
-        """Rows with a filled label cell: one field per writable response cell."""
-        for r in rows:
-            cells = _row_cells(table, r)
-            texts = [_text(c) for c in cells]
-            label = texts[0]
-            if not label:
-                continue
-            spans = _spans(cells, 1)
-            targets = self._value_targets(texts, header, spans)
-            if isinstance(targets, str):
-                loc = f"table{t_no}/row{r + 1}/col1:{len(texts)}"
-                self.skipped.append(SkippedRow(loc, label, targets))
-                continue
-            # the column label names the response whenever the row has several answer columns
-            named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
-            for k, span in enumerate(targets):
-                name = f"{label} - {header[span[0]]}" if header and named else label
-                fd = self._cell_field(t_no, r, span, name, header, cells, section_id)
-                if k == 0:
-                    for i, h in enumerate(header or []):
-                        in_target = any(s[0] <= i <= s[1] for s in targets)
-                        if not in_target and i > 0 and texts[i] and _is_comment(h):
-                            self._marker(
-                                fd.field_id, f"table{t_no}/row{r + 1}/col{i + 1}", [cells[i]]
-                            )
+        """A row with a filled label cell: one field per writable response cell."""
+        texts = [_text(c) for c in cells]
+        label = texts[0]
+        if not label:
+            return
+        spans = _spans(cells, 1)
+        targets = self._value_targets(texts, header, spans)
+        if isinstance(targets, str):
+            loc = f"table{t_no}/row{r + 1}/col1:{len(texts)}"
+            self.skipped.append(SkippedRow(loc, label, targets))
+            return
+        # the column label names the response whenever the row has several answer columns
+        named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
+        for k, span in enumerate(targets):
+            name = f"{label} - {header[span[0]]}" if header and named else label
+            fd = self._cell_field(t_no, r, span, name, header, cells, section_id)
+            if k == 0:
+                for i, h in enumerate(header or []):
+                    in_target = any(s[0] <= i <= s[1] for s in targets)
+                    if not in_target and i > 0 and texts[i] and _is_comment(h):
+                        self._marker(fd.field_id, f"table{t_no}/row{r + 1}/col{i + 1}", [cells[i]])
 
     @staticmethod
     def _value_targets(

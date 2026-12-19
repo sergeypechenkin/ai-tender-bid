@@ -718,3 +718,29 @@ def test_only_text_fields_asking_for_deviations_accept_drafts() -> None:
     assert not is_deviation_field(fd("Clarification due date", ExpectedType.DATE))
     assert not is_deviation_field(fd("Contact person for clarifications"))
     assert not is_deviation_field(fd("Any deviations?", ExpectedType.CHOICE))
+
+
+def test_deviation_row_with_merged_cells_gets_one_segment_per_distinct_cell() -> None:
+    from docx import Document
+
+    doc = Document()
+    doc.add_paragraph("Deviations")
+    t = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(("Item", "Clause", "Deviation", "Justification")):
+        t.cell(0, i).text = h
+    t.cell(1, 2).merge(t.cell(1, 3))
+    buf = io.BytesIO()
+    doc.save(buf)
+    template = buf.getvalue()
+
+    parse = parse_docx_form(template, "bid")
+    headers = docx_row_headers(template, parse.schema)
+    placement = place_drafts(parse.schema.fields, [_draft("deviation", 1)], headers)
+    result = write_docx_form(template, parse, list(placement.values.values()))
+
+    fid = parse.schema.fields[0].field_id
+    assert result.written == [fid] and not result.withheld
+    row = Document(io.BytesIO(result.content)).tables[0].rows[1].cells
+    assert [c.text for c in row[:2]] == ["Draft 1", "4.2"]
+    assert row[2].text.startswith("[DRAFT - deviation]") and "Quote:" in row[2].text
+    assert row[2]._tc is row[3]._tc

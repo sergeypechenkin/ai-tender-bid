@@ -89,11 +89,11 @@ def _add_text(doc: DocxDocument) -> None:
     doc.add_paragraph("Just text.")
 
 
-def test_rejects_invalid_and_empty_documents() -> None:
+def test_rejects_malformed_documents_but_static_only_form_is_an_empty_schema() -> None:
     with pytest.raises(DocxFormError):
         parse_docx_form(b"not a docx", "t")
-    with pytest.raises(DocxFormError):
-        parse_docx_form(_build(_add_text), "t")
+    result = parse_docx_form(_build(_add_text), "t")
+    assert result.schema.fields == [] and result.skipped == []
 
 
 def test_marker_cell_stays_the_write_target_and_is_preserved() -> None:
@@ -237,3 +237,58 @@ def test_merged_cells_stay_one_field_and_duplicate_labels_are_not_guessed() -> N
     assert locs == {"Team: Role": "table2/row2/col1", "Team: Name": "table2/row2/col2:3"}
     assert [s.location for s in result.skipped] == ["table1/row2/col1:3"]
     assert "not distinct" in result.skipped[0].reason
+
+
+def _header_table(doc: DocxDocument, title: str, headers: tuple[str, ...], rows: int) -> None:
+    doc.add_paragraph(title)
+    t = doc.add_table(rows=rows + 1, cols=len(headers))
+    for i, h in enumerate(headers):
+        t.cell(0, i).text = h
+
+
+def test_form_with_only_ambiguous_rows_is_an_empty_schema_with_skipped_reasons() -> None:
+    result = parse_docx_form(
+        _build(lambda d: _header_table(d, "Notes", ("Topic", "Answer", "Answer"), 1)), "t"
+    )
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == ["table1/row2/col1:3"]
+    assert "not distinct" in result.skipped[0].reason
+
+
+def test_each_row_of_a_mixed_table_is_mapped_on_its_own() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Company", ("Company", "Address", "Contact"), 3)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Manufacturer"  # label row: both empty cells are separate responses
+        t.cell(2, 1).text = "Prefilled address"  # no label, one prefilled cell
+        # row 3 is fully blank
+
+    result = parse_docx_form(_build(build), "t")
+    locs = {f.label: f.location for f in result.schema.fields}
+    assert locs == {
+        "Manufacturer - Address": "table1/row2/col2",
+        "Manufacturer - Contact": "table1/row2/col3",
+        "Company row 2: Company": "table1/row3/col1",
+        "Company row 2: Contact": "table1/row3/col3",
+        "Company row 3: Company": "table1/row4/col1",
+        "Company row 3: Address": "table1/row4/col2",
+        "Company row 3: Contact": "table1/row4/col3",
+    }
+    assert result.skipped == []
+
+
+def test_grouped_entry_table_is_recognised_from_its_columns_without_a_heading() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Section 7", ("Item", "Clause", "Deviation", "Justification"), 2)
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == [
+        "table1/row2/col1:4",
+        "table1/row3/col1:4",
+    ]
+    assert all("deviation" in f.label.lower() for f in result.schema.fields)
+    # a pricing-style table that merely has an "Alternative" column stays per cell
+    plain = parse_docx_form(
+        _build(lambda d: _header_table(d, "Prices", ("Item", "Alternative", "Price"), 1)), "t"
+    )
+    assert len(plain.schema.fields) == 3

@@ -190,7 +190,9 @@ def place_drafts(
         for target in pool(rows, draft.kind):
             if target.field_id in used:
                 continue
-            segments = row_segments(draft, _row_width(target), headers.get(target.field_id))
+            row_headers_ = headers.get(target.field_id)
+            width = len(row_headers_) if row_headers_ else _row_width(target)
+            segments = row_segments(draft, width, row_headers_)
             if segments is None:
                 continue
             used.add(target.field_id)
@@ -229,16 +231,28 @@ def place_drafts(
 
 
 def docx_row_headers(source: bytes, schema: FieldSchema) -> dict[str, list[str]]:
-    """Header texts of each blank-row field's table, read from the unchanged template."""
+    """Header text above each distinct cell of a blank-row field's row, from the template.
+
+    Cells merged across columns are one position (as in the writer), so a row with a merged
+    pair has one header fewer than it has columns and takes one segment fewer.
+    """
     doc = Document(io.BytesIO(source))
     found: dict[str, list[str]] = {}
     for f in schema.fields:
         match = _ROW_LOCATION.fullmatch(f.location)
         if match and is_deviation_field(f):
             try:
-                cells = resolve_location(doc, f"table{match[1]}/row1/col{match[3]}:{match[4]}")
+                row = resolve_location(doc, f.location)
+                first = int(match[3])
+                heads = []
+                seen: set[int] = set()
+                for offset, cell in enumerate(row if isinstance(row, list) else []):
+                    if id(cell._tc) in seen:
+                        continue
+                    seen.add(id(cell._tc))
+                    head = resolve_location(doc, f"table{match[1]}/row1/col{first + offset}")
+                    heads.append(" ".join(head[0].text.split()) if isinstance(head, list) else "")
             except DocxFormError:
                 continue
-            if isinstance(cells, list):
-                found[f.field_id] = [" ".join(c.text.split()) for c in cells]
+            found[f.field_id] = heads
     return found
