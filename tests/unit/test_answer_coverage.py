@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+from typing import Any
 
 import pytest
 from docx import Document
@@ -126,6 +127,23 @@ def test_docx_prefilled_choice_leaves_the_denominator_but_open_and_refused_slots
     assert coverage.required == len(p.schema.fields) - 1
     assert coverage.skipped == len(p.skipped) + 1
     assert coverage.extracted == 1
+
+
+def test_docx_choice_holding_only_placeholders_stays_required() -> None:
+    parsed = parse_docx_form(docx_helpers.FIXTURE, "tpl-1")
+    row = docx_helpers._id(parsed, "table2/row2/col2:3")
+
+    def mark(doc: Any) -> None:
+        for cell, text in zip(doc.tables[1].rows[1].cells[1:3], ("____", "[TBD]"), strict=True):
+            cell.paragraphs[0].add_run(text)
+
+    data, p = docx_helpers._modified(parsed, mark)
+    values = [docx_helpers._extracted(row, "Yes")]
+    result = write_docx_form(data, p, values)
+    coverage = docx_coverage(data, p, values, result.written)
+    assert row not in result.written
+    assert coverage.required == len(p.schema.fields)
+    assert coverage.skipped == len(p.skipped)
 
 
 def test_docx_row_with_a_prefilled_cell_stays_required_when_the_writer_refuses_it() -> None:

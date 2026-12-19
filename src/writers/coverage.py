@@ -23,6 +23,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from docx import Document
+from docx.table import _Cell
 
 from src.shared.schemas import ExpectedType, FieldSchema, FieldValue, Status
 from src.templates.docx_parser import DocxFormParse, resolve_location
@@ -95,12 +96,13 @@ def _count(
     skipped: int,
 ) -> TemplateCoverage:
     by_key: Mapping[SlotKey, FieldValue] = {(v.field_id, v.line_item_key): v for v in values}
+    written_keys = frozenset(written)
     counts = {status: 0 for status in ANSWER_STATUSES}
     for key in dict.fromkeys(required):
         value = by_key.get(key)
         if (
             value is not None
-            and key in written
+            and key in written_keys
             and value.status in counts
             and is_substantive(value.value)
         ):
@@ -141,9 +143,10 @@ def docx_coverage(
 ) -> TemplateCoverage:
     """``template`` is the original DOCX and ``written`` is ``DocxWriteResult.written``.
 
-    A choice field whose cells already hold Contractor text (for example a Yes/No row with an
-    ``X``) needs no new answer: it leaves the denominator and is counted as a skipped location.
-    Choices with only a VTA/VTC marker are open and stay in, as do rows the writer refused.
+    A choice field whose cells already hold substantive Contractor text (for example a Yes/No
+    row with an ``X``) needs no new answer: it leaves the denominator and is counted as a
+    skipped location. Choices with only a VTA/VTC marker or a placeholder (``____``, ``[TBD]``)
+    are open and stay in, as do rows the writer refused.
     """
     prefilled = _prefilled_fields(template, parse)
     keys = {(field_id, None) for field_id in written}
@@ -158,6 +161,11 @@ def _prefilled_fields(template: bytes, parse: DocxFormParse) -> set[str]:
         if fdef.expected_type is not ExpectedType.CHOICE:
             continue
         target = resolve_location(doc, fdef.location)
-        if isinstance(target, list) and not all(is_writable_cell(cell) for cell in target):
+        if isinstance(target, list) and any(_holds_answer(cell) for cell in target):
             prefilled.add(fdef.field_id)
     return prefilled
+
+
+def _holds_answer(cell: _Cell) -> bool:
+    """Real Contractor text; blanks, ``____``, ``[TBD]`` and VTA/VTC markers are still open."""
+    return not is_writable_cell(cell) and is_substantive(" ".join(cell.text.split()))
