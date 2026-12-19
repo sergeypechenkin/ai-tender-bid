@@ -323,7 +323,7 @@ def test_marker_lines_of_an_excluded_passage_are_not_copied_into_the_summary() -
     file = summary_tests.pf("notes.docx", "a4")
     blocks = [("Intro\nOrifice VTA (advise)", None, "paragraph:1")]
     assert len(find_markers(file, blocks)) == 1
-    assert find_markers(file, blocks, ["Intro Orifice VTA (advise)"]) == []
+    assert find_markers(file, blocks, [(None, "paragraph:1", "Intro Orifice VTA (advise)")]) == []
 
 
 async def test_summary_fails_when_every_request_is_rejected() -> None:
