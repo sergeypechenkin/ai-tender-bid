@@ -397,8 +397,8 @@ def _excluded_notes(issues: Sequence[PreparationIssue]) -> list[str]:
     document is told apart by its file id, not by the message head, which only holds a
     sanitised name; an issue without a file id is never merged.
     """
-    entries: list[str | tuple[str, list[str]]] = []  # a plain note, or a head with its locations
-    heads: dict[tuple[str, str], list[str]] = {}
+    entries: list[str | tuple[str, dict[str, int]]] = []  # a plain note, or a head with places
+    heads: dict[tuple[str, str], dict[str, int]] = {}  # location -> rejected passages there
     for issue in issues:
         path, file_id = issue.path, issue.file_id
         marker = f" ({path}) "
@@ -410,24 +410,25 @@ def _excluded_notes(issues: Sequence[PreparationIssue]) -> list[str]:
         ):
             entries.append(issue.message)
             continue
-        head = issue.message.split(marker, 1)[0]
+        head, rest = issue.message.split(marker, 1)
+        counted = re.match(r"\[(\d+) passages\] ", rest)
         key = (file_id, head)
         if key not in heads:
-            heads[key] = []
+            heads[key] = {}
             entries.append((head, heads[key]))
-        if path not in heads[key]:
-            heads[key].append(path)
+        heads[key][path] = heads[key].get(path, 0) + (int(counted.group(1)) if counted else 1)
     result: list[str] = []
     for entry in entries:
         if isinstance(entry, str):
             result.append(entry)
             continue
         head, places = entry
-        shown = "; ".join(places[:MAX_NOTE_LOCATIONS])
+        shown = "; ".join(list(places)[:MAX_NOTE_LOCATIONS])
         more = len(places) - MAX_NOTE_LOCATIONS
         where = shown + (f" and {more} more" if more > 0 else "")
+        passages = sum(places.values())
         result.append(
-            f"{head}: {len(places)} passage(s) ({where}) were rejected by "
+            f"{head}: {passages} passage(s) ({where}) were rejected by "
             "the content filter. No value was taken from them in this step; anything that "
             "depended on them is reported as not specified."
         )
@@ -478,20 +479,26 @@ def _rejection_issues(step: str, counts: dict[str, int]) -> list[PreparationIssu
 
 
 def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[PreparationIssue]:
-    """One issue per excluded passage: where it is, never what it says."""
+    """One issue per place with excluded passages: where it is and how many, never what it says.
+
+    Passages on the same page share a location; the count rides in the message so merging
+    identical issues cannot make several rejected passages look like one.
+    """
+    counts = Counter((p.catalog, p.document, p.file_id, p.location) for p in excluded)
     return [
         PreparationIssue(
             code="passage_excluded",
             message=(
                 f"Excluded from the {STEP_LABELS[step]}: "
-                f"{'catalog document ' if p.catalog else ''}'{_safe_stem(p.document)}' "
-                f"({p.location}) was rejected by the content filter. No value was taken from it "
-                "in this step; anything that depended on it is reported as not specified."
+                f"{'catalog document ' if catalog else ''}'{_safe_stem(document)}' "
+                f"({location}) {f'[{n} passages] ' if n > 1 else ''}was rejected by the content "
+                "filter. No value was taken from it in this step; anything that depended on it "
+                "is reported as not specified."
             ),
-            path=p.location,
-            file_id=p.file_id,
+            path=location,
+            file_id=file_id,
         )
-        for p in excluded
+        for (catalog, document, file_id, location), n in counts.items()
     ]
 
 

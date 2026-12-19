@@ -408,23 +408,37 @@ def _describe(observation: Observation) -> str:
 
 
 def _decision(item: SummaryItem) -> SummaryItem:
+    """The item as a Manufacturer decision: its own wording stays, so different terms stay apart."""
+    own = _norm(item.text or item.quote or item.label)
     return item.model_copy(
         update={
-            "text": f"Acceptance of {item.label} is a Manufacturer decision; "
+            "text": f"{own} Acceptance of {item.label} is a Manufacturer decision; "
             "nothing is accepted here."
         }
     )
 
 
 def _dedupe(items: Sequence[SummaryItem]) -> list[SummaryItem]:
-    seen: set[tuple[str, str, str, int | None, str | None, str | None]] = set()
-    unique: list[SummaryItem] = []
+    """Drop repeated items; the places a dropped copy also cites are kept on the first one."""
+    unique: dict[tuple[str, str, str, int | None, str | None, str | None], SummaryItem] = {}
     for item in items:
         key = (item.label, item.text, item.source_document, item.page, item.locator, item.quote)
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    return unique
+        kept = unique.get(key)
+        if kept is None:
+            unique[key] = item
+            continue
+        places = {
+            (s.source_document, s.page, s.locator, _norm(s.quote or "")) for s in kept.also_at
+        }
+        places.add((kept.source_document, kept.page, kept.locator, _norm(kept.quote or "")))
+        extra = [
+            s
+            for s in item.also_at
+            if (s.source_document, s.page, s.locator, _norm(s.quote or "")) not in places
+        ]
+        if extra:
+            unique[key] = kept.model_copy(update={"also_at": [*kept.also_at, *extra]})
+    return list(unique.values())
 
 
 MarkerBlock = (
@@ -470,31 +484,41 @@ class _Rows:
         self.base, self.header, self.aligned, self.data_row = base, header, aligned, 0
 
     def locate(self, cells: list[str], column: int, *, header_row: bool) -> str:
+        # Row and column names are only given where cells line up with the header; a header that
+        # is blank, repeated or itself a marker cannot tell its column apart, so it gets a number.
+        named = self.header[column] if column < len(self.header) else ""
+        unique = bool(named) and not _MARKER.search(named) and self.header.count(named) == 1
+        number = f" {column + 1}" if self.aligned else ""
         if header_row:
-            return f"{self.base}, header row"
-        # Row and column names are only given where cells line up with the header.
+            return f"{self.base}, header row" + (f", column{number}" if self.aligned else "")
         detail = f"{self.base}, data row {self.data_row} below the header"
         label = cells[0] if cells and not _MARKER.search(cells[0]) else ""
-        named = self.header[column] if column < len(self.header) else ""
         if self.aligned:
             detail += f' ("{_short(label)}")' if label else ""
-            detail += f', column "{_short(named)}"' if named else ""
+            if unique:
+                detail += f', column "{_short(named)}"'
+            else:
+                detail += f", column{number}" + (
+                    f' ("{_short(named)}")' if named and not _MARKER.search(named) else ""
+                )
         return detail
 
 
 def _marker_lines(
     text: str, locator: str | None, section: str | None, *, paginated: bool
-) -> list[tuple[str, str | None]]:
-    """Source fragments holding a marker with the most specific location the text supports.
+) -> list[tuple[str, str | None, str]]:
+    """(quote, location, whole source line) for each marker with the most specific location.
 
-    A fragment is a line, or for a table row (Markdown or HTML) each marker cell on its own
-    (the whole row when only one Markdown cell holds a marker). The location is built only from
+    The quote is a line, or for a table row (Markdown or HTML) the text of each marker cell on
+    its own: cell text is the only part of a rendered row that is also source text. The whole
+    row is returned too, so a passage excluded from analysis can be matched against it. The
+    location is built only from
     what is present: the block's own locator, the enclosing Markdown heading, and for a table
     row its number among the block's tables, its ordinal below the header, its first cell and
     the column header of that cell. Row ordinals count the rows of the extracted table, not
     worksheet rows; the block locator carries any worksheet range.
     """
-    found: list[tuple[str, str | None]] = []
+    found: list[tuple[str, str | None, str]] = []
     heading: str | None = section if section and section not in (locator or "") else None
     table_no = 0
 
@@ -527,14 +551,13 @@ def _marker_lines(
                 continue
             if rows is None:
                 place = ([locator] if locator else []) + tail(titled=bool(title))
-                found.append((line, "; ".join(place) or None))
+                found.append((title.group(1) if title else line, "; ".join(place) or None, line))
                 continue
             cells = _cells(line)
             hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
             for column in hits:
-                fragment = line if len(hits) == 1 else cells[column]
                 where = rows.locate(cells, column, header_row=header_row)
-                found.append((fragment, "; ".join([where, *tail()])))
+                found.append((cells[column], "; ".join([where, *tail()]), line))
 
     def scan_html(chunk: str) -> None:
         nonlocal table_no
@@ -551,7 +574,7 @@ def _marker_lines(
             for column, cell in enumerate(cells):
                 if _MARKER.search(cell):
                     where = rows.locate(cells, column, header_row=header_row)
-                    found.append((cell, "; ".join([where, *tail()])))
+                    found.append((cell, "; ".join([where, *tail()]), row))
 
     position = 0
     for table in _HTML_TABLE.finditer(text):
@@ -586,8 +609,10 @@ def find_markers(
         section = block[3] if len(block) > 3 else None
         if not _has_location(page, locator):
             continue
-        for line, where in _marker_lines(text, locator, section, paginated=page is not None):
-            if any(_norm(line) in t for t in skipped):
+        for line, where, source in _marker_lines(
+            text, locator, section, paginated=page is not None
+        ):
+            if any(_norm(source) in t for t in skipped):
                 continue
             markers = sorted(set(_MARKER.findall(line)))
             quote = _norm(line)

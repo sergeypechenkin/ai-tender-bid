@@ -1623,11 +1623,11 @@ def test_summary_notes_keep_the_total_and_the_type_of_withheld_findings() -> Non
 def test_excluded_passages_of_one_document_become_one_note_with_every_location() -> None:
     from src.functions.processing import _excluded_notes
 
-    def issue(path: str, stem: str = "general_notes") -> PreparationIssue:
+    def issue(path: str, stem: str = "general_notes", count: str = "") -> PreparationIssue:
         return PreparationIssue(
             code="passage_excluded",
             message=(
-                f"Excluded from the tender summary: '{stem}' ({path}) was rejected by the "
+                f"Excluded from the tender summary: '{stem}' ({path}) {count}was rejected by the "
                 "content filter. No value was taken from it in this step."
             ),
             path=path,
@@ -1637,13 +1637,13 @@ def test_excluded_passages_of_one_document_become_one_note_with_every_location()
     issues = [
         issue("paragraph 4"),
         issue("paragraph 9"),
-        issue("paragraph 4"),
+        issue("paragraph 4", count="[2 passages] "),
         issue("p. 2", "other"),
         PreparationIssue(code="findings_rejected", message="Catalog: 1 finding(s) not used."),
     ]
     notes = _excluded_notes(issues)
     assert len(notes) == 3
-    assert "'general_notes': 2 passage(s) (paragraph 4; paragraph 9)" in notes[0]
+    assert "'general_notes': 4 passage(s) (paragraph 4; paragraph 9)" in notes[0]
     assert "'other': 1 passage(s) (p. 2)" in notes[1]
     assert notes[2] == "Catalog: 1 finding(s) not used."
 
@@ -1664,3 +1664,13 @@ def test_same_named_documents_with_different_file_ids_are_not_merged() -> None:
 
     notes = _excluded_notes([issue("terms_pdf"), issue("terms_pptx")])
     assert len(notes) == 2 and all("1 passage(s) (p. 2)" in n for n in notes)
+
+
+def test_two_passages_on_one_page_stay_two_passages_through_the_job_issues() -> None:
+    from src.functions.processing import _excluded_issues, _excluded_notes, _merge_issues
+    from src.shared.content_filter import ExcludedPassage
+
+    same_page = [ExcludedPassage("terms.pdf", 2, None, "f1")] * 2
+    issues = _merge_issues([_excluded_issues("summary", same_page)])
+    [note] = _excluded_notes(issues)
+    assert "2 passage(s) (page 2)" in note

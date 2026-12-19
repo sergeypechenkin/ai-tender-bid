@@ -58,21 +58,22 @@ def _squash(text: str | None) -> str:
     return " ".join((text or "").split())
 
 
-def _is_bare_marker(quote: str | None) -> bool:
-    """A quote that says nothing beyond the marker itself (e.g. a lone ``VTA`` cell)."""
-    rest = _squash(quote).replace("VTA", " ").replace("VTC", " ")
-    return not any(ch.isalnum() for ch in rest)
+def _is_context_free(item: SummaryItem) -> bool:
+    """A marker whose quote cannot tell it apart: a lone ``VTA`` or the text of a table cell."""
+    rest = _squash(item.quote).replace("VTA", " ").replace("VTC", " ")
+    in_cell = any(w in (item.locator or "") for w in ("data row", "header row"))
+    return in_cell or not any(ch.isalnum() for ch in rest)
 
 
 def _statement_key(item: SummaryItem, by_quote: bool) -> tuple[str, str, str, str]:
     """Items share a statement when label, text and (with ``by_quote``) the quote agree.
 
-    A bare marker carries no field or heading context of its own, so equivalence cannot be
-    established from the quote: it is only grouped with the same place.
+    A bare marker or table-cell quote carries no row or field context of its own, so
+    equivalence cannot be established from the quote: it is only grouped with the same place.
     """
     quote = _squash(item.quote) if by_quote else ""
     place = ""
-    if by_quote and _is_bare_marker(item.quote):
+    if by_quote and _is_context_free(item):
         place = f"{item.source_document}|{item.page}|{item.locator}|{item.revision}"
     return (_squash(item.label), _squash(item.text), quote, place)
 

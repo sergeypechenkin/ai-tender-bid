@@ -834,7 +834,7 @@ def test_markers_in_a_docx_table_cite_the_row_and_column_and_the_heading() -> No
         ),
     ]
     assert [i.quote_basis for i in items] == ["verbatim", "verbatim"]
-    assert items[0].quote == "| Set pressure | VTA | see data sheet |"
+    assert items[0].quote == "VTA"  # the source cell, not the rendered row
 
 
 def test_markers_in_different_cells_of_one_row_are_cited_per_column() -> None:
@@ -906,6 +906,75 @@ def test_long_lines_that_differ_only_after_the_first_300_characters_stay_separat
     head = "A" * 400 + " VTA "
     items = find_markers(file, [(f"{head}one\n{head}two", None, "paragraph 1")])
     assert [i.quote for i in items] == [f"{head}one", f"{head}two"]
+
+
+def test_blank_or_repeated_column_headers_are_told_apart_by_column_number() -> None:
+    file = pf("rfq.docx", "m10")
+    table = "| Item | | Remark | Remark |\n| --- | --- | --- | --- |\n| Valve | VTA | VTC | VTA |"
+    items = find_markers(file, [(table, None, "table 1")])
+    assert [i.locator for i in items] == [
+        'table 1, data row 1 below the header ("Valve"), column 2',
+        'table 1, data row 1 below the header ("Valve"), column 3 ("Remark")',
+        'table 1, data row 1 below the header ("Valve"), column 4 ("Remark")',
+    ]
+
+
+def test_marker_cells_in_a_header_row_keep_their_column() -> None:
+    file = pf("rfq.docx", "m11")
+    items = find_markers(file, [("| VTA | VTA |\n| --- | --- |\n| a | b |", None, "table 1")])
+    assert [i.locator for i in items] == [
+        "table 1, header row, column 1",
+        "table 1, header row, column 2",
+    ]
+
+
+def test_an_excluded_row_is_matched_whole_not_by_its_marker_cell() -> None:
+    file = pf("rfq.docx", "m12")
+    table = "| Item | A | B |\n| --- | --- | --- |\n| Valve | VTA | VTC |\n| Seat | VTA | x |"
+    rejected = ["| Valve | VTA | VTC |"]
+    items = find_markers(file, [(table, None, "table 1")], excluded_texts=rejected)
+    assert [i.locator for i in items] == [
+        'table 1, data row 2 below the header ("Seat"), column "A"'
+    ]
+
+
+def test_a_marker_heading_is_quoted_without_the_rendered_hash() -> None:
+    [item] = find_markers(pf("rfq.docx", "m13"), [("# 4 Technical data VTA", None, "paragraph 1")])
+    assert item.quote == "4 Technical data VTA"
+
+
+def test_final_dedupe_keeps_the_other_places_of_a_dropped_duplicate() -> None:
+    from src.commercial.summary import _dedupe
+    from src.shared.schemas import ItemSource
+
+    def item(also: list[ItemSource]) -> SummaryItem:
+        return SummaryItem(
+            label="Payment terms",
+            text="30 days",
+            source_document="a.docx",
+            locator="paragraph 1",
+            quote="Payment 30 days",
+            also_at=also,
+        )
+
+    def place(doc: str) -> ItemSource:
+        return ItemSource(source_document=doc, locator="paragraph 2", quote="30 days")
+
+    [kept] = _dedupe([item([place("b.docx")]), item([place("b.docx"), place("c.docx")])])
+    assert [s.source_document for s in kept.also_at] == ["b.docx", "c.docx"]
+
+
+def test_manufacturer_decisions_keep_the_term_they_are_about() -> None:
+    from src.commercial.summary import _decision
+
+    thirty = _decision(
+        SummaryItem(label="Payment terms", text="30 days net", source_document="a", page=1)
+    )
+    sixty = _decision(
+        SummaryItem(label="Payment terms", text="60 days net", source_document="a", page=1)
+    )
+    assert thirty.text != sixty.text and thirty.text.startswith("30 days net")
+    assert "Manufacturer decision" in thirty.text
 
 
 def test_layout_read_markers_are_labelled_layout_normalized_and_locate_only_what_is_shown() -> None:
