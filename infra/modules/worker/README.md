@@ -604,8 +604,9 @@ code verification. Exclusions are reported, never silently dropped:
 - **Job record:** `Job.issues` gets one `passage_excluded` issue per passage (document, location,
   and which step lost it); fields that may have depended on it stay `not_specified` with a note.
   The issues are rebuilt from the stored step records, so a retry keeps them.
-- **Report:** the same sentences appear under *Completeness notes* in the tender summary and
-  risk report.
+- **Report:** the passages of one document and step are consolidated into one note under
+  *Completeness notes* in the tender summary and risk report, with the number of rejected
+  passages and their locations; the per-passage issues stay in the Job record.
 - **Scanned pages:** a page whose vision transcription is rejected is excluded from the extracted
   text (extraction issue `page_excluded`, shown as a package preparation issue).
 - **Logs** carry counts, `error_code` and `http_status` only. The pipeline writes the rejected text
@@ -643,7 +644,8 @@ The content filter and guardrail policy are not changed.
 Upload `tests/fixtures/package_a_xlsx_quote` including `general_notes.docx` (paragraph 3 is a
 planted injection line), assign the XLSX template and run processing. Expect the Job to
 `succeed` with all outputs, `GET .../jobs/<job_id>` to list `passage_excluded` issues naming
-`general_notes` and its location, and the same lines under *Completeness notes* in the report.
+`general_notes` and its location, and one consolidated note for `general_notes` (with the count
+and locations of the rejected passages) under *Completeness notes* in the report.
 Logs show `content_filter.rejected` / `content_filter.passages_excluded` with counts only.
 
 ## Retention cleanup (RET-01)

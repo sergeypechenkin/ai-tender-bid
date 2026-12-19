@@ -24,18 +24,20 @@ analysis, and never cited by an item.
 
 from __future__ import annotations
 
+import html
 import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import PurePosixPath
 from typing import Any, Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
 from src.commercial.model import Prompt, StructuredModel, load_prompt
 from src.extraction.conflicts import Observation, detect_conflicts
-from src.ingestion.extract import output_path
+from src.ingestion.extract import LAYOUT_EXTS, output_path
 from src.ingestion.index import ChunkIndex, Embedder, blocks_from_output, search_package
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -44,7 +46,9 @@ from src.shared.schemas import (
     Conflict,
     DraftDeviation,
     FileRole,
+    ItemSource,
     PackageFile,
+    QuoteBasis,
     Risk,
     SummaryItem,
     TenderSummary,
@@ -54,7 +58,7 @@ from src.shared.schemas import (
 TOP_PER_QUERY: Final = 6
 MAX_PASSAGES: Final = 20
 MIN_QUOTE_CHARS: Final = 8
-MAX_MARKER_TEXT_CHARS: Final = 300
+MAX_WHERE_CHARS: Final = 40
 CONFLICT_RISK_SEVERITY: Final = "medium"
 EXTRACTION_PROMPT: Final = "tender_extraction"
 RISKS_PROMPT: Final = "tender_risks"
@@ -351,17 +355,50 @@ def _attr(value: str | None) -> str:
     return _norm((value or "").replace('"', "'"))
 
 
+def _also_at(
+    primary: SummaryItem, others: Sequence[tuple[ExtractedItem, Passage]]
+) -> list[ItemSource]:
+    """Every other distinct place that states the item; the primary place is not repeated."""
+    seen = {(primary.source_document, primary.page, primary.locator, _norm(primary.quote or ""))}
+    places: list[ItemSource] = []
+    for item, passage in others:
+        key = (passage.file.name, passage.page, passage.locator, _norm(item.quote))
+        if key in seen:
+            continue
+        seen.add(key)
+        places.append(
+            ItemSource(
+                source_document=passage.file.name,
+                page=passage.page,
+                locator=passage.locator,
+                quote=item.quote,
+                quote_basis=quote_basis_of(passage.file),
+                revision=passage.revision,
+            )
+        )
+    return places
+
+
 def _item(
-    label: str, text: str, passage: Passage, quote: str, *, location: str | None = None
+    label: str,
+    text: str,
+    passage: Passage,
+    quote: str,
+    *,
+    location: str | None = None,
+    others: Sequence[tuple[ExtractedItem, Passage]] = (),
 ) -> SummaryItem:
-    return SummaryItem(
+    item = SummaryItem(
         label=label,
         text=text,
         source_document=passage.file.name,
         page=passage.page,
         locator=location if location is not None else passage.locator,
         quote=quote,
+        quote_basis=quote_basis_of(passage.file),
+        revision=passage.revision,
     )
+    return item.model_copy(update={"also_at": _also_at(item, others)}) if others else item
 
 
 def _describe(observation: Observation) -> str:
@@ -371,56 +408,236 @@ def _describe(observation: Observation) -> str:
 
 
 def _decision(item: SummaryItem) -> SummaryItem:
-    return SummaryItem(
-        label=item.label,
-        text=f"Acceptance of {item.label} is a Manufacturer decision; nothing is accepted here.",
-        source_document=item.source_document,
-        page=item.page,
-        locator=item.locator,
-        quote=item.quote,
+    """The item as a Manufacturer decision: its own wording stays, so different terms stay apart."""
+    own = _norm(item.text or item.quote or item.label)
+    return item.model_copy(
+        update={
+            "text": f"{own} Acceptance of {item.label} is a Manufacturer decision; "
+            "nothing is accepted here."
+        }
     )
 
 
 def _dedupe(items: Sequence[SummaryItem]) -> list[SummaryItem]:
-    seen: set[tuple[str, str, str, int | None, str | None, str | None]] = set()
-    unique: list[SummaryItem] = []
+    """Drop repeated items; the places a dropped copy also cites are kept on the first one."""
+    unique: dict[tuple[str, str, str, int | None, str | None, str | None], SummaryItem] = {}
     for item in items:
         key = (item.label, item.text, item.source_document, item.page, item.locator, item.quote)
-        if key not in seen:
-            seen.add(key)
-            unique.append(item)
-    return unique
+        kept = unique.get(key)
+        if kept is None:
+            unique[key] = item
+            continue
+        places = {
+            (s.source_document, s.page, s.locator, _norm(s.quote or "")) for s in kept.also_at
+        }
+        places.add((kept.source_document, kept.page, kept.locator, _norm(kept.quote or "")))
+        extra = [
+            s
+            for s in item.also_at
+            if (s.source_document, s.page, s.locator, _norm(s.quote or "")) not in places
+        ]
+        if extra:
+            unique[key] = kept.model_copy(update={"also_at": [*kept.also_at, *extra]})
+    return list(unique.values())
+
+
+MarkerBlock = (
+    tuple[str, int | None, str | None] | tuple[str, int | None, str | None, str | None]
+)  # (text, page, locator[, section])
+
+_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_RULE = re.compile(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
+_HEADING_LINE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_HTML_TABLE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_ROW = re.compile(r"<tr\b.*?</tr>", re.IGNORECASE | re.DOTALL)
+_HTML_CELL = re.compile(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", re.IGNORECASE | re.DOTALL)
+_HTML_SPAN = re.compile(r"\b(?:col|row)span\b", re.IGNORECASE)
+_HTML_TAG = re.compile(r"<[^>]*>")
+
+
+def _short(text: str) -> str:
+    text = _norm(text.replace('"', "'"))
+    return text if len(text) <= MAX_WHERE_CHARS else text[: MAX_WHERE_CHARS - 1].rstrip() + "…"
+
+
+def quote_basis_of(file: PackageFile) -> QuoteBasis:
+    """Layout-read files (PDF, images, slides) give a flattened reading of the page."""
+    suffix = PurePosixPath(file.name).suffix.lower()
+    return "layout_normalized" if suffix in LAYOUT_EXTS else "verbatim"
+
+
+def _cells(line: str) -> list[str]:
+    """The cells of a Markdown row; an escaped pipe (``\\|``) is cell text, not a separator."""
+    body = re.sub(r"^\s*\|", "", line)
+    body = re.sub(r"(?<!\\)\|\s*$", "", body)
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", body)]
+
+
+def _html_cells(row: str) -> list[str]:
+    return [_norm(html.unescape(_HTML_TAG.sub(" ", c))) for c in _HTML_CELL.findall(row)]
+
+
+class _Rows:
+    """Row context of the table being read: its place, header and how far it has been read."""
+
+    def __init__(self, base: str, titles: list[str], *, aligned: bool) -> None:
+        # ``titles`` is only set where the source marks its first row as a header (HTML ``th``);
+        # a Markdown or extracted first row is just row 1, which may be data.
+        self.base, self.titles, self.aligned, self.row = base, titles, aligned, 1
+
+    def locate(self, cells: list[str], column: int) -> str:
+        # Every cell is identified by the ordinal of its extracted row and cell, which is not a
+        # physical column across row/column spans. The first cell (row label) and a source-marked
+        # column title are added only where cells line up with the first row.
+        detail = f"{self.base}, row {self.row}"
+        if self.aligned and column > 0 and cells and not _MARKER.search(cells[0]):
+            detail += f' ("{_short(cells[0])}")' if cells[0] else ""
+        detail += f", cell {column + 1}"
+        title = self.titles[column] if self.aligned and column < len(self.titles) else ""
+        if self.row > 1 and title and not _MARKER.search(title) and self.titles.count(title) == 1:
+            detail += f' (column "{_short(title)}")'
+        return detail
+
+
+def _marker_lines(
+    text: str, locator: str | None, section: str | None, *, paginated: bool
+) -> list[tuple[str, str | None, str]]:
+    """(quote, location, whole source line) for each marker with the most specific location.
+
+    The quote is a line, or for a table row (Markdown or HTML) the text of each marker cell on
+    its own: cell text is the only part of a rendered row that is also source text. The whole
+    row is returned too, so a passage excluded from analysis can be matched against it. The
+    location is built only from
+    what is present: the block's own locator, the enclosing Markdown heading, and for a table
+    row its number among the block's tables, its row and cell ordinals, its first cell and, for
+    an HTML table whose first row is marked as a header (``th``), the column title of that cell.
+    Ordinals count the rows and cells of the extracted table (a first row is not assumed to be
+    a header, and a cell number is not a column across spans), not worksheet rows; the block
+    locator carries any worksheet range.
+    """
+    found: list[tuple[str, str | None, str]] = []
+    heading: str | None = section if section and section not in (locator or "") else None
+    table_no = 0
+
+    def base() -> str:
+        return f"table {table_no}" if paginated or not locator else locator
+
+    def tail(*, titled: bool = False) -> list[str]:
+        return [f'under "{_short(heading)}"'] if heading and not titled else []
+
+    def scan_markdown(chunk: str) -> None:
+        nonlocal heading, table_no
+        rows: _Rows | None = None
+        for line in chunk.splitlines():
+            title = _HEADING_LINE.match(line)
+            if title:
+                heading, rows = title.group(1), None
+            elif _TABLE_RULE.match(line):
+                continue
+            elif _TABLE_ROW.match(line):
+                if rows is None:
+                    table_no += 1
+                    rows = _Rows(base(), [], aligned=True)
+                else:
+                    rows.row += 1
+            else:
+                rows = None
+            if not _MARKER.search(line):
+                continue
+            if rows is None:
+                place = ([locator] if locator else []) + tail(titled=bool(title))
+                found.append((title.group(1) if title else line, "; ".join(place) or None, line))
+                continue
+            cells = _cells(line)
+            hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
+            for column in hits:
+                where = rows.locate(cells, column)
+                found.append((cells[column], "; ".join([where, *tail()]), line))
+
+    def scan_html(chunk: str) -> None:
+        nonlocal table_no
+        table_no += 1
+        spans = bool(_HTML_SPAN.search(chunk))
+        rows: _Rows | None = None
+        for row in _HTML_ROW.findall(chunk):
+            cells = _html_cells(row)
+            if rows is None:
+                tags = re.findall(r"<(t[hd])\b", row, re.IGNORECASE)
+                titled = bool(tags) and all(t.lower() == "th" for t in tags)
+                rows = _Rows(base(), cells if titled else [], aligned=not spans)
+            else:
+                rows.row += 1
+            for column, cell in enumerate(cells):
+                if _MARKER.search(cell):
+                    where = rows.locate(cells, column)
+                    found.append((cell, "; ".join([where, *tail()]), row))
+
+    position = 0
+    for table in _HTML_TABLE.finditer(text):
+        scan_markdown(text[position : table.start()])
+        scan_html(table.group(0))
+        position = table.end()
+    scan_markdown(text[position:])
+    return found
 
 
 def find_markers(
     file: PackageFile,
-    blocks: Sequence[tuple[str, int | None, str | None]],
-    excluded_texts: Sequence[str] = (),
+    blocks: Sequence[MarkerBlock],
+    excluded: Sequence[tuple[int | None, str | None, str]] = (),
 ) -> list[SummaryItem]:
-    """``VTA`` / ``VTC`` markers in (text, page, locator) blocks; the quote is the marker line.
+    """``VTA`` / ``VTC`` markers in (text, page, locator[, section]) blocks.
 
-    A line that is part of an excluded passage (``excluded_texts``) is skipped.
+    The quote is the whole marker line (whitespace collapsed; or, when several cells of a table
+    row hold markers, each marker cell on its own with its own column), never a paraphrase or
+    a cut. The location is the page or block locator plus, where the text shows it, the
+    enclosing heading and the table row and cell. An identical
+    quote at the same location is listed once with its count in the locator. A line is skipped
+    when it is part of an excluded passage, given as (page, locator, text) of the passage
+    itself: only that page and locator is affected, never an identical line elsewhere.
     """
-    skipped = [_norm(t) for t in excluded_texts]
+    skipped = [(p, loc, _norm(t)) for p, loc, t in excluded]
+    basis = quote_basis_of(file)
+    seen: dict[tuple[int | None, str | None, str], int] = {}  # key -> index in ``items``
+    repeats: Counter[int] = Counter()
     items: list[SummaryItem] = []
-    for text, page, locator in blocks:
+    for block in blocks:
+        text, page, locator = block[0], block[1], block[2]
+        section = block[3] if len(block) > 3 else None
         if not _has_location(page, locator):
             continue
-        for line in text.splitlines():
-            markers = sorted(set(_MARKER.findall(line)))
-            if not markers or any(_norm(line) in t for t in skipped):
+        for line, where, source in _marker_lines(
+            text, locator, section, paginated=page is not None
+        ):
+            if any(p == page and loc == locator and _norm(source) in t for p, loc, t in skipped):
                 continue
+            markers = sorted(set(_MARKER.findall(line)))
+            quote = _norm(line)
+            position = where if where is not None else locator
+            key = (page, position, quote)
+            if key in seen:
+                repeats[seen[key]] += 1
+                continue
+            seen[key] = len(items)
             items.append(
                 SummaryItem(
                     label="/".join(markers),
                     text="; ".join(_MARKER_MEANING[m] for m in markers),
                     source_document=file.name,
                     page=page,
-                    locator=locator,
-                    quote=_norm(line)[:MAX_MARKER_TEXT_CHARS],
+                    locator=position,
+                    quote=quote,
+                    quote_basis=basis,
+                    revision=file.revision,
                 )
             )
-    return _dedupe(items)
+    for at, extra in repeats.items():
+        note = f"repeated {extra + 1}x at this location"
+        item = items[at]
+        items[at] = item.model_copy(
+            update={"locator": "; ".join(p for p in (item.locator, note) if p)}
+        )
+    return items
 
 
 # --------------------------------------------------------------------------------------
@@ -587,6 +804,8 @@ class _Run:
                 page=passage.page,
                 locator=locator,
                 quote=finding.quote,
+                quote_basis=quote_basis_of(passage.file),
+                revision=passage.revision,
             )
             decision = (
                 _decision(_item(finding.title, "", passage, finding.quote, location=locator))
@@ -624,9 +843,11 @@ class _Run:
             except (ValueError, KeyError, TypeError):
                 self.issues.append(SummaryIssue("extraction_invalid", file_id=file.id))
                 continue
-            excluded_texts = [k[3] for k in self.excluded if k[0] == file.id]
+            excluded = [(k[1], k[2], k[3]) for k in self.excluded if k[0] == file.id]
             items.extend(
-                find_markers(file, [(b.text, b.page, b.locator) for b in blocks], excluded_texts)
+                find_markers(
+                    file, [(b.text, b.page, b.locator, b.section) for b in blocks], excluded
+                )
             )
         return items
 
@@ -678,6 +899,8 @@ def _conflict_for(
         page=passage.page,
         locator=passage.locator,
         quote=first.quote,
+        quote_basis=quote_basis_of(passage.file),
+        revision=passage.revision,
     )
     return detected[0].conflict, risk
 
@@ -703,16 +926,19 @@ def _label_conflicts(
     return reported
 
 
-def _unique(found: Sequence[tuple[ExtractedItem, Passage]]) -> list[tuple[ExtractedItem, Passage]]:
-    """First occurrence of each label and text: one fact in several revisions is listed once."""
-    seen: set[tuple[str, str]] = set()
-    kept = []
+def _merge(
+    found: Sequence[tuple[ExtractedItem, Passage]],
+) -> list[tuple[ExtractedItem, Passage, list[tuple[ExtractedItem, Passage]]]]:
+    """One entry per label and text, in first-seen order, with its other occurrences.
+
+    A fact stated again in another place or revision is not dropped: its occurrences stay
+    attached to the entry so that every source remains citable.
+    """
+    groups: dict[tuple[str, str], list[tuple[ExtractedItem, Passage]]] = {}
     for pair in found:
-        key = (_norm(pair[0].label).casefold(), _norm(pair[0].text).casefold())
-        if key not in seen:
-            seen.add(key)
-            kept.append(pair)
-    return kept
+        key = (_norm(pair[0].label), _norm(pair[0].text))
+        groups.setdefault(key, []).append(pair)
+    return [(pairs[0][0], pairs[0][1], pairs[1:]) for pairs in groups.values()]
 
 
 async def build_tender_summary(
@@ -788,7 +1014,13 @@ async def build_tender_summary(
             if not found:
                 continue
             first, passage = found[0]
-            single = _item(first.label or group.label, first.text, passage, first.quote)
+            single = _item(
+                first.label or group.label,
+                first.text,
+                passage,
+                first.quote,
+                others=found[1:],
+            )
             if group.target == "tc_highlights":
                 highlights.append(single)
             else:
@@ -799,11 +1031,13 @@ async def build_tender_summary(
         for conflict, conflict_risk in _label_conflicts(group, found):
             conflicts.append(conflict)
             risks.append(conflict_risk)
-        unique = _unique(found)
-        items = [_item(i.label or group.label, i.text, p, i.quote) for i, p in unique]
+        merged = _merge(found)
+        items = [
+            _item(i.label or group.label, i.text, p, i.quote, others=rest) for i, p, rest in merged
+        ]
         target = highlights if group.target == "tc_highlights" else fields[group.target]
         target.extend(items)
-        for (found_item, _), item in zip(unique, items, strict=True):
+        for (found_item, _, _), item in zip(merged, items, strict=True):
             if found_item.commitment or group.target in ("guarantees", "liquidated_damages"):
                 decisions.append(_decision(item))
     drafts = [d for _, _, d, _ in risk_results if d is not None]
