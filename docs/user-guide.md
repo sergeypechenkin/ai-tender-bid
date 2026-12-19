@@ -21,7 +21,7 @@ Each step shows progress and errors. Preparation and processing show a stage lis
 
 ## 5. Read the outputs
 Download from the package page once the run has succeeded:
-- **Filled templates** (XLSX) and **draft answers** (DOCX forms) keep the Contractor's layout. Provenance is in cell or paragraph comments and in a `Sources & Issues` sheet or appendix. Cells holding Contractor text or formulas are never overwritten; original `VTA`/`VTC` markers are kept. An XLSX grid with blank response cells for which no single field-label column could be recognised (none, or several equally likely) is not filled; it is listed on the `Sources & Issues` sheet and as a job issue so you can complete it by hand.
+- **Filled templates** (XLSX) and **draft answers** (DOCX forms) keep the Contractor's layout. Provenance is in cell or paragraph comments and in a `Sources & Issues` sheet or appendix. Cells holding Contractor text or formulas are never overwritten; original `VTA`/`VTC` markers are kept. An XLSX grid with blank response cells for which no single field-label column could be recognised (none, or several equally likely) is not filled; so is a lone unboxed line directly above a repeated header when the layout cannot say whether it is a grid title or that grid's last field (it is never filled). Both are listed on the `Sources & Issues` sheet and as a job issue so you can complete them by hand.
 - **Tender summary and risk report** (DOCX): key dates, validity, guarantees, liquidated damages, Incoterms, SDRL, `VTA`/`VTC` items, conflicts, `manufacturer_decision` items, risks and draft deviations or clarifications. Anything without a source is shown as "No source cited".
 
 ## 6. Status colours

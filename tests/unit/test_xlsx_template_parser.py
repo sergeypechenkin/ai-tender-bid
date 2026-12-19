@@ -8,9 +8,11 @@ import pytest
 from openpyxl import Workbook
 from openpyxl.styles import Border, Font, Side
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.worksheet import Worksheet
 
 from src.shared.schemas import ExpectedType
 from src.templates.xlsx_parser import (
+    ParsedXlsxTemplate,
     TemplateParseError,
     parse_location,
     parse_xlsx_template,
@@ -333,7 +335,7 @@ def test_grid_without_label_column_is_reported_not_silently_dropped() -> None:
     assert "blank cell" in parsed.warnings[0].message
 
 
-def test_unboxed_last_field_before_a_repeated_header_keeps_its_slots() -> None:
+def test_unboxed_line_before_a_repeated_header_is_reported_not_guessed() -> None:
     wb = Workbook()
     ws = wb.active
     assert ws is not None
@@ -345,9 +347,10 @@ def test_unboxed_last_field_before_a_repeated_header_keeps_its_slots() -> None:
         ws.cell(r, 1, f"Other {r}")
     parsed = parse_xlsx_template(_to_bytes(wb), "tpl-j")
     by_label = {f.label: f.field_id for f in parsed.schema.fields}
-    assert {"Pressure", "Material"} <= set(by_label)
-    assert sorted(parsed.slots[by_label["Material"]].values()) == ["B3", "C3"]
-    assert not parsed.warnings
+    assert {"Pressure", "Other 5", "Other 6"} == set(by_label)
+    assert sorted(parsed.slots[by_label["Pressure"]].values()) == ["B2", "C2"]
+    assert sorted(parsed.slots[by_label["Other 6"]].values()) == ["B6", "C6"]
+    assert [w.location for w in parsed.warnings] == ["Sheet!A3"]
 
 
 def test_numbered_row_oriented_table_keeps_row_keys_and_response_columns() -> None:
@@ -382,6 +385,104 @@ def test_tied_label_columns_are_reported_not_guessed() -> None:
     assert parsed.schema.fields == []
     assert [w.location for w in parsed.warnings] == ["Sheet!A1:D1"]
     assert "equally likely" in parsed.warnings[0].message
+
+
+def _grid(ws: Worksheet, top: int, heads: list[str], labels: list[str]) -> None:
+    for col, head in enumerate(heads, 1):
+        ws.cell(top, col, head)
+    for r, label in enumerate(labels, top + 1):
+        ws.cell(r, 1, label)
+        for col in range(2, len(heads) + 1):
+            ws.cell(r, col).border = BOX
+
+
+def _cells(parsed: ParsedXlsxTemplate, label: str) -> list[str]:
+    ids = [f.field_id for f in parsed.schema.fields if f.label == label]
+    return sorted(cell for fid in ids for cell in parsed.slots[fid].values())
+
+
+def test_repeated_header_with_fewer_items_keeps_each_grids_own_columns() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2", "Item 3"], ["Pressure", "Flow"])
+    _grid(ws, 4, ["Parameter", "Item 1", "Item 2"], ["Weight", "Length"])
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-m")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure", "Flow", "Weight", "Length"]
+    assert _cells(parsed, "Pressure") == ["B2", "C2", "D2"]
+    assert _cells(parsed, "Weight") == ["B5", "C5"]
+    assert _cells(parsed, "Length") == ["B6", "C6"]
+    assert {t.key for t in parsed.schema.line_items} == {
+        "Sheet!A1:D1:Item 1",
+        "Sheet!A1:D1:Item 2",
+        "Item 3",  # only the first grid has it, so it needs no qualification
+        "Sheet!A4:C4:Item 1",
+        "Sheet!A4:C4:Item 2",
+    }
+    all_cells = {c for slots in parsed.slots.values() for c in slots.values()}
+    assert not all_cells & {"A4", "B4", "C4", "D4", "D5", "D6"}
+    assert not parsed.warnings
+
+
+def test_indistinguishable_title_or_last_field_is_reported_not_guessed() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2"], ["Pressure", "Flow"])
+    ws["A4"] = "Mechanical data"  # a title, or an unboxed last field: the layout cannot say
+    _grid(ws, 5, ["Parameter", "Item 1", "Item 2"], ["Weight", "Length"])
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-n")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure", "Flow", "Weight", "Length"]
+    assert _cells(parsed, "Weight") == ["B6", "C6"]
+    cells = {c for slots in parsed.slots.values() for c in slots.values()}
+    assert not cells & {"A4", "B4", "C4"}
+    assert [w.location for w in parsed.warnings] == ["Sheet!A4"]
+    assert "title" in parsed.warnings[0].message
+
+
+def test_title_left_of_the_label_column_is_not_ambiguous() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for top, title in ((1, "Process data"), (5, "Mechanical data")):
+        ws.cell(top, 1, title)
+        for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2"], 1):
+            ws.cell(top + 1, col, head)
+        for r in (top + 2, top + 3):
+            ws.cell(r, 1, "Process")
+            ws.cell(r, 2, f"Field {r}")
+            for col in (3, 4):
+                ws.cell(r, col).border = BOX
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-o")
+    assert len(parsed.schema.fields) == 4
+    assert not parsed.warnings
+
+
+def test_boxed_last_field_before_a_repeated_header_keeps_its_slots() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2"], ["Pressure", "Flow"])
+    ws["A4"] = "Weight"
+    ws["B4"].border = BOX
+    ws["C4"].border = BOX
+    _grid(ws, 5, ["Parameter", "Item 1", "Item 2"], ["Length"])
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-p")
+    assert _cells(parsed, "Weight") == ["B4", "C4"]
+    assert _cells(parsed, "Length") == ["B6", "C6"]
+    assert not parsed.warnings
+
+
+def test_repeated_field_names_keep_their_valid_targets() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    _grid(ws, 1, ["Parameter", "Item 1", "Item 2"], ["Pressure", "Pressure", "Pressure"])
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-q")
+    assert [f.label for f in parsed.schema.fields] == ["Pressure"] * 3
+    assert len({f.field_id for f in parsed.schema.fields}) == 3
+    assert _cells(parsed, "Pressure") == ["B2", "B3", "B4", "C2", "C3", "C4"]
+    assert not parsed.warnings
 
 
 def test_fully_prefilled_grid_is_not_a_warning() -> None:

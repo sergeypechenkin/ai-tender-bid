@@ -38,6 +38,7 @@ import hashlib
 import io
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
 
@@ -327,6 +328,9 @@ def _ref(sheet: str, cells: str) -> str:
 # --- sheet parsing --------------------------------------------------------------------------------
 
 
+_Signature = tuple[tuple[int, str], ...]
+
+
 @dataclass
 class _Table:
     header_row: int
@@ -491,7 +495,7 @@ class _SheetParser:
         beneath = sum(1 for c in cols[1:] if self.fillable(r + 1, c))
         return beneath != 0 and beneath * 2 >= len(cols) - 1
 
-    def _signature(self, r: int) -> tuple[tuple[int, str], ...]:
+    def _signature(self, r: int) -> _Signature:
         return tuple(
             (c, re.sub(r"\d+", "#", (self.text(r, c) or "").lower())) for c in self.labels(r)
         )
@@ -501,28 +505,47 @@ class _SheetParser:
             return None
         c_from, c_to = cols[0], cols[-1]
         header = self._signature(r)
-        rows: list[int] = []
+        table = _Table(r, cols, [])
         rr = r + 1
         while rr <= self.max_row and self.row_has_content(rr, c_from, c_to):
-            if self._closes_grid(rr, rows, header):
+            if self._closes_grid(rr, table, header):
                 break
-            rows.append(rr)
+            table.rows.append(rr)
             rr += 1
-        return _Table(r, cols, rows) if rows else None
+        return table if table.rows else None
 
-    def _closes_grid(self, r: int, rows: list[int], header: tuple[tuple[int, str], ...]) -> bool:
-        if self._is_header_like(r) or self._signature(r) == header:  # next grid's header
-            return True
+    @staticmethod
+    def _same_header(a: _Signature, b: _Signature) -> bool:
+        """Headers that differ only in how many item columns repeat after the shared ones."""
+        n = min(len(a), len(b))
+        if n < 2 or a[:n] != b[:n]:
+            return False
+        longer = a if len(a) > len(b) else b
+        return all(text == longer[n - 1][1] for _, text in longer[n:])
+
+    def _closes_grid(self, r: int, t: _Table, header: _Signature) -> bool:
+        """Whether row ``r`` ends the grid being collected."""
+        if self._is_header_like(r) or self._same_header(self._signature(r), header):
+            return True  # the next grid's header
         cols = self.labels(r)
         if not self._heading(r, cols):
             return False
-        # an unboxed lone label under another label in the same column is a field row that
-        # merely precedes a repeated header, not that grid's title - unless the rows above
-        # have boxed response cells and this one has none
         c = cols[0]
-        if self.emphasised(r, c) or not rows or not self.text(rows[-1], c):
+        if self.emphasised(r, c) or not t.rows:
             return True
-        return any(self.bordered(rows[-1], x) for x in range(1, self.max_col + 1) if x != c)
+        # An unboxed lone line glued to the end of a grid and followed by a header is a title
+        # only when it sits left of the grid's field-label column (a section column). Under the
+        # label column itself it could equally be the last field, so say so instead of guessing.
+        label_col, _ = self._label_col(t)
+        if label_col is None or c >= label_col:
+            self.b.warnings.append(
+                GridWarning(
+                    _ref(self.ws.title, f"{get_column_letter(c)}{r}"),
+                    "A line directly above a repeated header could be a field row or a grid "
+                    "title; it was treated as a title and not filled.",
+                )
+            )
+        return True
 
     def _is_header_like(self, r: int) -> bool:
         cols = self.labels(r)
@@ -537,8 +560,9 @@ class _SheetParser:
     def _label_col(self, t: _Table) -> tuple[int | None, str]:
         """The field-label column of a grid whose items are columns, and why none was found.
 
-        It is the column with the most text and mostly distinct entries. Section-title columns
-        (sparse, or the same text row after row) score low, and when item headers are
+        It is the column most filled with text, then the one with the most distinct entries
+        (density decides eligibility and rank first, so repeated field names stay valid).
+        Sparse section-title columns lose on density, and when item headers are
         identifier-like only the columns left of the first of them can be labels. Equally good
         columns are reported as ambiguous instead of picking one.
         """
@@ -553,19 +577,19 @@ class _SheetParser:
         )
         if first_item:
             cols = t.cols[:first_item]
-        scores: list[tuple[float, int]] = []
+        ranked: list[tuple[Fraction, Fraction, int]] = []
         any_text = False
         for c in cols:
             texts = [x for rr in t.rows if (x := self.text(rr, c)) and not self.is_marker(rr, c)]
             if not texts:
                 continue
             any_text = True
-            score = len(texts) / len(t.rows) * len({x.lower() for x in texts}) / len(texts)
-            if score >= 0.5:
-                scores.append((score, c))
-        if scores:
-            top = max(score for score, _ in scores)
-            best = [c for score, c in scores if score == top]
+            density = Fraction(len(texts), len(t.rows))
+            if density >= Fraction(1, 2):  # eligibility: mostly filled with text
+                ranked.append((density, Fraction(len({x.lower() for x in texts}), len(texts)), c))
+        if ranked:
+            top = max((density, distinct) for density, distinct, _ in ranked)
+            best = [c for density, distinct, c in ranked if (density, distinct) == top]
             if len(best) > 1:
                 return None, "several equally likely field-label columns"
             return best[0], ""
