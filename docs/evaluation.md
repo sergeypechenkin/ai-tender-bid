@@ -44,15 +44,18 @@ response cells and the correct sourced answer for each. Two things are scored se
 - **Parser coverage:** labelled response cells found as slots, and targets that are not labelled
   (title cells, cells beside a title). Required: all found, none extra.
 - **Verified answer correctness:** the real extraction and quote verification over a synthetic
-  source with a scripted model. A value needs a verbatim quote that names its item; a revision
-  conflict stays a conflict; anything without evidence stays `not_specified`. Required: all correct.
+  source with a scripted model. A value needs the labelled value and unit, a verbatim quote that
+  names its item, and the labelled document and page; a revision conflict must list exactly the
+  labelled candidates (value, document, revision, page, quote); anything without evidence stays
+  `not_specified`. Required: all correct. False targets include scalar field cells as well as
+  per-item slots.
 
 It also reports two demonstrated limitations of the shared extraction, which this check does not
 fix: the source may name an item by a tag the form cannot express (`PSV-301` against `Item 3`), and
 the value stays unresolved rather than guessed; and every per-line-item field is requested for the
 items of every grid, so with two grids half of the requested pairs have no slot (30 requested, 15
 slots here) and their answers are reported as unplaced. A grid with blank response cells for which
-no field-label column can be inferred is reported (job issue `template_grid_without_slots` and a
+no field-label column can be inferred (none, or several equally likely) is reported (job issue `template_grid_without_slots` and a
 row on the `Sources & Issues` sheet) instead of being skipped silently.
 
 ### Safety checks

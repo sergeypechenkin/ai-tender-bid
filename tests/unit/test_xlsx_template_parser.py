@@ -333,6 +333,57 @@ def test_grid_without_label_column_is_reported_not_silently_dropped() -> None:
     assert "blank cell" in parsed.warnings[0].message
 
 
+def test_unboxed_last_field_before_a_repeated_header_keeps_its_slots() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for r in (1, 4):
+        for col, head in enumerate(["Parameter", "Item 1", "Item 2"], 1):
+            ws.cell(r, col, head)
+    ws["A2"], ws["A3"] = "Pressure", "Material"  # no borders anywhere in the grid
+    for r in (5, 6):
+        ws.cell(r, 1, f"Other {r}")
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-j")
+    by_label = {f.label: f.field_id for f in parsed.schema.fields}
+    assert {"Pressure", "Material"} <= set(by_label)
+    assert sorted(parsed.slots[by_label["Material"]].values()) == ["B3", "C3"]
+    assert not parsed.warnings
+
+
+def test_numbered_row_oriented_table_keeps_row_keys_and_response_columns() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Item", "Description", "Qty", "Price"], 1):
+        ws.cell(1, col, head).font = BOLD
+    for r, text in ((2, "Alpha part"), (3, "Beta part"), (4, "Gamma part")):
+        ws.cell(r, 1, r - 1)
+        ws.cell(r, 2, text)
+        for col in (3, 4):
+            ws.cell(r, col).border = BOX
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-k")
+    assert [f.label for f in parsed.schema.fields] == ["Qty", "Price"]
+    assert [i.key for i in parsed.schema.line_items] == ["1", "2", "3"]
+    assert not parsed.warnings
+
+
+def test_tied_label_columns_are_reported_not_guessed() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    for r, (section, label) in enumerate([("Process", "Pressure"), ("Mechanical", "Weight")], 2):
+        ws.cell(r, 1, section)
+        ws.cell(r, 2, label)
+        for col in (3, 4):
+            ws.cell(r, col).border = BOX
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-l")
+    assert parsed.schema.fields == []
+    assert [w.location for w in parsed.warnings] == ["Sheet!A1:D1"]
+    assert "equally likely" in parsed.warnings[0].message
+
+
 def test_fully_prefilled_grid_is_not_a_warning() -> None:
     wb = Workbook()
     ws = wb.active

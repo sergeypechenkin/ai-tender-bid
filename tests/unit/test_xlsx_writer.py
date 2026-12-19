@@ -364,7 +364,9 @@ def test_grid_without_slots_is_listed_on_the_sources_sheet() -> None:
     assert parsed.warnings
     sheet = load_workbook(io.BytesIO(write_xlsx(template, parsed, []).content))[SOURCES_SHEET]
     rows = [r for r in sheet.iter_rows(values_only=True) if r and r[1] == "(response grid)"]
-    assert [r[0] for r in rows] == ["Sheet!A1:C1"] and "no fillable slot" in rows[0][-1]
+    message = rows[0][-1]
+    assert [r[0] for r in rows] == ["Sheet!A1:C1"]
+    assert isinstance(message, str) and "no fillable slot" in message
 
 
 def test_stale_schema_for_a_different_workbook_is_rejected() -> None:

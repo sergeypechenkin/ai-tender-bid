@@ -24,11 +24,13 @@ import asyncio
 import hashlib
 from dataclasses import dataclass, field
 
+from openpyxl.utils import get_column_letter
+
 from src.extraction.fields import FieldKey, extract_fields, schema_keys, xlsx_markers
 from src.ingestion.extract import Block
 from src.ingestion.index import chunk_blocks, to_document
 from src.shared.schemas import FieldValue, PackageFile, Status
-from src.templates.xlsx_parser import ParsedXlsxTemplate, parse_xlsx_template
+from src.templates.xlsx_parser import ParsedXlsxTemplate, parse_location, parse_xlsx_template
 from tests.extraction_harness import DIMS, PACKAGE_ID, SETTINGS, OverlapIndex, ZeroEmbedder
 from tests.unit.test_extraction_fields import Answer, ScriptedModel
 from tests.unit.test_xlsx_template_parser import repeated_grids_workbook
@@ -48,24 +50,42 @@ REV_B = ["For Item 2, Material is A351 CF8M."]
 
 
 @dataclass(frozen=True)
+class Evidence:
+    """One labelled value with the source that must back it."""
+
+    value: str
+    unit: str | None
+    document: str
+    page: int
+    quote: str
+    revision: str | None = None
+
+
+@dataclass(frozen=True)
 class Label:
     """A hand-written label for one response cell."""
 
     cell: str
     status: str  # "extracted" | "conflict" | "unattributable"
-    value: str | None = None
-    unit: str | None = None
-    quote: str | None = None
-    candidates: int = 0
+    evidence: tuple[Evidence, ...] = ()
 
+
+DOC_A, DOC_B = "datasheet_rev_A.pdf", "datasheet_rev_B.pdf"
 
 LABELS = [
-    Label("C3", "extracted", "10", "barg", REV_A[0]),
-    Label("D4", "extracted", "150", "C", REV_A[1]),
-    Label("C7", "extracted", "4", "inch", REV_A[2]),
-    Label("D8", "conflict", candidates=2),
+    Label("C3", "extracted", (Evidence("10", "barg", DOC_A, 1, REV_A[0]),)),
+    Label("D4", "extracted", (Evidence("150", "C", DOC_A, 2, REV_A[1]),)),
+    Label("C7", "extracted", (Evidence("4", "inch", DOC_A, 3, REV_A[2]),)),
+    Label(
+        "D8",
+        "conflict",
+        (
+            Evidence("A216 WCB", None, DOC_A, 4, REV_A[3], "A"),
+            Evidence("A351 CF8M", None, DOC_B, 1, REV_B[0], "B"),
+        ),
+    ),
     # correct value, but the source names the item by a tag the form cannot express
-    Label("E7", "unattributable", "6", "inch", REV_A[4]),
+    Label("E7", "unattributable", (Evidence("6", "inch", DOC_A, 5, REV_A[4]),)),
 ]
 
 
@@ -131,12 +151,10 @@ def _answers(parsed: ParsedXlsxTemplate) -> dict[FieldKey, list[Answer]]:
             continue  # a missing slot is a coverage miss, reported by the benchmark
         key = by_cell[label.cell]
         if label.status == "conflict":
-            answers[key] = [
-                ("extracted", "A216 WCB", None, REV_A[3]),
-                ("extracted", "A351 CF8M", None, REV_B[0]),
-            ]
+            answers[key] = [("extracted", e.value, e.unit, e.quote) for e in label.evidence]
         else:
-            answers[key] = [("extracted", label.value, label.unit, label.quote or "")]
+            e = label.evidence[0]
+            answers[key] = [("extracted", e.value, e.unit, e.quote)]
     return answers
 
 
@@ -148,6 +166,19 @@ def _cells(parsed: ParsedXlsxTemplate) -> dict[FieldKey, str]:
     }
 
 
+def targets(parsed: ParsedXlsxTemplate) -> set[str]:
+    """Every cell the parser offers for filling: per-item slots and scalar field cells."""
+    found = set(_cells(parsed).values())
+    for field_def in parsed.schema.fields:
+        if field_def.per_line_item:
+            continue
+        _, c1, r1, c2, r2 = parse_location(field_def.location)
+        found |= {
+            f"{get_column_letter(c)}{r}" for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)
+        }
+    return found
+
+
 def _check(label: Label | None, value: FieldValue | None) -> bool:
     if label is None:
         return value is not None and value.status is Status.NOT_SPECIFIED
@@ -156,13 +187,27 @@ def _check(label: Label | None, value: FieldValue | None) -> bool:
     if label.status == "unattributable":
         return value.status is not Status.EXTRACTED
     if label.status == "conflict":
-        return value.status is Status.CONFLICT and len(value.candidates) == label.candidates
+        expected = {
+            (e.value, e.unit, e.document, e.page, e.revision, e.quote) for e in label.evidence
+        }
+        actual = {
+            (c.value, c.unit, c.source_document, c.page, c.revision, c.quote)
+            for c in value.candidates
+        }
+        return (
+            value.status is Status.CONFLICT
+            and actual == expected
+            and len(value.candidates) == len(expected)
+        )
+    e = label.evidence[0]
     return (
         value.status is Status.EXTRACTED
-        and value.value == label.value
-        and value.quote == label.quote
+        and value.value == e.value
+        and value.unit == e.unit
+        and value.quote == e.quote
         and value.quote_verified is True
-        and value.source_document is not None
+        and value.source_document == e.document
+        and value.page == e.page
     )
 
 
@@ -187,7 +232,7 @@ async def run_grid_benchmark() -> GridBenchmark:
 
     result = GridBenchmark(expected=len(EXPECTED_CELLS))
     result.found = len(EXPECTED_CELLS & set(by_cell))
-    result.false_targets = sorted(set(by_cell) - EXPECTED_CELLS)
+    result.false_targets = sorted(targets(parsed) - EXPECTED_CELLS)
     for cell in sorted(EXPECTED_CELLS & set(by_cell)):
         label, value = labels.get(cell), values.get(by_cell[cell])
         ok = _check(label, value)

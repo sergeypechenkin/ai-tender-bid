@@ -504,15 +504,25 @@ class _SheetParser:
         rows: list[int] = []
         rr = r + 1
         while rr <= self.max_row and self.row_has_content(rr, c_from, c_to):
-            if (
-                self._heading(rr, self.labels(rr))
-                or self._is_header_like(rr)
-                or self._signature(rr) == header  # a repeated header opens the next grid
-            ):
+            if self._closes_grid(rr, rows, header):
                 break
             rows.append(rr)
             rr += 1
         return _Table(r, cols, rows) if rows else None
+
+    def _closes_grid(self, r: int, rows: list[int], header: tuple[tuple[int, str], ...]) -> bool:
+        if self._is_header_like(r) or self._signature(r) == header:  # next grid's header
+            return True
+        cols = self.labels(r)
+        if not self._heading(r, cols):
+            return False
+        # an unboxed lone label under another label in the same column is a field row that
+        # merely precedes a repeated header, not that grid's title - unless the rows above
+        # have boxed response cells and this one has none
+        c = cols[0]
+        if self.emphasised(r, c) or not rows or not self.text(rows[-1], c):
+            return True
+        return any(self.bordered(rows[-1], x) for x in range(1, self.max_col + 1) if x != c)
 
     def _is_header_like(self, r: int) -> bool:
         cols = self.labels(r)
@@ -524,12 +534,13 @@ class _SheetParser:
         title = "Line items" if self.implicit_count == 1 else f"Line items {self.implicit_count}"
         self.section = self.b.add_section(self.ws.title, title)
 
-    def _label_col(self, t: _Table) -> int | None:
-        """The field-label column, inferred from the rows below the header.
+    def _label_col(self, t: _Table) -> tuple[int | None, str]:
+        """The field-label column of a grid whose items are columns, and why none was found.
 
         It is the column with the most text and mostly distinct entries. Section-title columns
         (sparse, or the same text row after row) score low, and when item headers are
-        identifier-like only the columns left of the first of them can be labels.
+        identifier-like only the columns left of the first of them can be labels. Equally good
+        columns are reported as ambiguous instead of picking one.
         """
         cols = t.cols[:-1]
         first_item = next(
@@ -542,7 +553,7 @@ class _SheetParser:
         )
         if first_item:
             cols = t.cols[:first_item]
-        best: tuple[float, int] | None = None
+        scores: list[tuple[float, int]] = []
         any_text = False
         for c in cols:
             texts = [x for rr in t.rows if (x := self.text(rr, c)) and not self.is_marker(rr, c)]
@@ -550,12 +561,16 @@ class _SheetParser:
                 continue
             any_text = True
             score = len(texts) / len(t.rows) * len({x.lower() for x in texts}) / len(texts)
-            if score >= 0.5 and (best is None or score > best[0]):
-                best = (score, c)
-        if best:
-            return best[1]
+            if score >= 0.5:
+                scores.append((score, c))
+        if scores:
+            top = max(score for score, _ in scores)
+            best = [c for score, c in scores if score == top]
+            if len(best) > 1:
+                return None, "several equally likely field-label columns"
+            return best[0], ""
         # blank rows under a header are numbered slots, labelled by the first column
-        return None if any_text else t.cols[0]
+        return (None, "no usable field-label column") if any_text else (t.cols[0], "")
 
     def _emit_table(self, t: _Table) -> None:
         prev_is_heading = t.header_row > 1 and self._heading(
@@ -563,15 +578,10 @@ class _SheetParser:
         )
         if not prev_is_heading:
             self._implicit_section()
-        lc = self._label_col(t)
-        if lc is None:
-            self._warn_without_slots(t)
-            return
-        response = [c for c in t.cols if c > lc]
-        first_col = [self.text(rr, lc) for rr in t.rows]
-        header_ids = sum(_is_identifier(self.text(t.header_row, c) or "") for c in response)
+        first_col = [self.text(rr, t.cols[0]) for rr in t.rows]
+        header_ids = sum(_is_identifier(self.text(t.header_row, c) or "") for c in t.cols[1:])
         left_ids = sum(_is_identifier(x or "") for x in first_col)
-        top_score = header_ids / max(len(response), 1)
+        top_score = header_ids / max(len(t.cols) - 1, 1)
         left_score = left_ids / max(len(t.rows), 1)
         if top_score != left_score:
             items_are_columns = top_score > left_score
@@ -579,13 +589,17 @@ class _SheetParser:
             items_are_columns = any(first_col)
         before = len(self.b.fields)
         if items_are_columns:
-            self._columns_as_items(t, lc, response)
+            lc, why = self._label_col(t)
+            if lc is None:
+                self._warn_without_slots(t, why)
+                return
+            self._columns_as_items(t, lc, [c for c in t.cols if c > lc])
         else:
-            self._rows_as_items(t, lc, response)
+            self._rows_as_items(t, t.cols[0], t.cols[1:])
         if len(self.b.fields) == before:
-            self._warn_without_slots(t)
+            self._warn_without_slots(t, "no usable field-label column")
 
-    def _warn_without_slots(self, t: _Table) -> None:
+    def _warn_without_slots(self, t: _Table, why: str) -> None:
         """Blank response cells but no slot: report it. A fully prefilled grid is legitimate."""
         blanks = sum(self.fillable(rr, c) for rr in t.rows for c in t.cols[1:])
         if blanks:
@@ -593,7 +607,7 @@ class _SheetParser:
                 GridWarning(
                     self._table_id(t),
                     f"Response grid has {blanks} blank cell(s) but no fillable slot was "
-                    "detected (no usable field-label column); it was not filled.",
+                    f"detected ({why}); it was not filled.",
                 )
             )
 
