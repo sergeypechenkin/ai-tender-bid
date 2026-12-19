@@ -234,9 +234,73 @@ def test_merged_cells_stay_one_field_and_duplicate_labels_are_not_guessed() -> N
 
     result = parse_docx_form(_build(build), "t")
     locs = {f.label: f.location for f in result.schema.fields}
-    assert locs == {"Team: Role": "table2/row2/col1", "Team: Name": "table2/row2/col2:3"}
-    assert [s.location for s in result.skipped] == ["table1/row2/col1:3"]
+    assert locs == {"Team: Role": "table2/row2/col1"}
+    assert [s.location for s in result.skipped] == ["table1/row2/col1:3", "table2/row2/col2:3"]
     assert "not distinct" in result.skipped[0].reason
+    assert "different labels" in result.skipped[1].reason
+
+
+def test_merged_span_with_one_effective_label_stays_a_field_and_conflict_spares_neighbours() -> (
+    None
+):
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Team")
+        t = doc.add_table(rows=2, cols=4)
+        for i, h in enumerate(("Role", "Name", "Name", "Phone")):
+            t.cell(0, i).text = h
+        t.cell(1, 1).merge(t.cell(1, 2))
+        doc.add_paragraph("Contacts")
+        u = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Role", "Name", "Phone", "Email")):
+            u.cell(0, i).text = h
+        u.cell(1, 0).text = "Manager"
+        u.cell(1, 1).merge(u.cell(1, 2))
+        u.cell(2, 0).text = "Lead"
+        u.cell(2, 1).merge(u.cell(2, 2))
+
+    result = parse_docx_form(_build(build), "t")
+    locs = {f.label: f.location for f in result.schema.fields}
+    assert locs == {
+        "Team: Role": "table1/row2/col1",
+        "Team: Name": "table1/row2/col2:3",
+        "Team: Phone": "table1/row2/col4",
+        "Manager - Email": "table2/row2/col4",
+        "Lead - Email": "table2/row3/col4",
+    }
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table2/row2/col2:3", "Manager"),
+        ("table2/row3/col2:3", "Lead"),
+    ]
+    assert all("different labels" in s.reason for s in result.skipped)
+
+
+def test_header_is_recognised_from_a_later_blank_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Registered office")
+        t = doc.add_table(rows=3, cols=3)
+        for i, h in enumerate(("Company", "Address", "Contact")):
+            t.cell(0, i).text = h
+        for i, v in enumerate(("Acme", "1 Main Street", "Jo")):
+            t.cell(1, i).text = v
+        doc.add_paragraph("Ambiguous")
+        u = doc.add_table(rows=3, cols=3)
+        for r, row in enumerate((("Topic", "Answer", "Answer"), ("a", "b", "c"))):
+            for i, v in enumerate(row):
+                u.cell(r, i).text = v
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Registered office row 2: Company", "table1/row3/col1"),
+        ("Registered office row 2: Address", "table1/row3/col2"),
+        ("Registered office row 2: Contact", "table1/row3/col3"),
+    ]
+    # the prefilled row is reported untouched; the second table repeats a label, so its first
+    # row is not trusted as a heading and nothing in it becomes a target
+    assert [s.location for s in result.skipped] == [
+        "table1/row2/col1:3",
+        "table2/row1/col1:3",
+        "table2/row2/col1:3",
+    ]
 
 
 def _header_table(doc: DocxDocument, title: str, headers: tuple[str, ...], rows: int) -> None:

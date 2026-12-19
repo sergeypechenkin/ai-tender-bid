@@ -74,6 +74,10 @@ _AMBIGUOUS_REASON = (
 _UNLABELLED_REASON = (
     "column labels are not distinct, so no value can be mapped to a single cell; no target guessed"
 )
+_MERGED_REASON = (
+    "merged cell spans columns with different labels, so it cannot be mapped to one response; "
+    "no target guessed"
+)
 
 
 def _is_marker(text: str) -> bool:
@@ -180,6 +184,13 @@ def _spans(cells: list[_Cell], start: int) -> list[Span]:
         else:
             spans.append((i, i))
     return spans
+
+
+def _conflicting(header: list[str] | None, span: Span) -> bool:
+    """A merged span under several different column labels has no single effective label."""
+    if not header:
+        return False
+    return len({h.casefold() for h in header[span[0] : span[1] + 1]}) > 1
 
 
 def _span_location(t_no: int, row: int, span: Span) -> str:
@@ -326,11 +337,16 @@ class _Parser:
 
     @staticmethod
     def _looks_like_header(table: Table, first: list[str]) -> bool:
-        """Header = filled first row followed by a row whose value cells are not all filled."""
-        if len(table.rows) < 2:
-            return False
-        nxt = [_text(c) for c in _row_cells(table, 1)]
-        return not all(nxt[1:]) or not any(nxt)
+        """Header = filled first row followed by a row whose value cells are not all filled.
+
+        Fully prefilled rows may sit between the header and the first blank one, but then the
+        labels must be distinct; otherwise the first row could just as well be data.
+        """
+        for r in range(1, len(table.rows)):
+            nxt = [_text(c) for c in _row_cells(table, r)]
+            if not all(nxt[1:]) or not any(nxt):
+                return r == 1 or len({h.casefold() for h in first}) == len(first)
+        return False
 
     def _questionnaire(
         self,
@@ -427,6 +443,11 @@ class _Parser:
             self._marker(fd.field_id, loc, cells)
             return
         spans = _spans(cells, 0)
+        for span in spans:
+            if _conflicting(header, span) and self._writable(cells[span[0]]):
+                loc = _span_location(t_no, r + 1, span)
+                self.skipped.append(SkippedRow(loc, row_label, _MERGED_REASON))
+        spans = [s for s in spans if not _conflicting(header, s)]
         labels = [header[s[0]].casefold() for s in spans]
         if len(set(labels)) != len(labels):
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
@@ -487,13 +508,21 @@ class _Parser:
         if not label:
             return
         spans = _spans(cells, 1)
+        # the column label names the response whenever the row has several answer columns
+        named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
+        for span in spans:
+            if _conflicting(header, span) and self._writable(cells[span[0]]):
+                loc = _span_location(t_no, r + 1, span)
+                self.skipped.append(SkippedRow(loc, label, _MERGED_REASON))
+        had_conflict = any(_conflicting(header, s) and self._writable(cells[s[0]]) for s in spans)
+        spans = [s for s in spans if not (_conflicting(header, s) and self._writable(cells[s[0]]))]
+        if had_conflict and not spans:
+            return
         targets = self._value_targets(texts, header, spans)
         if isinstance(targets, str):
             loc = f"table{t_no}/row{r + 1}/col1:{len(texts)}"
             self.skipped.append(SkippedRow(loc, label, targets))
             return
-        # the column label names the response whenever the row has several answer columns
-        named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
         for k, span in enumerate(targets):
             name = f"{label} - {header[span[0]]}" if header and named else label
             fd = self._cell_field(t_no, r, span, name, header, cells, section_id)

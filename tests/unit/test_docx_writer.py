@@ -466,7 +466,7 @@ def test_multi_cell_choice_and_merged_response_stay_single_responses() -> None:
     doc = Document()
     doc.add_paragraph("Team")
     t = doc.add_table(rows=2, cols=3)
-    for i, h in enumerate(("Role", "Name", "Phone")):
+    for i, h in enumerate(("Role", "Name", "Name")):
         t.cell(0, i).text = h
     t.cell(1, 1).merge(t.cell(1, 2))
     buf = io.BytesIO()
