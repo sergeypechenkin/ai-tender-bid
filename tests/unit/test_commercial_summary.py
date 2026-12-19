@@ -829,6 +829,29 @@ def test_markers_in_a_docx_table_cite_the_row_and_column_and_the_heading() -> No
     assert items[0].quote == "| Set pressure | VTA | see data sheet |"
 
 
+def test_markers_in_different_cells_of_one_row_are_cited_per_column() -> None:
+    file = pf("rfq.docx", "m4")
+    table = (
+        "| Item | Pressure | Material |\n| --- | --- | --- |\n"
+        "| Valve 1 | VTA | VTC - confirm grade |"
+    )
+    items = find_markers(file, [(table, None, "table 2", "Data")])
+    assert [(i.label, i.quote) for i in items] == [("VTA", "VTA"), ("VTC", "VTC - confirm grade")]
+    assert [i.locator for i in items] == [
+        'table 2, row 1 ("Valve 1"), column "Pressure"; under "Data"',
+        'table 2, row 1 ("Valve 1"), column "Material"; under "Data"',
+    ]
+
+
+def test_a_cut_excerpt_stays_plain_source_text_and_is_noted_in_the_locator() -> None:
+    file = pf("rfq.docx", "m5")
+    line = "A" * 400 + " VTA " + "B" * 400
+    [item] = find_markers(file, [(line, None, "paragraph 1")])
+    assert "…" not in (item.quote or "")
+    assert item.quote is not None and item.quote in line and "VTA" in item.quote
+    assert item.locator == "paragraph 1; excerpt of a longer line"
+
+
 def test_layout_read_markers_are_labelled_layout_normalized_and_locate_only_what_is_shown() -> None:
     file = pf("rfq_rev_b.pdf", "m3", revision="B")
     # Two columns flattened into one reading: the second column's line follows the first's.

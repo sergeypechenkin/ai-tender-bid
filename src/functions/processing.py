@@ -398,16 +398,16 @@ def _excluded_notes(issues: Sequence[PreparationIssue]) -> list[str]:
     entries: list[str | tuple[str, list[str]]] = []  # a plain note, or a head with its locations
     heads: dict[str, list[str]] = {}
     for issue in issues:
-        marker = f" ({issue.path}) " if issue.code == "passage_excluded" and issue.path else None
-        if marker is None or marker not in issue.message:
+        path = issue.path
+        if issue.code != "passage_excluded" or not path or f" ({path}) " not in issue.message:
             entries.append(issue.message)
             continue
-        head = issue.message.split(marker, 1)[0]
+        head = issue.message.split(f" ({path}) ", 1)[0]
         if head not in heads:
             heads[head] = []
             entries.append((head, heads[head]))
-        if issue.path not in heads[head]:
-            heads[head].append(issue.path)
+        if path not in heads[head]:
+            heads[head].append(path)
     result: list[str] = []
     for entry in entries:
         if isinstance(entry, str):

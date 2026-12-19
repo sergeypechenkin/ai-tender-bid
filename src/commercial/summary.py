@@ -451,24 +451,29 @@ def _cells(line: str) -> list[str]:
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
-def _excerpt(line: str, marker: str) -> str:
-    """The marker line with whitespace collapsed; a long line is cut around the marker."""
+def _excerpt(line: str, marker: str) -> tuple[str, bool]:
+    """The marker line with whitespace collapsed; a long line is cut around the marker.
+
+    The quote is plain source text; the flag says it was cut, so the caller can note it
+    outside the quote.
+    """
     text = _norm(line)
     if len(text) <= MAX_MARKER_TEXT_CHARS:
-        return text
+        return text, False
     at = text.find(marker)
     start = max(0, min(at - MAX_MARKER_TEXT_CHARS // 2, len(text) - MAX_MARKER_TEXT_CHARS))
-    cut = text[start : start + MAX_MARKER_TEXT_CHARS].strip()
-    return ("…" if start else "") + cut + ("…" if start + MAX_MARKER_TEXT_CHARS < len(text) else "")
+    return text[start : start + MAX_MARKER_TEXT_CHARS].strip(), True
 
 
 def _marker_lines(
     text: str, locator: str | None, section: str | None, *, paginated: bool
 ) -> list[tuple[str, str | None]]:
-    """Lines holding a marker with the most specific location the text itself supports.
+    """Source fragments holding a marker with the most specific location the text supports.
 
-    The location is built only from what is present: the block's own locator, the enclosing
-    Markdown heading, and for a table row its number, first cell and column header.
+    A fragment is a line, or for a table row each marker cell on its own (the whole row when
+    only one cell holds a marker). The location is built only from what is present: the
+    block's own locator, the enclosing Markdown heading, and for a table row its number,
+    first cell and the column header of that cell.
     """
     found: list[tuple[str, str | None]] = []
     heading: str | None = section if section and section not in (locator or "") else None
@@ -489,22 +494,21 @@ def _marker_lines(
             in_table = False
         if not _MARKER.search(line):
             continue
-        parts: list[str] = []
-        if in_table:
-            cells = _cells(line)
-            base = f"table {table_no}" if paginated or not locator else locator
-            first = cells[0] if cells and not _MARKER.search(cells[0]) else ""
-            column = next((i for i, c in enumerate(cells) if _MARKER.search(c)), None)
-            named = header[column] if column is not None and column < len(header) else ""
+        tail = [f'under "{_short(heading)}"'] if heading and not title else []
+        if not in_table:
+            found.append((line, "; ".join(([locator] if locator else []) + tail) or None))
+            continue
+        cells = _cells(line)
+        base = f"table {table_no}" if paginated or not locator else locator
+        first = cells[0] if cells and not _MARKER.search(cells[0]) else ""
+        hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
+        for column in hits:
+            named = header[column] if column < len(header) else ""
             detail = f"{base}, " + (f"row {row_no}" if row_no else "header row")
             detail += f' ("{_short(first)}")' if first and row_no else ""
             detail += f', column "{_short(named)}"' if named and row_no else ""
-            parts.append(detail)
-        elif locator:
-            parts.append(locator)
-        if heading and not title:
-            parts.append(f'under "{_short(heading)}"')
-        found.append((line, "; ".join(parts) or None))
+            fragment = line if len(hits) == 1 else cells[column]
+            found.append((fragment, "; ".join([detail, *tail])))
     return found
 
 
@@ -515,10 +519,12 @@ def find_markers(
 ) -> list[SummaryItem]:
     """``VTA`` / ``VTC`` markers in (text, page, locator[, section]) blocks.
 
-    The quote is the marker line itself, never a paraphrase. The location is the page or block
-    locator plus, where the text shows it, the enclosing heading and the table row and column.
-    An identical line repeated at the same location is listed once with its count in the
-    locator. A line that is part of an excluded passage (``excluded_texts``) is skipped.
+    The quote is the marker line itself (or, when several cells of a table row hold markers,
+    each marker cell on its own with its own column), never a paraphrase. The location is the
+    page or block locator plus, where the text shows it, the enclosing heading and the table
+    row and column. A cut excerpt is noted in the locator, not in the quote. An identical
+    quote at the same location is listed once with its count in the locator. A line that is
+    part of an excluded passage (``excluded_texts``) is skipped.
     """
     skipped = [_norm(t) for t in excluded_texts]
     basis = quote_basis_of(file)
@@ -534,8 +540,10 @@ def find_markers(
             if any(_norm(line) in t for t in skipped):
                 continue
             markers = sorted(set(_MARKER.findall(line)))
-            quote = _excerpt(line, markers[0])
+            quote, cut = _excerpt(line, markers[0])
             position = where if where is not None else locator
+            if cut:
+                position = "; ".join(p for p in (position, "excerpt of a longer line") if p)
             key = (page, position, quote)
             if key in seen:
                 repeats[seen[key]] += 1
