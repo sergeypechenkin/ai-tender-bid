@@ -1336,6 +1336,30 @@ def _file(file_id: str, name: str, role: FileRole = FileRole.TEMPLATE_TO_FILL) -
     return PackageFile(id=file_id, name=name, sha256="0" * 64, mime_type="x", role=role)
 
 
+def test_grid_without_slots_becomes_a_content_free_job_issue() -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Border, Side
+
+    from src.functions.processing import _grid_issues, parse_template
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    ws["A2"] = "Secret-looking lone title"
+    for r in (2, 3, 4):
+        ws.cell(r, 2).border = Border(*(Side(style="thin"),) * 4)
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    file = _file("t1", "forms/Quote.xlsx")
+    issues = _grid_issues(file, parse_template(file, buffer.getvalue()))
+    assert [(i.code, i.path, i.file_id) for i in issues] == [
+        ("template_grid_without_slots", "Sheet!A1:C1", "t1")
+    ]
+    assert "Quote" in issues[0].message and "Secret" not in issues[0].message
+
+
 def test_output_names_are_safe_unique_and_stable() -> None:
     files = [
         _file("b", "forms/Quote.xlsx"),

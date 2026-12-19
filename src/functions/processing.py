@@ -436,6 +436,21 @@ def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[Pre
     ]
 
 
+def _grid_issues(file: PackageFile, template: LoadedTemplate) -> list[PreparationIssue]:
+    """XLSX grids with blank response cells but no detected slot: where they are, not what."""
+    if template.xlsx is None:
+        return []
+    return [
+        PreparationIssue(
+            code="template_grid_without_slots",
+            message=f"'{_safe_stem(file.name)}' ({w.location}): {w.message}",
+            path=w.location,
+            file_id=file.id,
+        )
+        for w in template.xlsx.warnings
+    ]
+
+
 def _merge_issues(groups: Iterable[Sequence[PreparationIssue]]) -> list[PreparationIssue]:
     merged: list[PreparationIssue] = []
     for issues in groups:
@@ -935,7 +950,10 @@ async def answer_template(
             values=result.values,
             usage=_labelled(result.token_usage, "form_answering"),
             seconds=time.monotonic() - started,
-            issues=_excluded_issues("form_answering", result.excluded),
+            issues=[
+                *_excluded_issues("form_answering", result.excluded),
+                *_grid_issues(_template_file(package, file_id), template),
+            ],
             notes=[
                 f"{_safe_stem(_template_file(package, file_id).name)}: {i.message}"
                 for i in result.issues
