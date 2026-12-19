@@ -393,21 +393,30 @@ def _issue_note(issue: SummaryIssue) -> str:
 def _excluded_notes(issues: Sequence[PreparationIssue]) -> list[str]:
     """Report notes for the issues; excluded passages of one document and step become one note.
 
-    The note keeps the number of rejected passages and their (content-free) locations.
+    The note keeps the number of rejected passages and their (content-free) locations. The
+    document is told apart by its file id, not by the message head, which only holds a
+    sanitised name; an issue without a file id is never merged.
     """
     entries: list[str | tuple[str, list[str]]] = []  # a plain note, or a head with its locations
-    heads: dict[str, list[str]] = {}
+    heads: dict[tuple[str, str], list[str]] = {}
     for issue in issues:
-        path = issue.path
-        if issue.code != "passage_excluded" or not path or f" ({path}) " not in issue.message:
+        path, file_id = issue.path, issue.file_id
+        marker = f" ({path}) "
+        if (
+            issue.code != "passage_excluded"
+            or not path
+            or not file_id
+            or marker not in issue.message
+        ):
             entries.append(issue.message)
             continue
-        head = issue.message.split(f" ({path}) ", 1)[0]
-        if head not in heads:
-            heads[head] = []
-            entries.append((head, heads[head]))
-        if path not in heads[head]:
-            heads[head].append(path)
+        head = issue.message.split(marker, 1)[0]
+        key = (file_id, head)
+        if key not in heads:
+            heads[key] = []
+            entries.append((head, heads[key]))
+        if path not in heads[key]:
+            heads[key].append(path)
     result: list[str] = []
     for entry in entries:
         if isinstance(entry, str):

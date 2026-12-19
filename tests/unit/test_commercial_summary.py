@@ -822,8 +822,16 @@ def test_markers_in_a_docx_table_cite_the_row_and_column_and_the_heading() -> No
         ],
     )
     assert [(i.label, i.locator) for i in items] == [
-        ("VTA", 'table 1, row 2 ("Set pressure"), column "Requirement"; under "4 Technical data"'),
-        ("VTC", 'table 1, row 3 ("Orifice"), column "Remark"; under "4 Technical data"'),
+        (
+            "VTA",
+            'table 1, data row 2 below the header ("Set pressure"), '
+            'column "Requirement"; under "4 Technical data"',
+        ),
+        (
+            "VTC",
+            'table 1, data row 3 below the header ("Orifice"), '
+            'column "Remark"; under "4 Technical data"',
+        ),
     ]
     assert [i.quote_basis for i in items] == ["verbatim", "verbatim"]
     assert items[0].quote == "| Set pressure | VTA | see data sheet |"
@@ -838,18 +846,66 @@ def test_markers_in_different_cells_of_one_row_are_cited_per_column() -> None:
     items = find_markers(file, [(table, None, "table 2", "Data")])
     assert [(i.label, i.quote) for i in items] == [("VTA", "VTA"), ("VTC", "VTC - confirm grade")]
     assert [i.locator for i in items] == [
-        'table 2, row 1 ("Valve 1"), column "Pressure"; under "Data"',
-        'table 2, row 1 ("Valve 1"), column "Material"; under "Data"',
+        'table 2, data row 1 below the header ("Valve 1"), column "Pressure"; under "Data"',
+        'table 2, data row 1 below the header ("Valve 1"), column "Material"; under "Data"',
     ]
 
 
-def test_a_cut_excerpt_stays_plain_source_text_and_is_noted_in_the_locator() -> None:
+def test_an_escaped_pipe_is_cell_text_not_a_column_separator() -> None:
+    file = pf("rfq.docx", "m6")
+    table = "| Item | Requirement | Remark |\n| --- | --- | --- |\n| Pipe \\| fitting | VTA | |"
+    [item] = find_markers(file, [(table, None, "table 1")])
+    assert item.locator == (
+        'table 1, data row 1 below the header ("Pipe | fitting"), column "Requirement"'
+    )
+
+
+def test_markers_in_a_layout_html_table_cite_the_row_and_column() -> None:
+    file = pf("rfq.pdf", "m7")
+    page = (
+        "Scope\n<table><tr><th>Item</th><th>Requirement</th><th>Remark</th></tr>"
+        "<tr><td>Set pressure</td><td>VTA</td><td>see data sheet</td></tr>\n"
+        "<tr><td>Orifice</td><td>J</td><td>VTC &amp; confirm</td></tr></table>"
+    )
+    items = find_markers(file, [(page, 4, None)])
+    assert [(i.label, i.quote, i.locator) for i in items] == [
+        (
+            "VTA",
+            "VTA",
+            'table 1, data row 1 below the header ("Set pressure"), column "Requirement"',
+        ),
+        (
+            "VTC",
+            "VTC & confirm",
+            'table 1, data row 2 below the header ("Orifice"), column "Remark"',
+        ),
+    ]
+    assert {i.quote_basis for i in items} == {"layout_normalized"}
+
+
+def test_html_table_with_spans_gives_no_column_or_row_names() -> None:
+    file = pf("rfq.pdf", "m8")
+    page = (
+        '<table><tr><th colspan="2">Item</th><th>Remark</th></tr>'
+        "<tr><td>Set pressure</td><td>x</td><td>VTA</td></tr></table>"
+    )
+    [item] = find_markers(file, [(page, 1, None)])
+    assert item.locator == "table 1, data row 1 below the header"
+
+
+def test_a_long_marker_line_is_quoted_in_full() -> None:
     file = pf("rfq.docx", "m5")
-    line = "A" * 400 + " VTA " + "B" * 400
+    line = "A" * 400 + " VTA " + "B" * 400 + " VTC"
     [item] = find_markers(file, [(line, None, "paragraph 1")])
-    assert "…" not in (item.quote or "")
-    assert item.quote is not None and item.quote in line and "VTA" in item.quote
-    assert item.locator == "paragraph 1; excerpt of a longer line"
+    assert item.quote == line
+    assert item.label == "VTA/VTC"
+
+
+def test_long_lines_that_differ_only_after_the_first_300_characters_stay_separate() -> None:
+    file = pf("rfq.docx", "m9")
+    head = "A" * 400 + " VTA "
+    items = find_markers(file, [(f"{head}one\n{head}two", None, "paragraph 1")])
+    assert [i.quote for i in items] == [f"{head}one", f"{head}two"]
 
 
 def test_layout_read_markers_are_labelled_layout_normalized_and_locate_only_what_is_shown() -> None:
@@ -892,6 +948,29 @@ async def test_repeated_fact_in_two_revisions_keeps_every_place_in_also_at() -> 
     assert [(s.source_document, s.revision, s.quote) for s in terms.also_at] == [
         ("terms_rev1.docx", "1", line)
     ]
+
+
+async def test_equivalent_values_worded_differently_keep_every_citation_in_also_at() -> None:
+    lines = (
+        "Payment terms: 30 days net after delivery.",
+        "Clause 9: payment is 30 days net after delivery.",
+    )
+    script = {
+        "payment_terms": [
+            {
+                "label": "Payment terms",
+                "text": "",
+                "value": "30 days net after delivery",
+                "commitment": False,
+                "quote": line,
+            }
+            for line in lines
+        ]
+    }
+    result = await run(_two_revisions(lines), ScriptedModel(script))
+    assert not result.summary.conflicts
+    [terms] = result.summary.tc_highlights
+    assert [s.quote for s in terms.also_at] == [lines[1]]
 
 
 async def test_conflicting_scalar_terms_keep_each_commitment_as_a_decision() -> None:

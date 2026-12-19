@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 from docx import Document
@@ -246,6 +247,63 @@ def test_grouped_risks_keep_sources_and_conflict_risks_for_different_values_stay
     assert len(rows) == 4  # header, merged LDs, two distinct delivery conflicts
     assert "a.pdf, p. 1" in rows[1][3] and "b.pdf, p. 1" in rows[1][3]
     assert "1. LDs apply" in rows[1][4] and "2. Damages apply" in rows[1][4]
+
+
+def _marker(quote: str, **kw: Any) -> SummaryItem:
+    return SummaryItem(
+        label="VTA",
+        text="Contractor asks the Manufacturer to advise",
+        source_document=kw.pop("doc", "rfq.docx"),
+        quote=quote,
+        **kw,
+    )
+
+
+def test_statements_differing_only_in_case_are_not_merged() -> None:
+    items = [
+        _marker("Pressure: 1 MPa VTA", page=1),
+        _marker("Pressure: 1 mPa VTA", page=1),
+    ]
+    rows = _table_of(summary_report_bytes(TenderSummary(vta_vtc=items)), "Item", "Detail")
+    assert len(rows) == 3
+    assert [r[3] for r in rows[1:]] == ["Pressure: 1 MPa VTA", "Pressure: 1 mPa VTA"]
+
+
+def test_bare_markers_under_different_fields_stay_separate_statements() -> None:
+    items = [
+        _marker("VTA", locator='table 1, data row 1 below the header ("Pressure")'),
+        _marker("VTA", locator='table 1, data row 2 below the header ("Material")'),
+    ]
+    summary = TenderSummary(vta_vtc=items)
+    paragraphs, _ = _text(summary_report_bytes(summary))
+    assert "2 citation(s) in 2 distinct statement(s)." in paragraphs
+
+
+def test_the_same_quote_in_a_docx_and_a_pdf_keeps_each_quote_basis() -> None:
+    items = [
+        _marker("Set pressure VTA", doc="rfq.docx", locator="paragraph 2", quote_basis="verbatim"),
+        _marker("Set pressure VTA", doc="rfq.pdf", page=2, quote_basis="layout_normalized"),
+    ]
+    rows = _table_of(summary_report_bytes(TenderSummary(vta_vtc=items)), "Item", "Detail")
+    assert len(rows) == 2  # one statement, both citations
+    assert rows[1][3] == "1. Set pressure VTA\n2. [layout-normalized] Set pressure VTA"
+
+
+def test_different_manufacturer_decisions_are_not_grouped_by_their_generic_text() -> None:
+    def decision(quote: str) -> SummaryItem:
+        return SummaryItem(
+            label="Payment terms",
+            text="Acceptance of this term is a Manufacturer decision.",
+            source_document="terms.docx",
+            locator="paragraph 4",
+            quote=quote,
+        )
+
+    summary = TenderSummary(
+        manufacturer_decisions=[decision("Payment in 30 days."), decision("Payment in 60 days.")]
+    )
+    rows = _table_of(summary_report_bytes(summary), "Item", "Detail")
+    assert [r[3] for r in rows[1:]] == ["Payment in 30 days.", "Payment in 60 days."]
 
 
 def test_repeated_completeness_notes_are_shown_once_with_their_count() -> None:

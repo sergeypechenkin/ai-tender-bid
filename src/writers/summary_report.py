@@ -99,7 +99,7 @@ def source_cell(evidence: Sequence[Evidence]) -> str:
 
 def quote_cell(evidence: Sequence[Evidence]) -> str:
     """A quote shared by every occurrence is shown once; differing quotes are numbered."""
-    if len({" ".join((e.quote or "").split()) for e in evidence}) == 1:
+    if len({(" ".join((e.quote or "").split()), e.quote_basis) for e in evidence}) == 1:
         return _quoted(evidence[0])
     return _NL.join(f"{n}. {_quoted(e)}" for n, e in enumerate(evidence, 1))
 
@@ -360,7 +360,7 @@ def build_summary_report(
     _field_values_section(
         doc, "VTA / VTC field values", (Status.VTA, Status.VTC), field_values, labels
     )
-    _items_section(doc, "Manufacturer decisions", summary.manufacturer_decisions)
+    _items_section(doc, "Manufacturer decisions", summary.manufacturer_decisions, by_quote=True)
     _field_values_section(
         doc,
         "Manufacturer decision field values",

@@ -1646,3 +1646,21 @@ def test_excluded_passages_of_one_document_become_one_note_with_every_location()
     assert "'general_notes': 2 passage(s) (paragraph 4; paragraph 9)" in notes[0]
     assert "'other': 1 passage(s) (p. 2)" in notes[1]
     assert notes[2] == "Catalog: 1 finding(s) not used."
+
+
+def test_same_named_documents_with_different_file_ids_are_not_merged() -> None:
+    from src.functions.processing import _excluded_notes
+
+    def issue(file_id: str) -> PreparationIssue:
+        return PreparationIssue(
+            code="passage_excluded",
+            message=(
+                "Excluded from the tender summary: 'terms' (p. 2) was rejected by the "
+                "content filter. No value was taken from it in this step."
+            ),
+            path="p. 2",
+            file_id=file_id,
+        )
+
+    notes = _excluded_notes([issue("terms_pdf"), issue("terms_pptx")])
+    assert len(notes) == 2 and all("1 passage(s) (p. 2)" in n for n in notes)

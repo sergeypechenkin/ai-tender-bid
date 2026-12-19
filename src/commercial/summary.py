@@ -24,6 +24,7 @@ analysis, and never cited by an item.
 
 from __future__ import annotations
 
+import html
 import re
 import time
 from collections import Counter
@@ -57,7 +58,6 @@ from src.shared.schemas import (
 TOP_PER_QUERY: Final = 6
 MAX_PASSAGES: Final = 20
 MIN_QUOTE_CHARS: Final = 8
-MAX_MARKER_TEXT_CHARS: Final = 300
 MAX_WHERE_CHARS: Final = 40
 CONFLICT_RISK_SEVERITY: Final = "medium"
 EXTRACTION_PROMPT: Final = "tender_extraction"
@@ -434,6 +434,11 @@ MarkerBlock = (
 _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 _TABLE_RULE = re.compile(r"^\s*\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
 _HEADING_LINE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_HTML_TABLE = re.compile(r"<table\b.*?</table>", re.IGNORECASE | re.DOTALL)
+_HTML_ROW = re.compile(r"<tr\b.*?</tr>", re.IGNORECASE | re.DOTALL)
+_HTML_CELL = re.compile(r"<t[hd]\b[^>]*>(.*?)</t[hd]>", re.IGNORECASE | re.DOTALL)
+_HTML_SPAN = re.compile(r"\b(?:col|row)span\b", re.IGNORECASE)
+_HTML_TAG = re.compile(r"<[^>]*>")
 
 
 def _short(text: str) -> str:
@@ -448,21 +453,33 @@ def quote_basis_of(file: PackageFile) -> QuoteBasis:
 
 
 def _cells(line: str) -> list[str]:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
+    """The cells of a Markdown row; an escaped pipe (``\\|``) is cell text, not a separator."""
+    body = re.sub(r"^\s*\|", "", line)
+    body = re.sub(r"(?<!\\)\|\s*$", "", body)
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", body)]
 
 
-def _excerpt(line: str, marker: str) -> tuple[str, bool]:
-    """The marker line with whitespace collapsed; a long line is cut around the marker.
+def _html_cells(row: str) -> list[str]:
+    return [_norm(html.unescape(_HTML_TAG.sub(" ", c))) for c in _HTML_CELL.findall(row)]
 
-    The quote is plain source text; the flag says it was cut, so the caller can note it
-    outside the quote.
-    """
-    text = _norm(line)
-    if len(text) <= MAX_MARKER_TEXT_CHARS:
-        return text, False
-    at = text.find(marker)
-    start = max(0, min(at - MAX_MARKER_TEXT_CHARS // 2, len(text) - MAX_MARKER_TEXT_CHARS))
-    return text[start : start + MAX_MARKER_TEXT_CHARS].strip(), True
+
+class _Rows:
+    """Row context of the table being read: its place, header and how far it has been read."""
+
+    def __init__(self, base: str, header: list[str], *, aligned: bool) -> None:
+        self.base, self.header, self.aligned, self.data_row = base, header, aligned, 0
+
+    def locate(self, cells: list[str], column: int, *, header_row: bool) -> str:
+        if header_row:
+            return f"{self.base}, header row"
+        # Row and column names are only given where cells line up with the header.
+        detail = f"{self.base}, data row {self.data_row} below the header"
+        label = cells[0] if cells and not _MARKER.search(cells[0]) else ""
+        named = self.header[column] if column < len(self.header) else ""
+        if self.aligned:
+            detail += f' ("{_short(label)}")' if label else ""
+            detail += f', column "{_short(named)}"' if named else ""
+        return detail
 
 
 def _marker_lines(
@@ -470,45 +487,78 @@ def _marker_lines(
 ) -> list[tuple[str, str | None]]:
     """Source fragments holding a marker with the most specific location the text supports.
 
-    A fragment is a line, or for a table row each marker cell on its own (the whole row when
-    only one cell holds a marker). The location is built only from what is present: the
-    block's own locator, the enclosing Markdown heading, and for a table row its number,
-    first cell and the column header of that cell.
+    A fragment is a line, or for a table row (Markdown or HTML) each marker cell on its own
+    (the whole row when only one Markdown cell holds a marker). The location is built only from
+    what is present: the block's own locator, the enclosing Markdown heading, and for a table
+    row its number among the block's tables, its ordinal below the header, its first cell and
+    the column header of that cell. Row ordinals count the rows of the extracted table, not
+    worksheet rows; the block locator carries any worksheet range.
     """
     found: list[tuple[str, str | None]] = []
     heading: str | None = section if section and section not in (locator or "") else None
-    in_table, table_no, row_no = False, 0, 0
-    header: list[str] = []
-    for line in text.splitlines():
-        title = _HEADING_LINE.match(line)
-        if title:
-            heading, in_table = title.group(1), False
-        elif _TABLE_RULE.match(line):
-            continue
-        elif _TABLE_ROW.match(line):
-            if not in_table:
-                in_table, table_no, row_no, header = True, table_no + 1, 0, _cells(line)
+    table_no = 0
+
+    def base() -> str:
+        return f"table {table_no}" if paginated or not locator else locator
+
+    def tail(*, titled: bool = False) -> list[str]:
+        return [f'under "{_short(heading)}"'] if heading and not titled else []
+
+    def scan_markdown(chunk: str) -> None:
+        nonlocal heading, table_no
+        rows: _Rows | None = None
+        for line in chunk.splitlines():
+            title = _HEADING_LINE.match(line)
+            if title:
+                heading, rows = title.group(1), None
+            elif _TABLE_RULE.match(line):
+                continue
+            elif _TABLE_ROW.match(line):
+                if rows is None:
+                    table_no += 1
+                    rows = _Rows(base(), _cells(line), aligned=True)
+                    header_row = True
+                else:
+                    rows.data_row += 1
+                    header_row = False
             else:
-                row_no += 1
-        else:
-            in_table = False
-        if not _MARKER.search(line):
-            continue
-        tail = [f'under "{_short(heading)}"'] if heading and not title else []
-        if not in_table:
-            found.append((line, "; ".join(([locator] if locator else []) + tail) or None))
-            continue
-        cells = _cells(line)
-        base = f"table {table_no}" if paginated or not locator else locator
-        first = cells[0] if cells and not _MARKER.search(cells[0]) else ""
-        hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
-        for column in hits:
-            named = header[column] if column < len(header) else ""
-            detail = f"{base}, " + (f"row {row_no}" if row_no else "header row")
-            detail += f' ("{_short(first)}")' if first and row_no else ""
-            detail += f', column "{_short(named)}"' if named and row_no else ""
-            fragment = line if len(hits) == 1 else cells[column]
-            found.append((fragment, "; ".join([detail, *tail])))
+                rows = None
+            if not _MARKER.search(line):
+                continue
+            if rows is None:
+                place = ([locator] if locator else []) + tail(titled=bool(title))
+                found.append((line, "; ".join(place) or None))
+                continue
+            cells = _cells(line)
+            hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
+            for column in hits:
+                fragment = line if len(hits) == 1 else cells[column]
+                where = rows.locate(cells, column, header_row=header_row)
+                found.append((fragment, "; ".join([where, *tail()])))
+
+    def scan_html(chunk: str) -> None:
+        nonlocal table_no
+        table_no += 1
+        spans = bool(_HTML_SPAN.search(chunk))
+        rows: _Rows | None = None
+        for row in _HTML_ROW.findall(chunk):
+            cells = _html_cells(row)
+            header_row = rows is None
+            if rows is None:
+                rows = _Rows(base(), cells, aligned=not spans)
+            else:
+                rows.data_row += 1
+            for column, cell in enumerate(cells):
+                if _MARKER.search(cell):
+                    where = rows.locate(cells, column, header_row=header_row)
+                    found.append((cell, "; ".join([where, *tail()])))
+
+    position = 0
+    for table in _HTML_TABLE.finditer(text):
+        scan_markdown(text[position : table.start()])
+        scan_html(table.group(0))
+        position = table.end()
+    scan_markdown(text[position:])
     return found
 
 
@@ -519,10 +569,10 @@ def find_markers(
 ) -> list[SummaryItem]:
     """``VTA`` / ``VTC`` markers in (text, page, locator[, section]) blocks.
 
-    The quote is the marker line itself (or, when several cells of a table row hold markers,
-    each marker cell on its own with its own column), never a paraphrase. The location is the
-    page or block locator plus, where the text shows it, the enclosing heading and the table
-    row and column. A cut excerpt is noted in the locator, not in the quote. An identical
+    The quote is the whole marker line (whitespace collapsed; or, when several cells of a table
+    row hold markers, each marker cell on its own with its own column), never a paraphrase or
+    a cut. The location is the page or block locator plus, where the text shows it, the
+    enclosing heading and the table row and column. An identical
     quote at the same location is listed once with its count in the locator. A line that is
     part of an excluded passage (``excluded_texts``) is skipped.
     """
@@ -540,10 +590,8 @@ def find_markers(
             if any(_norm(line) in t for t in skipped):
                 continue
             markers = sorted(set(_MARKER.findall(line)))
-            quote, cut = _excerpt(line, markers[0])
+            quote = _norm(line)
             position = where if where is not None else locator
-            if cut:
-                position = "; ".join(p for p in (position, "excerpt of a longer line") if p)
             key = (page, position, quote)
             if key in seen:
                 repeats[seen[key]] += 1
@@ -866,7 +914,7 @@ def _merge(
     """
     groups: dict[tuple[str, str], list[tuple[ExtractedItem, Passage]]] = {}
     for pair in found:
-        key = (_norm(pair[0].label).casefold(), _norm(pair[0].text).casefold())
+        key = (_norm(pair[0].label), _norm(pair[0].text))
         groups.setdefault(key, []).append(pair)
     return [(pairs[0][0], pairs[0][1], pairs[1:]) for pairs in groups.values()]
 
@@ -949,7 +997,7 @@ async def build_tender_summary(
                 first.text,
                 passage,
                 first.quote,
-                others=[(i, p) for i, p in found[1:] if _norm(i.text) == _norm(first.text)],
+                others=found[1:],
             )
             if group.target == "tc_highlights":
                 highlights.append(single)

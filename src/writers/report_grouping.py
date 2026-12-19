@@ -27,8 +27,15 @@ class Evidence:
     quote_basis: QuoteBasis | None
     revision: str | None
 
-    def key(self) -> tuple[str | None, int | None, str | None, str, str | None]:
-        return (self.document, self.page, self.locator, _fold(self.quote), self.revision)
+    def key(self) -> tuple[str | None, int | None, str | None, str, str | None, str | None]:
+        return (
+            self.document,
+            self.page,
+            self.locator,
+            _squash(self.quote),
+            self.quote_basis,
+            self.revision,
+        )
 
 
 @dataclass(frozen=True)
@@ -46,8 +53,28 @@ class RiskGroup:
     evidence: tuple[Evidence, ...]
 
 
-def _fold(text: str | None) -> str:
-    return " ".join((text or "").split()).casefold()
+def _squash(text: str | None) -> str:
+    """Whitespace-only normalisation: case is kept because engineering values are case-sensitive."""
+    return " ".join((text or "").split())
+
+
+def _is_bare_marker(quote: str | None) -> bool:
+    """A quote that says nothing beyond the marker itself (e.g. a lone ``VTA`` cell)."""
+    rest = _squash(quote).replace("VTA", " ").replace("VTC", " ")
+    return not any(ch.isalnum() for ch in rest)
+
+
+def _statement_key(item: SummaryItem, by_quote: bool) -> tuple[str, str, str, str]:
+    """Items share a statement when label, text and (with ``by_quote``) the quote agree.
+
+    A bare marker carries no field or heading context of its own, so equivalence cannot be
+    established from the quote: it is only grouped with the same place.
+    """
+    quote = _squash(item.quote) if by_quote else ""
+    place = ""
+    if by_quote and _is_bare_marker(item.quote):
+        place = f"{item.source_document}|{item.page}|{item.locator}|{item.revision}"
+    return (_squash(item.label), _squash(item.text), quote, place)
 
 
 def item_evidence(item: SummaryItem) -> list[Evidence]:
@@ -70,7 +97,7 @@ def item_evidence(item: SummaryItem) -> list[Evidence]:
 
 
 def _distinct(places: Iterable[Evidence]) -> tuple[Evidence, ...]:
-    seen: set[tuple[str | None, int | None, str | None, str, str | None]] = set()
+    seen: set[tuple[str | None, int | None, str | None, str, str | None, str | None]] = set()
     kept: list[Evidence] = []
     for place in places:
         if place.key() not in seen:
@@ -83,13 +110,14 @@ def group_items(items: Sequence[SummaryItem], *, by_quote: bool = False) -> list
     """One group per label and text, in first-seen order.
 
     With ``by_quote`` the statement itself is part of the key, so separate lines of the same
-    marker stay separate while the same line cited in several places is shown once.
+    marker stay separate while the same line cited in several places is shown once. Bare markers
+    with no text of their own are only grouped within one place.
     """
-    order: list[tuple[str, str, str]] = []
-    labels: dict[tuple[str, str, str], tuple[str, str]] = {}
-    places: dict[tuple[str, str, str], list[Evidence]] = {}
+    order: list[tuple[str, str, str, str]] = []
+    labels: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+    places: dict[tuple[str, str, str, str], list[Evidence]] = {}
     for item in items:
-        key = (_fold(item.label), _fold(item.text), _fold(item.quote) if by_quote else "")
+        key = _statement_key(item, by_quote)
         if key not in places:
             order.append(key)
             labels[key] = (item.label, item.text)
@@ -108,7 +136,7 @@ def group_risks(risks: Sequence[Risk]) -> list[RiskGroup]:
     first: dict[tuple[str, str, str], Risk] = {}
     places: dict[tuple[str, str, str], list[Evidence]] = {}
     for risk in risks:
-        key = (risk.severity, _fold(risk.title), _fold(risk.description))
+        key = (risk.severity, _squash(risk.title), _squash(risk.description))
         if key not in places:
             order.append(key)
             first[key] = risk
