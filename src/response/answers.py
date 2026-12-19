@@ -44,6 +44,7 @@ from src.extraction.fields import (
     schema_keys,
 )
 from src.extraction.roles import (
+    is_contractor_party_field,
     is_manufacturer_signature,
     manufacturer_party_field,
     profile_attributes_for,
@@ -523,6 +524,7 @@ async def answer_form(
         for k in slots
         if is_deviation_field(defs[k[0]])
         and not defs[k[0]].per_line_item
+        and not is_manufacturer_signature(defs[k[0]], section(defs[k[0]]))
         and _open(existing.get(k))
     ]
     if deviation_fields:
@@ -547,18 +549,23 @@ async def answer_form(
             continue
         fd = defs[key[0]]
         current = existing.get(key)
+        if is_manufacturer_signature(fd, section(fd)):
+            # Decided before drafts, summaries, the profile or suggestions can touch it: only an
+            # explicit VTA/VTC marker stands, anything else is an open Manufacturer decision.
+            if current is not None and current.status in (Status.VTA, Status.VTC):
+                resolved[key] = current
+            else:
+                resolved[key] = _with_reasons(signature_decision(key), current)
+            continue
         if not _open(current):
             assert current is not None
             marker_kept = current.status in (Status.VTA, Status.VTC)
-            if is_manufacturer_signature(fd, section(fd)):
-                # Only an explicit VTA/VTC marker stands; any other value is set open.
-                resolved[key] = current if marker_kept else signature_decision(key)
-                continue
             if (
                 marker_kept
                 and key in suggested
                 and not needs_decision(fd)
                 and manufacturer_party_field(fd, section(fd)) is None
+                and not is_contractor_party_field(fd, section(fd))
             ):
                 current = _marker_with_suggestion(current, suggested[key])
             resolved[key] = current
@@ -624,14 +631,22 @@ async def answer_form(
             rejected += answer is None
         else:
             # Static Manufacturer profile data beats a catalog suggestion; a [TBD] profile value
-            # is no value, so the suggestion (or else the [TBD] decision) stands.
+            # is no value, so the suggestion (or else the [TBD] decision) stands. A field about
+            # the Contractor's own details gets neither: profile and catalog describe the
+            # Manufacturer, so a proposal pointing at them is the wrong party.
+            contractor = is_contractor_party_field(fd, section(fd))
+            if contractor and proposal and proposal.profile_attribute in PROFILE_ATTRIBUTES:
+                reasons.append(RejectionReason.WRONG_PARTY)
+                rejected += 1
             from_profile = (
-                _from_profile(profile, fd, key, proposal.profile_attribute) if proposal else None
+                _from_profile(profile, fd, key, proposal.profile_attribute)
+                if proposal and not contractor
+                else None
             )
             if from_profile is not None and from_profile.status is Status.PROFILE:
                 answer = from_profile
             else:
-                answer = suggested.get(key) or from_profile
+                answer = (None if contractor else suggested.get(key)) or from_profile
         if (
             answer is not None
             and answer.status in (Status.EXTRACTED, Status.PROFILE)

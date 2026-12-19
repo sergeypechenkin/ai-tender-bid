@@ -28,7 +28,7 @@ from src.extraction.fields import (
 )
 from src.extraction.fields import Finding as ModelFinding
 from src.extraction.quotes import normalise_text, quote_in_text, value_in_quote
-from src.extraction.roles import classify, profile_attributes_for
+from src.extraction.roles import classify, is_contractor_party_field, profile_attributes_for
 from src.ingestion.extract import Block
 from src.ingestion.index import chunk_blocks, to_document
 from src.shared.schemas import (
@@ -1126,6 +1126,24 @@ def test_a_contact_is_attributed_by_the_field_and_the_section_not_stray_role_wor
     assert labelled.status is Status.EXTRACTED
 
 
+def test_evidence_must_be_the_labelled_value_of_the_right_attribute() -> None:
+    email = "inbox@example.invalid"
+    directive = _extracted(
+        "Contact email", f"Supplier email: Send correspondence to {email}", email
+    )
+    assert directive.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    later_cell = _extracted("Contact email", f"| Supplier phone | 1234 | {email} |", email)
+    assert later_cell.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    other_attribute = _extracted("Contact email", f"Supplier phone: {email}", email)
+    assert other_attribute.rejected_reasons == [RejectionReason.WRONG_PARTY]
+    phone = _extracted("Telephone", f"| Supplier phone | 1234 | {email} |", "1234")
+    assert (phone.status, phone.value) == (Status.EXTRACTED, "1234")
+    cell = _extracted("Contact person", "| Supplier | John Roe |", "John Roe")
+    assert (cell.status, cell.value) == (Status.EXTRACTED, "John Roe")
+    titled = _extracted("Contact person", "Supplier contact person: Dr John Roe", "John Roe")
+    assert titled.status is Status.EXTRACTED
+
+
 def test_a_quote_spanning_records_cannot_establish_the_party() -> None:
     chunks = _ctx("Supplier contact person: John Roe\nContractor contact person: Jane Doe")
     contact = FieldDef(field_id="c", label="Contact person", location="Q!B3")
@@ -1162,7 +1180,10 @@ def test_profile_attributes_follow_the_field_wording() -> None:
     assert attrs("Email of authorised representative") == {"contact_email"}
     assert attrs("Signature of authorised representative") == set()
     customer = FieldDef(field_id="f", label="Customer contact person", location="Q!B2")
-    assert classify(customer) is None
+    owner = classify(customer)
+    assert owner is not None and owner.contractor
+    assert is_contractor_party_field(customer, None)
+    assert profile_attributes_for(customer, None) is None
 
 
 def test_reasons_are_kept_next_to_a_verified_value_and_counted_per_code() -> None:

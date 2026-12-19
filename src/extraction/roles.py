@@ -18,6 +18,7 @@ Whose field it is comes from the field's own label, else its section title. Each
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -87,7 +88,15 @@ class PartyField:
     """A field about one party's own details: what it asks for, and whether whose is unclear."""
 
     kind: FieldKind
-    ambiguous: bool = False
+    owner: Owner | None = None
+
+    @property
+    def contractor(self) -> bool:
+        return self.owner == "contractor"
+
+    @property
+    def ambiguous(self) -> bool:
+        return self.owner == "ambiguous"
 
 
 def _owner(text: str) -> Owner | None:
@@ -109,10 +118,11 @@ def _text(field_def: FieldDef) -> str:
 
 
 def classify(field_def: FieldDef, section_title: str | None = None) -> PartyField | None:
-    """The Manufacturer-side field kind, or None for any other field (including one whose label
-    or section names the Contractor side). The label decides who owns the field; the section
-    title is consulted only when the label names no party. A form fills in the Manufacturer's
-    own details, so a field naming no party at all is the Manufacturer's."""
+    """The kind of party-details field (contact, signature, identity) and whose it is, or None
+    for any other (technical or commercial) field. The label decides who owns the field; the
+    section title is consulted only when the label names no party. A form fills in the
+    Manufacturer's own details, so a field naming no party at all is the Manufacturer's; a
+    Contractor-owned one is reported as such, never treated like a technical field."""
     text = _text(field_def)
     if _SIGNATURE.search(text):
         kind: FieldKind = "signature"
@@ -123,16 +133,21 @@ def classify(field_def: FieldDef, section_title: str | None = None) -> PartyFiel
     else:
         return None
     owner = _owner(text) or (_owner(section_title) if section_title else None)
-    if owner == "contractor":
-        return None
-    return PartyField(kind, ambiguous=owner == "ambiguous")
+    return PartyField(kind, owner or "manufacturer")
 
 
 def manufacturer_party_field(
     field_def: FieldDef, section_title: str | None = None
 ) -> FieldKind | None:
     found = classify(field_def, section_title)
-    return found.kind if found else None
+    return found.kind if found and not found.contractor else None
+
+
+def is_contractor_party_field(field_def: FieldDef, section_title: str | None = None) -> bool:
+    """A contact, signature or identity field asking for the Contractor's own details: its
+    answer is Contractor evidence, never Manufacturer profile or catalog data."""
+    found = classify(field_def, section_title)
+    return bool(found and found.contractor)
 
 
 def is_manufacturer_signature(field_def: FieldDef, section_title: str | None = None) -> bool:
@@ -146,7 +161,7 @@ def profile_attributes_for(
     not one. A signature, a field of unclear ownership and one without a matching attribute
     (fax) get an empty set: they are never filled automatically."""
     found = classify(field_def, section_title)
-    if found is None:
+    if found is None or found.contractor:
         return None
     if found.kind == "signature" or found.ambiguous:
         return frozenset()
@@ -247,30 +262,63 @@ _ATTRIBUTION = re.compile(
     rf"|\b{_NOUN}(?:\s+{_NOUN})*\s+(?:of|for|at)\s+(?:the\s+)?{_MANUFACTURER}\b\s*[:|=]",
     re.IGNORECASE,
 )
-_BREAK = re.compile(r"[;!?]")
+# What a label or a field asks for. A specific attribute must match; "name" is the fallback for
+# a field, and a label that names no attribute (``Supplier:``) fits any field.
+_SPECIFIC: Final[dict[str, re.Pattern[str]]] = {
+    "email": re.compile(r"e-?mail", re.IGNORECASE),
+    "phone": re.compile(r"\b(?:phone|telephone|tel|mobile)\b", re.IGNORECASE),
+    "fax": re.compile(r"\bfax\b", re.IGNORECASE),
+    "address": re.compile(r"\baddress\b", re.IGNORECASE),
+    "registration": re.compile(r"\bregistration\b", re.IGNORECASE),
+    "tax": re.compile(r"\b(?:vat|tax)\b", re.IGNORECASE),
+    "bank": re.compile(r"\b(?:bank|account|iban|swift)\b", re.IGNORECASE),
+}
+_NAMEISH = re.compile(r"\b(?:name|person|representative|signatory)\b", re.IGNORECASE)
+# Between the label and the value only whitespace and a title may stand: the value is the
+# labelled one, not later prose or a later table cell.
+_ADJACENT = re.compile(r"\s*(?:(?:mr|mrs|ms|dr|prof|eng)\.?\s+)?", re.IGNORECASE)
 
 
-def attributed_to_manufacturer(record: str, quote: str, value: str | None) -> bool:
-    """The record labels the value as the Manufacturer's.
+def _attributes(text: str, *, fallback: bool) -> set[str]:
+    found = {name for name, rx in _SPECIFIC.items() if rx.search(text)}
+    if not found and (fallback or _NAMEISH.search(text)):
+        found = {"name"}
+    return found
 
-    The nearest attribution label before the value must name the Manufacturer, with no other
-    party word and no sentence break between the label and the value.
+
+def _flexible(text: str) -> re.Pattern[str] | None:
+    """The text as a pattern that ignores whitespace and table pipes between its words."""
+    words = normalise_text(text).split()
+    return re.compile(r"[\s|]+".join(map(re.escape, words)), re.IGNORECASE) if words else None
+
+
+def attributed_to_manufacturer(
+    record: str, quote: str, value: str | None, field_text: str = ""
+) -> bool:
+    """The value stands directly after a label that gives it as the Manufacturer's own.
+
+    The label (``Supplier e-mail:``, ``Name of bidder:``, a ``| Supplier |`` cell) must name
+    the Manufacturer and, when it names an attribute, the attribute the field asks for. The
+    value must follow it immediately, in the same cell: directives (``Supplier e-mail: Send
+    correspondence to ...``) and values of a later cell do not qualify.
     """
-    text = normalise_text(record)
-    folded = text.casefold()
-    quoted = normalise_text(quote).casefold()
-    at = folded.find(quoted) if quoted else -1
-    if at < 0:
+    text = unicodedata.normalize("NFC", record).replace("\\|", " ")
+    pattern = _flexible(quote)
+    found = pattern.search(text) if pattern else None
+    if found is None:
         return False
-    inside = quoted.find(normalise_text(value or "").casefold()) if value else -1
-    start = at + max(inside, 0)
+    start = found.start()
+    if value:
+        inner = _flexible(value)
+        hit = inner.search(text, found.start(), found.end()) if inner else None
+        if hit is None:
+            return False
+        start = hit.start()
     labels = [m for m in _ATTRIBUTION.finditer(text) if m.end() <= start]
-    if not labels:
+    if not labels or not _ADJACENT.fullmatch(text[labels[-1].end() : start]):
         return False
-    gap = text[labels[-1].end() : start]
-    return not (
-        _MANUFACTURER_WORD.search(gap) or _CONTRACTOR_WORD.search(gap) or _BREAK.search(gap)
-    )
+    label = _attributes(labels[-1].group(0), fallback=False)
+    return not label or bool(label & _attributes(field_text, fallback=True))
 
 
 def role_failure(
@@ -288,10 +336,10 @@ def role_failure(
     if repeats_prompt(field_def, value):
         return RejectionReason.PROMPT_AS_ANSWER
     found = classify(field_def, section_title)
-    if found is None:
+    if found is None or found.contractor:
         return None
     if found.ambiguous or not attributed_to_manufacturer(
-        quote if record is None else record, quote, value
+        quote if record is None else record, quote, value, _text(field_def)
     ):
         return RejectionReason.WRONG_PARTY
     return None
