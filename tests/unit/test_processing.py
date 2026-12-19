@@ -32,6 +32,7 @@ from src.functions.processing import (
     AnswerArtifact,
     SummaryArtifact,
     answers_path,
+    coverage_path,
     group_path,
     output_names,
     policy_path,
@@ -486,7 +487,11 @@ async def test_pipeline_produces_all_outputs_and_a_complete_job(
         assert _check_filled_workbook(filled) >= 1
     else:
         assert Document(io.BytesIO(filled)).tables
-    assert Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    coverage_rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert coverage_rows[0][:3] == ["Template", "Detected required slots", "Answered"]
+    assert coverage_rows[-1][0] == "Package total" and int(coverage_rows[-1][1]) >= 1
+    assert coverage_rows[-1][6].endswith("%")
 
     answers = AnswerArtifact.model_validate_json(
         world.outputs.blobs[answers_path(PACKAGE_ID, template_id)]
@@ -692,6 +697,32 @@ async def test_every_activity_is_safe_to_replay(
     # Every stored result has a deterministic path, so replays overwrite rather than add.
     paths = set(world.outputs.blobs)
     assert summary_path(PACKAGE_ID) in paths and group_path(PACKAGE_ID, template, 0) in paths
+
+
+async def test_report_reads_the_coverage_stored_by_the_template_write(
+    world_run: Callable[..., Any], functions: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing_backends as backends
+
+    world = build_world("package_a_xlsx_quote")
+    run = await world_run(world)
+    assert run.calls.index("write_template_activity") < run.calls.index("write_report_activity")
+    path = coverage_path(PACKAGE_ID, world.template_ids()[0])
+    assert set(json.loads(world.outputs.blobs[path])) == {
+        "required",
+        "extracted",
+        "suggested",
+        "profile",
+        "skipped",
+    }
+    world.outputs.blobs[path] = json.dumps(
+        {"required": 8, "extracted": 2, "suggested": 0, "profile": 0, "skipped": 1}
+    ).encode()
+    monkeypatch.setattr(backends, "ProcessingBackends", lambda settings: world)
+    await functions["write_report_activity"]({"package_id": PACKAGE_ID, "job_id": JOB_ID})
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    row = [c.text for c in report.tables[0].rows[1].cells]
+    assert row[1:3] == ["8", "2"] and row[6] == "25.0%"
 
 
 async def test_a_retry_attempt_skips_recorded_steps_and_never_double_counts(
@@ -1355,6 +1386,67 @@ async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
     assert any(
         "No writable slot" in str(cell) for row in sheet.iter_rows(values_only=True) for cell in row
     )
+
+
+async def test_same_named_templates_get_distinct_coverage_rows(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    original = next(f for f in world.package.files if f.role is FileRole.TEMPLATE_TO_FILL)
+    copy = original.model_copy(update={"id": "t-copy", "name": f"other/{original.name}"})
+    world.package.files.append(copy)
+    world.prepared[copy.id] = world.prepared[original.id]
+    await world_run(world)
+    assert world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    labels = [r.cells[0].text for r in report.tables[0].rows[1:-1]]
+    expected = {name for _, name in output_names(world.package.files).values()}
+    assert len(labels) == 2 and set(labels) == expected
+
+
+async def test_a_template_without_detected_slots_reports_not_applicable_coverage(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing as processing
+
+    real = processing.parse_template
+
+    def no_slots(file: PackageFile, data: bytes) -> Any:
+        template = real(file, data)
+        assert template.xlsx is not None
+        template.xlsx.schema.fields.clear()
+        template.xlsx.slots.clear()
+        return template
+
+    world = build_world("package_a_xlsx_quote")
+    monkeypatch.setattr(processing, "parse_template", no_slots)
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
+
+
+async def test_a_static_only_docx_form_reports_not_applicable_coverage(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    template_id = world.template_ids()[0]
+    static = Document()
+    static.add_paragraph("General conditions. No response is requested in this document.")
+    buffer = io.BytesIO()
+    static.save(buffer)
+    data = buffer.getvalue()
+    world.prepared[template_id] = data
+    file = next(f for f in world.package.files if f.id == template_id)
+    file.sha256 = hashlib.sha256(data).hexdigest()
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
 
 
 async def test_unplaced_drafts_and_form_notes_reach_the_downloadable_report(

@@ -26,6 +26,7 @@ from src.shared.schemas import (
     SummaryItem,
     TenderSummary,
 )
+from src.writers.coverage import TemplateCoverage, combine, format_percent
 from src.writers.report_grouping import (
     Evidence,
     ItemGroup,
@@ -310,6 +311,54 @@ def _has_layout_quotes(summary: TenderSummary) -> bool:
     )
 
 
+def _coverage_section(doc: DocumentType, coverage: Sequence[tuple[str, TemplateCoverage]]) -> None:
+    if not coverage:
+        return
+    doc.add_heading("Answer coverage", level=1)
+    doc.add_paragraph(
+        "Answered is the share of detected required slots for which a substantive value was "
+        "actually written into the form. It measures completion, not correctness, and it cannot "
+        "count questions the template detection did not find. Placeholders (VTA, VTC, "
+        "[Not specified], [Manufacturer decision]), conflicts and values the writer withheld do "
+        "not count as answered. Prefilled or ambiguous locations are left out of the slot count "
+        "and shown separately."
+    )
+    rows: list[list[str]] = []
+    for name, item in coverage:
+        note = "" if item.required else "No required slots detected in this template"
+        rows.append(_coverage_row(name, item, note))
+    rows.append(_coverage_row("Package total", combine(c for _, c in coverage), ""))
+    _table(
+        doc,
+        [
+            "Template",
+            "Detected required slots",
+            "Answered",
+            "Extracted",
+            "Suggested (catalog)",
+            "Profile",
+            "Coverage",
+            "Skipped locations",
+            "Note",
+        ],
+        rows,
+    )
+
+
+def _coverage_row(name: str, item: TemplateCoverage, note: str) -> list[str]:
+    return [
+        name,
+        str(item.required),
+        str(item.answered),
+        str(item.extracted),
+        str(item.suggested),
+        str(item.profile),
+        format_percent(item),
+        str(item.skipped),
+        note,
+    ]
+
+
 def build_summary_report(
     summary: TenderSummary,
     field_values: Sequence[FieldValue] = (),
@@ -318,11 +367,13 @@ def build_summary_report(
     title: str = "Tender Summary and Risk Report",
     drafts: Sequence[DraftDeviation] = (),
     notes: Sequence[str] = (),
+    coverage: Sequence[tuple[str, TemplateCoverage]] = (),
 ) -> DocumentType:
     """Render the report. ``field_labels`` maps ``field_id`` to a human label.
 
     ``drafts`` are every drafted deviation or clarification, including those that could not be
-    placed in a form; ``notes`` are fixed, content-free remarks about the filled forms.
+    placed in a form; ``notes`` are fixed, content-free remarks about the filled forms;
+    ``coverage`` is the per-template answer coverage computed from the writers' outcomes.
     """
     labels = field_labels or {}
     doc = Document()
@@ -343,6 +394,7 @@ def build_summary_report(
 
     if _has_layout_quotes(summary):
         doc.add_paragraph(LAYOUT_LEGEND)
+    _coverage_section(doc, coverage)
 
     doc.add_heading("Key terms", level=1)
     _items_section(doc, "Key dates", summary.key_dates)
@@ -400,9 +452,10 @@ def summary_report_bytes(
     *,
     drafts: Sequence[DraftDeviation] = (),
     notes: Sequence[str] = (),
+    coverage: Sequence[tuple[str, TemplateCoverage]] = (),
 ) -> bytes:
     buffer = BytesIO()
-    build_summary_report(summary, field_values, field_labels, drafts=drafts, notes=notes).save(
-        buffer
-    )
+    build_summary_report(
+        summary, field_values, field_labels, drafts=drafts, notes=notes, coverage=coverage
+    ).save(buffer)
     return buffer.getvalue()
