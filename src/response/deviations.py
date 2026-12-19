@@ -24,12 +24,10 @@ from src.shared.schemas import (
     FieldValue,
     Status,
 )
-from src.templates.docx_parser import DocxFormError, resolve_location
+from src.templates.docx_parser import FREE_FORM_ENTRY_LABEL, DocxFormError, resolve_location
 from src.writers.docx_writer import ROW_SEPARATOR
 
-DEVIATION_LABEL: Final = re.compile(
-    r"\b(?:deviations?|exceptions?|alternatives?|clarifications?)\b", re.IGNORECASE
-)
+DEVIATION_LABEL: Final = FREE_FORM_ENTRY_LABEL
 _NOT_A_DRAFT_FIELD: Final = re.compile(
     r"\b(?:contacts?|persons?|names?|e-?mails?|phones?|dates?|due|deadlines?)\b", re.IGNORECASE
 )
