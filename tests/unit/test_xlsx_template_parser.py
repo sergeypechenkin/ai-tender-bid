@@ -705,3 +705,21 @@ def test_blank_context_column_does_not_make_a_completed_grid_a_warning() -> None
     assert _cells(parsed, "Pressure") == ["D2", "E2"]
     assert [s.label for s in parsed.skipped] == ["Weight"]
     assert not parsed.warnings
+
+
+def test_a_context_title_repeated_within_a_grid_is_one_section() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for top, titles in ((1, ["Process", "Process"]), (5, ["Connection", "Connection"])):
+        for col, head in enumerate(["Section", "Parameter", "Item 1", "Item 2"], 1):
+            ws.cell(top, col, head)
+        for r, (title, label) in enumerate(
+            zip(titles, ["Pressure", "Temperature"], strict=True), top + 1
+        ):
+            ws.cell(r, 1, title)
+            ws.cell(r, 2, label)
+            _box(ws, r, range(3, 5))
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-ac")
+    assert [s.title for s in parsed.schema.sections] == ["Process", "Connection"]
+    assert len({f.section_id for f in parsed.schema.fields}) == 2

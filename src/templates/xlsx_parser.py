@@ -723,10 +723,14 @@ class _SheetParser:
         )
         table_id = self._table_id(t)
         self.b.add_table(table_id, [(keys[c], keys[c]) for c in item_cols])
+        sections: dict[str, tuple[str, str]] = {}  # a title repeated in this grid is one section
         for rr in t.rows:
             title = next((x for c in context if (x := self.text(rr, c))), None)
             if title and not self.is_marker(rr, lc):
-                self.section = self.b.add_section(self.ws.title, _label_text(title))
+                text = _label_text(title)
+                if text.casefold() not in sections:
+                    sections[text.casefold()] = self.b.add_section(self.ws.title, text)
+                self.section = sections[text.casefold()]
             label = self.text(rr, lc)
             if not label or self.is_marker(rr, lc):
                 continue

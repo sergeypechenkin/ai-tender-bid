@@ -523,11 +523,7 @@ def _names_item(
     assert key[1] is not None
     name = source_identifier(key[1])
     if name != key[1] and is_generic_item(name):
-        return (
-            grid_title is not None
-            and record_mentions(quote, chunk.content, name)
-            and record_mentions(quote, chunk.content, grid_title)
-        )
+        return grid_title is not None and record_mentions(quote, chunk.content, name, grid_title)
     if record_mentions(quote, chunk.content, name):
         return True
     # The tag must be a real item reference (a generated key such as "1" is not) and identify

@@ -1754,3 +1754,18 @@ def test_groups_carry_a_grid_title_only_when_it_is_unique() -> None:
 
     assert {g.grid_title for g in sections("Process", "Connection")} == {"Process", "Connection"}
     assert {g.grid_title for g in sections("Process", "process")} == {None}
+
+
+def test_grid_title_and_item_must_share_the_quote_bearing_record() -> None:
+    content = "Item 1 Pressure is 10 barg. In Process, Item 2 Pressure is 10 barg."
+    field_def, by_ref, found = _generic_item_case(content)
+    for item, expected in (("Item 1", Status.NOT_SPECIFIED), ("Item 2", Status.EXTRACTED)):
+        value, _ = decide(
+            field_def,
+            ("p", f"Sheet!A1:C1:{item}"),
+            [finding("C1", "Pressure is 10 barg", "10", unit="barg")],
+            by_ref,
+            FILES,
+            grid_title="Process",
+        )
+        assert value.status is expected

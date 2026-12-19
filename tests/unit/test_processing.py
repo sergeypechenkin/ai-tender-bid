@@ -930,8 +930,9 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
 
 
+@pytest.mark.parametrize("older", [b"1", b"2"])
 async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
-    world_run: Callable[..., Any],
+    world_run: Callable[..., Any], older: bytes
 ) -> None:
     world = build_world("package_a_xlsx_quote")
     await world_run(world, after=cancel_after("extract_group_activity"))
@@ -942,7 +943,7 @@ async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
     assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
 
     # Results saved by an earlier release carry no marker for the current policy.
-    blobs[policy_path(PACKAGE_ID)] = b"1"
+    blobs[policy_path(PACKAGE_ID)] = older
     docs, extraction_calls = len(world.index.docs), len(world.field_model.payloads)
     retry_of(world, JOB_ID, "proc-2")
     run = await world_run(world, "proc-2")
