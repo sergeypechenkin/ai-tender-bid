@@ -552,7 +552,11 @@ async def answer_form(
         if is_manufacturer_signature(fd, section(fd)):
             # Decided before drafts, summaries, the profile or suggestions can touch it: only an
             # explicit VTA/VTC marker stands, anything else is an open Manufacturer decision.
-            if current is not None and current.status in (Status.VTA, Status.VTC):
+            if current is not None and current.status in (
+                Status.VTA,
+                Status.VTC,
+                Status.CONFLICT,
+            ):
                 resolved[key] = current
             else:
                 resolved[key] = _with_reasons(signature_decision(key), current)
@@ -607,7 +611,11 @@ async def answer_form(
         answer: FieldValue | None = None
         reasons: list[RejectionReason] = []
         party = profile_attributes_for(fd, section(fd))
-        if party is not None:
+        if conflict is not None and party is not None:
+            # A known conflict about the Manufacturer's own details stays reported: a profile
+            # value never replaces it, and nothing is accepted on either side's behalf.
+            answer = _from_conflict(key, conflict)
+        elif party is not None:
             # A field about the Manufacturer itself: the tender summary describes the
             # Contractor's package, and a catalog suggestion is no statement of the
             # Manufacturer's own details, so only the profile can answer it, and only with a

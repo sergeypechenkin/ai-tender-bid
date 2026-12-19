@@ -823,6 +823,73 @@ async def test_a_contractor_owned_contact_never_takes_profile_or_catalog_data() 
     assert got["marked"].status is Status.VTC and got["marked"].catalog_reference is None
 
 
+async def test_a_known_conflict_about_the_manufacturers_details_is_never_replaced() -> None:
+    quote = "Supplier e-mail: a@example.invalid or b@example.invalid"
+    item = _item("Contact", quote, 1)
+    candidates = [
+        Candidate(
+            value="a@example.invalid",
+            source_document=item.source_document,
+            locator="paragraph:1",
+            quote=quote,
+        ),
+        Candidate(
+            value="b@example.invalid",
+            source_document="other.docx",
+            locator="p2",
+            quote="Supplier e-mail: b@example.invalid",
+        ),
+    ]
+    summary = TenderSummary(
+        sdrl_items=[item], conflicts=[Conflict(label="Contact", candidates=candidates)]
+    )
+    fields = [
+        FieldDef(field_id="mail", label="Contact email", location="Q!B1"),
+        FieldDef(field_id="sig", label="Supplier signature", location="Q!B2"),
+    ]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    sid = _id_of(probe, "Contact")
+    pointers = {"mail": {"summary_id": sid, "profile_attribute": "contact_email"}}
+    conflict = FieldValue(field_id="sig", status=Status.CONFLICT, candidates=candidates)
+    got = await _answer(fields, FakeModel(pointers), summary=summary, values=[conflict])
+    assert got["mail"].status is Status.CONFLICT and len(got["mail"].candidates) == 2
+    assert got["mail"].value is None
+    # A conflict already recorded for a signature stays reported, not replaced by a decision.
+    assert got["sig"].status is Status.CONFLICT
+
+
+async def test_bank_subfields_and_bare_labels_follow_the_party_policy() -> None:
+    fields = [
+        FieldDef(field_id="bank", label="Bank details", location="Q!B1"),
+        FieldDef(field_id="iban", label="IBAN", location="Q!B2"),
+        FieldDef(field_id="bank_addr", label="Bank address", location="Q!B3"),
+        FieldDef(field_id="name", label="Name", location="Q!B4", section_id="sup"),
+        FieldDef(field_id="cx_name", label="Name", location="Q!B5", section_id="cx"),
+    ]
+    pointers = {
+        "bank": {"profile_attribute": "bank_details"},
+        "iban": {"profile_attribute": "bank_details"},
+        "bank_addr": {"profile_attribute": "registered_address"},
+        "name": {"profile_attribute": "legal_name"},
+        "cx_name": {"profile_attribute": "legal_name"},
+    }
+    got = await _answer(
+        fields,
+        FakeModel(pointers),
+        sections=[
+            Section(section_id="sup", title="Supplier details"),
+            Section(section_id="cx", title="Contractor details"),
+        ],
+    )
+    assert got["bank"].status is Status.MANUFACTURER_DECISION  # the whole block, as before
+    assert got["bank"].rejected_reasons == []
+    for key in ("iban", "bank_addr", "cx_name"):
+        assert got[key].status is Status.NOT_SPECIFIED, key
+        assert got[key].rejected_reasons == [RejectionReason.WRONG_PARTY], key
+    assert got["name"].status is Status.PROFILE
+
+
 async def test_a_signature_is_resolved_before_deviation_drafts_are_placed() -> None:
     fields = [
         FieldDef(field_id="sig", label="Signature for deviations", location="Q!B1"),

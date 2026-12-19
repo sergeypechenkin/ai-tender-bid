@@ -43,7 +43,12 @@ from src.extraction.quotes import (
     scope_mentions_only,
     value_in_quote,
 )
-from src.extraction.roles import is_manufacturer_signature, role_failure, signature_decision
+from src.extraction.roles import (
+    is_manufacturer_signature,
+    marker_failure,
+    role_failure,
+    signature_decision,
+)
 from src.ingestion.index import ChunkIndex, Embedder, search_package
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
@@ -553,6 +558,11 @@ def _verify(
     if outcome in ("vta", "vtc"):
         if not _MARKER_EVIDENCE[outcome].search(quote):
             return RejectionReason.MARKER_NOT_IN_QUOTE
+        wrong_party = marker_failure(
+            field_def, quote, row_containing(quote, chunk.content), section_title
+        )
+        if wrong_party is not None:
+            return wrong_party
         return _Verified(finding, chunk, file, outcome, None, None, outcome.upper())
     # The requirement itself is what sources are compared on; the Manufacturer's answer is unset.
     return _Verified(finding, chunk, file, outcome, None, None, quote)
@@ -605,11 +615,6 @@ def decide(
     """
     checked = [_verify(f, field_def, key, chunks, files, peers, section_title) for f in findings]
     verified = [c for c in checked if isinstance(c, _Verified)]
-    if is_manufacturer_signature(field_def, section_title):
-        # A signature is never written from a document: only a stated VTA/VTC survives.
-        verified = [v for v in verified if v.outcome in ("vta", "vtc")]
-        if not verified:
-            return signature_decision(key), 0
     reasons = [c for c in checked if isinstance(c, RejectionReason)]
     rejected = len(reasons)
     note = (
@@ -617,6 +622,12 @@ def decide(
         if rejected
         else None
     )
+    if is_manufacturer_signature(field_def, section_title):
+        # A signature is never written from a document: only a stated VTA/VTC survives.
+        verified = [v for v in verified if v.outcome in ("vta", "vtc")]
+        if not verified:
+            decision = signature_decision(key)
+            return decision.model_copy(update={"rejected_reasons": reasons}), rejected
     if not verified:
         return _not_specified(key, note, reasons), rejected
 

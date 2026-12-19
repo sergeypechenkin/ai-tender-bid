@@ -27,12 +27,14 @@ from openpyxl import load_workbook
 from src.commercial.model import ModelResponse
 from src.extraction.fields import FieldKey
 from src.functions.processing import (
+    EVIDENCE_POLICY_VERSION,
     REPORT_NAME,
     AnswerArtifact,
     SummaryArtifact,
     answers_path,
     group_path,
     output_names,
+    policy_path,
     step_path,
     summary_path,
     template_kind,
@@ -893,6 +895,36 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert world.jobs[JOB_ID].status is JobStatus.CANCELLED  # the earlier attempt stays as it ended
     prompts = [u.prompt_version for u in done.token_usage]
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
+
+
+async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    template = world.template_ids()[0]
+    stale = [summary_path(PACKAGE_ID), group_path(PACKAGE_ID, template, 0)]
+    blobs = world.outputs.blobs
+    assert all(p in blobs for p in stale)
+    assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
+
+    # Results saved by an earlier release carry no marker for the current policy.
+    blobs[policy_path(PACKAGE_ID)] = b"1"
+    docs, extraction_calls = len(world.index.docs), len(world.field_model.payloads)
+    retry_of(world, JOB_ID, "proc-2")
+    run = await world_run(world, "proc-2")
+
+    done = world.jobs["proc-2"]
+    assert done.status is JobStatus.SUCCEEDED and done.completed_steps == list(STEPS)
+    assert "summary_activity" in run.calls and "extract_group_activity" in run.calls
+    assert "index_activity" not in run.calls and len(world.index.docs) == docs
+    assert len(world.field_model.payloads) > extraction_calls
+    assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
+
+    # Under the current policy the next retry reuses what is recorded.
+    retry_of(world, "proc-2", "proc-3")
+    again = await world_run(world, "proc-3")
+    assert not any(c in again.calls for c in ("summary_activity", "extract_group_activity"))
 
 
 async def test_a_cancel_during_template_parsing_is_honoured_before_any_other_work(
