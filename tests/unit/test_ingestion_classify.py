@@ -68,6 +68,23 @@ def test_uses_filename_for_document_number_and_revision_fallback() -> None:
     assert classified[0].doc_type == "datasheet"
 
 
+def test_title_decides_the_type_not_incidental_words_in_the_body() -> None:
+    contract_body = "GENERAL TERMS AND CONDITIONS FOR PURCHASE\n" + (
+        "See drawing and standard. " * 40
+    )
+    texts = {
+        "f1": contract_body,
+        "f2": "GENERAL\u00a0TERMS\u2011AND CONDITIONS",
+        "f3": "Notes\n" + "x" * 2500 + " drawing standard",
+        "f4": "Procedure for information and performance",
+    }
+    files = [_file(f"f{i}", f"doc{i}.pdf", str(i)) for i in (1, 2, 3, 4)]
+
+    types = {f.id: f.doc_type for f in classify_prepared_files(files, texts)}
+
+    assert types == {"f1": "terms", "f2": "terms", "f3": "other", "f4": "other"}
+
+
 def test_words_starting_with_rev_are_not_read_as_revisions() -> None:
     texts = {
         "f1": "Issued for REVIEW. Revision history follows. REVISION OF this standard. Rev B1",
