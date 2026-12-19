@@ -22,7 +22,11 @@ whose first cell is empty or only a VTA/VTC marker is a blank row under its colu
 blank row with no column labels at all is reported as skipped. In an entry list a prefilled
 identifier (item number) is kept: the entry is the run of writable cells after it. Fields of
 a single table column carry the ``cell_`` id prefix, so a price column titled "Alternative" is
-never taken for a deviation entry.
+never taken for a deviation entry. A table whose rows omit grid cells (Word ``gridBefore`` /
+``gridAfter``) cannot be aligned with its labels and is skipped as a whole and reported. When
+every response cell of a row is skipped, its comment cell is never promoted to the answer. A
+first row is a heading only when it is followed by an open row, or by an unlabelled open row
+past prefilled rows; otherwise the table stays unmapped and its rows are reported.
 Tables and paragraphs are counted in document order among body-level elements only.
 
 A readable form with no fillable position (static text only, or every row ambiguous) is a valid
@@ -86,6 +90,13 @@ _MERGED_REASON = (
 )
 _VMERGED_REASON = "cell is merged across several rows, so no single row owns it; no target guessed"
 _NO_LABEL_REASON = "row has no label and no column header saying what to enter; no target guessed"
+_COMMENT_ONLY_REASON = (
+    "comment cell is not used as the answer while the response cell of its row was skipped"
+)
+_GRID_REASON = (
+    "table rows omit grid cells, so cells cannot be aligned with their column labels; "
+    "table not mapped"
+)
 # Field ids of cells named by a column header; these are ordinary answers, never entry rows.
 CELL_FIELD_PREFIX = "cell_"
 
@@ -318,6 +329,14 @@ class _Parser:
         n_rows = len(table.rows)
         if n_rows == 0 or len(table.columns) == 0:
             return
+        if self._irregular(table):
+            n = max(len(_row_cells(table, r)) for r in range(n_rows))
+            self.skipped.append(
+                SkippedRow(
+                    f"table{t_no}/row1/col1:{n}", self._table_label(t_no, section_id), _GRID_REASON
+                )
+            )
+            return
         first = [_text(c) for c in _row_cells(table, 0)]
         n_cols = len(first)
         has_header = (
@@ -338,6 +357,15 @@ class _Parser:
         self._rows(t_no, table, first if has_header else None, body_rows, section_id)
 
     @staticmethod
+    def _irregular(table: Table) -> bool:
+        """Rows that omit grid cells cannot be aligned with the header by column position."""
+        widths = {len(_row_cells(table, r)) for r in range(len(table.rows))}
+        omitted = any(
+            row._tr.xpath("./w:trPr/w:gridBefore | ./w:trPr/w:gridAfter") for row in table.rows
+        )
+        return len(widths) > 1 or omitted
+
+    @staticmethod
     def _contiguous(cols: list[int]) -> bool:
         return cols == list(range(cols[0], cols[-1] + 1))
 
@@ -345,13 +373,18 @@ class _Parser:
     def _looks_like_header(table: Table, first: list[str]) -> bool:
         """Header = filled first row followed by a row whose value cells are not all filled.
 
-        Fully prefilled rows may sit between the header and the first blank one, but then the
-        labels must be distinct; otherwise the first row could just as well be data.
+        A header directly above that row is accepted as before. Past fully prefilled rows the
+        open row must itself carry no label (nothing but empty cells or VTA/VTC markers) and the
+        labels must be distinct: a labelled open row could just as well be one more data row of
+        a headerless table, so the table is then left unmapped and reported.
         """
         for r in range(1, len(table.rows)):
             nxt = [_text(c) for c in _row_cells(table, r)]
             if not all(nxt[1:]) or not any(nxt):
-                return r == 1 or len({h.casefold() for h in first}) == len(first)
+                if r == 1:
+                    return True
+                unlabelled = all(not t or _is_marker(t) for t in nxt)
+                return unlabelled and len({h.casefold() for h in first}) == len(first)
         return False
 
     def _questionnaire(
@@ -497,7 +530,14 @@ class _Parser:
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
             self.skipped.append(SkippedRow(loc, row_label, reason))
             return
-        spans, _ = self._drop_unmappable(t_no, r, row_label, cells, header, _spans(cells, 0))
+        spans, dropped = self._drop_unmappable(t_no, r, row_label, cells, header, _spans(cells, 0))
+        if dropped:
+            # a comment cell is not a substitute answer once a response cell was rejected
+            for s in spans:
+                if _is_comment(header[s[0]]) and self._writable(cells[s[0]]):
+                    loc = _span_location(t_no, r + 1, s)
+                    self.skipped.append(SkippedRow(loc, row_label, _COMMENT_ONLY_REASON))
+            spans = [s for s in spans if not _is_comment(header[s[0]])]
         labels = [header[s[0]].casefold() for s in spans]
         if len(set(labels)) != len(labels):
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
@@ -565,7 +605,8 @@ class _Parser:
         # the column label names the response whenever the row has several answer columns
         named = header is not None and sum(not _is_comment(header[s[0]]) for s in spans) > 1
         spans, dropped = self._drop_unmappable(t_no, r, label, cells, header, spans)
-        if dropped and not spans:
+        if dropped and not any(not (header and _is_comment(header[s[0]])) for s in spans):
+            # every response position was rejected: a comment cell is not a substitute answer
             return
         targets = self._value_targets(texts, header, spans)
         if isinstance(targets, str):

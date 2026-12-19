@@ -454,3 +454,67 @@ def test_advice_marker_in_comment_column_belongs_to_every_response_in_the_row() 
     assert sorted((m.field_id, m.location) for m in result.markers) == sorted(
         (f.field_id, "table1/row2/col4") for f in result.schema.fields
     )
+
+
+def test_table_with_omitted_grid_cells_is_reported_not_crashed() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Contacts")
+        t = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Role", "Name", "Phone", "Email")):
+            t.cell(0, i).text = h
+        t.cell(1, 0).text = "Lead"
+        tr = t.rows[0]._tr
+        tr.remove(tr.tc_lst[3])
+        doc.add_paragraph("Team")
+        _header_table(doc, "Team", ("Role", "Name", "Phone"), 1)
+
+    result = parse_docx_form(_build(build), "t")
+    assert [s.location for s in result.skipped] == ["table1/row1/col1:4"]
+    assert "omit grid cells" in result.skipped[0].reason
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Team: Role", "table2/row2/col1"),
+        ("Team: Name", "table2/row2/col2"),
+        ("Team: Phone", "table2/row2/col3"),
+    ]
+
+
+def test_rejected_response_spans_do_not_promote_the_comments_cell() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Limits")
+        t = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Parameter", "Min", "Max", "Comments")):
+            t.cell(0, i).text = h
+        t.cell(1, 0).text = "Pressure"
+        t.cell(1, 1).merge(t.cell(1, 2))
+        t.cell(2, 1).merge(t.cell(2, 2))
+        t.cell(2, 0).text = "VTA"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Limits row 2: Parameter", "table1/row3/col1")
+    ]
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row2/col2:3", "Pressure"),
+        ("table1/row3/col2:3", "Limits row 2"),
+        ("table1/row3/col4", "Limits row 2"),
+    ]
+    assert "different labels" in result.skipped[0].reason
+    assert "comment cell" in result.skipped[2].reason
+
+
+def test_populated_data_rows_are_not_promoted_to_a_header() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("People")
+        t = doc.add_table(rows=3, cols=3)
+        for r, row in enumerate((("Acme", "1 Main Street", "Jo"), ("Beta", "2 High Road", "Al"))):
+            for i, v in enumerate(row):
+                t.cell(r, i).text = v
+        t.cell(2, 0).text = "Contact"
+
+    result = parse_docx_form(_build(build), "t")
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == [
+        "table1/row1/col1:3",
+        "table1/row2/col1:3",
+        "table1/row3/col1:3",
+    ]
