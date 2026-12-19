@@ -17,13 +17,17 @@ Pure counting: nothing here reads or logs document content.
 
 from __future__ import annotations
 
+import io
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-from src.shared.schemas import FieldSchema, FieldValue, Status
-from src.templates.docx_parser import DocxFormParse
+from docx import Document
+
+from src.shared.schemas import ExpectedType, FieldSchema, FieldValue, Status
+from src.templates.docx_parser import DocxFormParse, resolve_location
 from src.templates.xlsx_parser import ParsedXlsxTemplate
+from src.writers.docx_writer import ROW_SEPARATOR, is_writable_cell
 
 SlotKey = tuple[str, str | None]
 
@@ -35,11 +39,16 @@ _BLANK = re.compile(r"[\s_.\-]*")
 _PLACEHOLDER_TEXT = {"tbd", "[tbd]", "vta", "vtc", "[not specified]", "[manufacturer decision]"}
 
 
+def _segment_is_substantive(text: str) -> bool:
+    return not _BLANK.fullmatch(text) and text.strip().lower() not in _PLACEHOLDER_TEXT
+
+
 def is_substantive(value: str | None) -> bool:
-    """False for empty text, fill-in blanks (``____``, ``-``) and known placeholder words."""
-    if value is None or _BLANK.fullmatch(value):
-        return False
-    return value.strip().lower() not in _PLACEHOLDER_TEXT
+    """True when some segment is real text. Segments are the tab-separated cells of a DOCX row,
+    so a row made only of blanks and placeholders (``[TBD]<TAB>____``) is not an answer."""
+    return value is not None and any(
+        _segment_is_substantive(part) for part in value.split(ROW_SEPARATOR)
+    )
 
 
 @dataclass(frozen=True)
@@ -125,11 +134,30 @@ def xlsx_coverage(
 
 
 def docx_coverage(
+    template: bytes,
     parse: DocxFormParse,
     values: Sequence[FieldValue],
     written: Collection[str],
 ) -> TemplateCoverage:
-    """``written`` is ``DocxWriteResult.written`` (field ids; DOCX fields have no line items)."""
+    """``template`` is the original DOCX and ``written`` is ``DocxWriteResult.written``.
+
+    A choice field whose cells already hold Contractor text (for example a Yes/No row with an
+    ``X``) needs no new answer: it leaves the denominator and is counted as a skipped location.
+    Choices with only a VTA/VTC marker are open and stay in, as do rows the writer refused.
+    """
+    prefilled = _prefilled_fields(template, parse)
     keys = {(field_id, None) for field_id in written}
-    required = [(f.field_id, None) for f in parse.schema.fields]
-    return _count(required, values, keys, len(parse.skipped))
+    required = [(f.field_id, None) for f in parse.schema.fields if f.field_id not in prefilled]
+    return _count(required, values, keys, len(parse.skipped) + len(prefilled))
+
+
+def _prefilled_fields(template: bytes, parse: DocxFormParse) -> set[str]:
+    doc = Document(io.BytesIO(template))
+    prefilled: set[str] = set()
+    for fdef in parse.schema.fields:
+        if fdef.expected_type is not ExpectedType.CHOICE:
+            continue
+        target = resolve_location(doc, fdef.location)
+        if isinstance(target, list) and not all(is_writable_cell(cell) for cell in target):
+            prefilled.add(fdef.field_id)
+    return prefilled

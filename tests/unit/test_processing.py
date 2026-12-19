@@ -1274,6 +1274,46 @@ async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
     )
 
 
+async def test_same_named_templates_get_distinct_coverage_rows(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_b_docx_form")
+    original = next(f for f in world.package.files if f.role is FileRole.TEMPLATE_TO_FILL)
+    copy = original.model_copy(update={"id": "t-copy", "name": f"other/{original.name}"})
+    world.package.files.append(copy)
+    world.prepared[copy.id] = world.prepared[original.id]
+    await world_run(world)
+    assert world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    labels = [r.cells[0].text for r in report.tables[0].rows[1:-1]]
+    expected = {name for _, name in output_names(world.package.files).values()}
+    assert len(labels) == 2 and set(labels) == expected
+
+
+async def test_a_template_without_detected_slots_reports_not_applicable_coverage(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import src.functions.processing as processing
+
+    real = processing.parse_template
+
+    def no_slots(file: PackageFile, data: bytes) -> Any:
+        template = real(file, data)
+        assert template.xlsx is not None
+        template.xlsx.schema.fields.clear()
+        template.xlsx.slots.clear()
+        return template
+
+    world = build_world("package_a_xlsx_quote")
+    monkeypatch.setattr(processing, "parse_template", no_slots)
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    rows = [[c.text for c in r.cells] for r in report.tables[0].rows]
+    assert rows[1][1] == "0" and rows[1][6] == "N/A"
+    assert rows[-1][0] == "Package total" and rows[-1][6] == "N/A"
+
+
 async def test_unplaced_drafts_and_form_notes_reach_the_downloadable_report(
     world_run: Callable[..., Any],
 ) -> None:

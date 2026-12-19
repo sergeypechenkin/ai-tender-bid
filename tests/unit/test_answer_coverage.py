@@ -104,10 +104,40 @@ def test_docx_counts_choice_once_and_skips_withheld_marker_values() -> None:
                    status=Status.MANUFACTURER_DECISION),
     ]  # fmt: skip
     result = write_docx_form(docx_helpers.FIXTURE, parsed, values)
-    coverage = docx_coverage(parsed, values, result.written)
+    coverage = docx_coverage(docx_helpers.FIXTURE.read_bytes(), parsed, values, result.written)
     assert coverage.required == len(parsed.schema.fields)
     assert (coverage.extracted, coverage.suggested) == (2, 0)
     assert coverage.skipped == len(parsed.skipped)
+
+
+def test_docx_prefilled_choice_leaves_the_denominator_but_open_and_refused_slots_stay() -> None:
+    parsed = parse_docx_form(docx_helpers.FIXTURE, "tpl-1")
+    data, p = docx_helpers._modified(
+        parsed, lambda d: d.tables[1].cell(1, 2).paragraphs[0].add_run("X")
+    )
+    prefilled = docx_helpers._id(p, "table2/row2/col2:3")
+    open_choice = docx_helpers._id(p, "table2/row3/col2:3")
+    values = [
+        docx_helpers._extracted(prefilled, "Yes"),
+        docx_helpers._extracted(open_choice, "Yes"),
+    ]
+    result = write_docx_form(data, p, values)
+    coverage = docx_coverage(data, p, values, result.written)
+    assert coverage.required == len(p.schema.fields) - 1
+    assert coverage.skipped == len(p.skipped) + 1
+    assert coverage.extracted == 1
+
+
+def test_docx_row_with_a_prefilled_cell_stays_required_when_the_writer_refuses_it() -> None:
+    parsed = parse_docx_form(docx_helpers.FIXTURE, "tpl-1")
+    data, p = docx_helpers._modified(
+        parsed, lambda d: d.tables[3].cell(1, 2).paragraphs[0].add_run("Pre")
+    )
+    row = docx_helpers._id(p, "table4/row2/col1:4")
+    values = [docx_helpers._extracted(row, "1\t2\t3\t4")]
+    result = write_docx_form(data, p, values)
+    coverage = docx_coverage(data, p, values, result.written)
+    assert (coverage.required, coverage.answered) == (len(p.schema.fields), 0)
 
 
 def test_zero_slots_is_not_applicable_and_package_totals_sum_slot_counts() -> None:
@@ -132,6 +162,8 @@ def test_zero_slots_is_not_applicable_and_package_totals_sum_slot_counts() -> No
         ("[TBD]", False),
         ("VTA", False),
         ("[Not specified]", False),
+        ("[TBD]\t[Not specified]\t____\tVTC", False),
+        ("[TBD]\t12 mm\t____\tVTC", True),
         ("N/A", True),
         ("0", True),
         ("Yes", True),

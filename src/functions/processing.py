@@ -968,7 +968,9 @@ def _fill_template(
         return result.content, xlsx_coverage(template.xlsx, values, result.written)
     if template.docx is not None:
         docx_result = write_docx_form(template.data, template.docx, values)
-        return docx_result.content, docx_coverage(template.docx, values, docx_result.written)
+        return docx_result.content, docx_coverage(
+            template.data, template.docx, values, docx_result.written
+        )
     raise ValueError("Unsupported template format")
 
 
@@ -999,6 +1001,7 @@ async def write_report(
         values: list[FieldValue] = []
         labels: dict[str, str] = {}
         coverage: list[tuple[str, TemplateCoverage]] = []
+        names = output_names(package.files)
         notes: list[str] = list(summary.notes)
         notes.extend(
             i.message for i in _job_issues(package, await _records(backend.outputs, package.id))
@@ -1018,7 +1021,7 @@ async def write_report(
             )
             notes.extend(answers.notes)
             _, template_coverage = _fill_template(template, answers.values)
-            coverage.append((_safe_stem(file.name), template_coverage))
+            coverage.append((names[file.id][1], template_coverage))
         content = summary_report_bytes(
             summary.summary, values, labels, drafts=summary.drafts, notes=notes, coverage=coverage
         )
