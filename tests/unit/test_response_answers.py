@@ -718,3 +718,87 @@ def test_only_text_fields_asking_for_deviations_accept_drafts() -> None:
     assert not is_deviation_field(fd("Clarification due date", ExpectedType.DATE))
     assert not is_deviation_field(fd("Contact person for clarifications"))
     assert not is_deviation_field(fd("Any deviations?", ExpectedType.CHOICE))
+
+
+def test_deviation_row_with_merged_cells_gets_one_segment_per_distinct_cell() -> None:
+    from docx import Document
+
+    doc = Document()
+    doc.add_paragraph("Deviations")
+    t = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(("Item", "Clause", "Deviation", "Justification")):
+        t.cell(0, i).text = h
+    t.cell(1, 2).merge(t.cell(1, 3))
+    buf = io.BytesIO()
+    doc.save(buf)
+    template = buf.getvalue()
+
+    parse = parse_docx_form(template, "bid")
+    headers = docx_row_headers(template, parse.schema)
+    placement = place_drafts(parse.schema.fields, [_draft("deviation", 1)], headers)
+    result = write_docx_form(template, parse, list(placement.values.values()))
+
+    fid = parse.schema.fields[0].field_id
+    assert result.written == [fid] and not result.withheld
+    row = Document(io.BytesIO(result.content)).tables[0].rows[1].cells
+    assert [c.text for c in row[:2]] == ["Draft 1", "4.2"]
+    assert row[2].text.startswith("[DRAFT - deviation]") and "Quote:" in row[2].text
+    assert row[2]._tc is row[3]._tc
+
+
+def _place(build: Any) -> tuple[Any, Any, Any]:
+    doc = Document()
+    build(doc)
+    buf = io.BytesIO()
+    doc.save(buf)
+    template = buf.getvalue()
+    parse = parse_docx_form(template, "bid")
+    headers = docx_row_headers(template, parse.schema)
+    placement = place_drafts(parse.schema.fields, [_draft("deviation", 1)], headers)
+    result = write_docx_form(template, parse, list(placement.values.values()))
+    return parse, placement, Document(io.BytesIO(result.content)).tables[0]
+
+
+def test_clause_and_deviation_merged_into_one_cell_still_get_the_draft() -> None:
+    def build(doc: Any) -> None:
+        doc.add_paragraph("Deviations")
+        t = doc.add_table(rows=2, cols=3)
+        for i, h in enumerate(("Item", "Clause", "Deviation")):
+            t.cell(0, i).text = h
+        t.cell(1, 1).merge(t.cell(1, 2))
+
+    _, placement, table = _place(build)
+    assert not placement.unplaced
+    row = table.rows[1].cells
+    assert row[0].text == "Draft 1"
+    assert row[1].text.startswith("4.2; [DRAFT - deviation]") and row[1]._tc is row[2]._tc
+
+
+def test_prefilled_item_number_is_kept_and_drafts_go_to_the_other_cells() -> None:
+    def build(doc: Any) -> None:
+        doc.add_paragraph("Deviations")
+        t = doc.add_table(rows=2, cols=4)
+        for i, h in enumerate(("No.", "Clause", "Deviation", "Justification")):
+            t.cell(0, i).text = h
+        t.cell(1, 0).text = "1"
+
+    parse, placement, table = _place(build)
+    assert [f.location for f in parse.schema.fields] == ["table1/row2/col2:4"]
+    assert not placement.unplaced
+    row = table.rows[1].cells
+    assert row[0].text == "1" and row[1].text == "4.2"
+    assert row[2].text.startswith("[DRAFT - deviation]") and "Quote:" in row[3].text
+
+
+def test_alternative_price_column_is_never_a_draft_target() -> None:
+    def build(doc: Any) -> None:
+        doc.add_paragraph("Prices")
+        t = doc.add_table(rows=2, cols=3)
+        for i, h in enumerate(("Item", "Alternative", "Price")):
+            t.cell(0, i).text = h
+
+    parse, placement, _ = _place(build)
+    assert len(parse.schema.fields) == 3
+    assert not any(is_deviation_field(f) for f in parse.schema.fields)
+    assert all(v.value is None for v in placement.values.values())
+    assert [d.title for d in placement.unplaced] == ["Draft 1"]

@@ -21,7 +21,7 @@ Each step shows progress and errors. Preparation and processing show a stage lis
 
 ## 5. Read the outputs
 Download from the package page once the run has succeeded:
-- **Filled templates** (XLSX) and **draft answers** (DOCX forms) keep the Contractor's layout. Provenance is in cell or paragraph comments and in a `Sources & Issues` sheet or appendix. Cells holding Contractor text or formulas are never overwritten; original `VTA`/`VTC` markers are kept.
+- **Filled templates** (XLSX) and **draft answers** (DOCX forms) keep the Contractor's layout. Provenance is in cell or paragraph comments and in a `Sources & Issues` sheet or appendix; in a DOCX the appendix has an `Outcome` column that says whether each value was written to the form or only proposed (with the reason). In a DOCX row with several answer columns each labelled cell is filled on its own, and a row that cannot be mapped without guessing is left untouched and listed in the issues. Cells holding Contractor text or formulas are never overwritten; original `VTA`/`VTC` markers are kept.
 - **Tender summary and risk report** (DOCX): key dates, validity, guarantees, liquidated damages, Incoterms, SDRL, `VTA`/`VTC` items, conflicts, `manufacturer_decision` items, risks and draft deviations or clarifications. Anything without a source is shown as "No source cited".
 
 ## 6. Status colours

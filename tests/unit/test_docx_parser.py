@@ -89,11 +89,11 @@ def _add_text(doc: DocxDocument) -> None:
     doc.add_paragraph("Just text.")
 
 
-def test_rejects_invalid_and_empty_documents() -> None:
+def test_rejects_malformed_documents_but_static_only_form_is_an_empty_schema() -> None:
     with pytest.raises(DocxFormError):
         parse_docx_form(b"not a docx", "t")
-    with pytest.raises(DocxFormError):
-        parse_docx_form(_build(_add_text), "t")
+    result = parse_docx_form(_build(_add_text), "t")
+    assert result.schema.fields == [] and result.skipped == []
 
 
 def test_marker_cell_stays_the_write_target_and_is_preserved() -> None:
@@ -171,7 +171,350 @@ def test_ambiguous_unheaded_row_is_skipped_not_assigned_to_blank_neighbour() -> 
         t = doc.add_table(rows=2, cols=3)
         t.cell(0, 0).text, t.cell(0, 1).text = "Contractor ref", "REF-123"
         t.cell(1, 0).text = "Contact"
+        t2 = doc.add_table(rows=1, cols=2)
+        t2.cell(0, 0).text = "Phone"
 
     result = parse_docx_form(_build(build), "t")
-    assert [f.label for f in result.schema.fields] == ["Contact"]
-    assert [s.label for s in result.skipped] == ["Contractor ref"]
+    assert [f.label for f in result.schema.fields] == ["Phone"]
+    assert [
+        (s.label, "no target guessed" in s.reason or "prefilled" in s.reason)
+        for s in result.skipped
+    ] == [
+        ("Contractor ref", True),
+        ("Contact", True),
+    ]
+    assert "no distinct column labels" in result.skipped[1].reason
+
+
+def _labelled_form(doc: DocxDocument) -> None:
+    doc.add_paragraph("Manufacturer details")
+    t = doc.add_table(rows=2, cols=4)
+    for i, h in enumerate(("Company", "Address", "Contact person", "E-mail")):
+        t.cell(0, i).text = h
+    t.cell(1, 3).text = "VTA"
+    doc.add_paragraph("Pricing")
+    p = doc.add_table(rows=3, cols=3)
+    for i, h in enumerate(("Parameter", "Min", "Max")):
+        p.cell(0, i).text = h
+    p.cell(1, 0).text = "Set pressure"
+    p.cell(2, 0).text, p.cell(2, 1).text = "Temperature", "-10"
+
+
+def test_separately_labelled_blank_row_cells_are_separate_fields() -> None:
+    result = parse_docx_form(_build(_labelled_form), "t")
+    by_label = {f.label: f for f in result.schema.fields}
+    assert by_label["Manufacturer details: Company"].location == "table1/row2/col1"
+    assert by_label["Manufacturer details: Contact person"].location == "table1/row2/col3"
+    assert by_label["Manufacturer details: E-mail"].location == "table1/row2/col4"
+    assert by_label["Manufacturer details: Address"].location == "table1/row2/col2"
+    assert [(m.location, m.text) for m in result.markers] == [("table1/row2/col4", "VTA")]
+
+
+def test_labelled_value_row_gets_one_field_per_empty_labelled_column() -> None:
+    result = parse_docx_form(_build(_labelled_form), "t")
+    by_label = {f.label: f for f in result.schema.fields}
+    assert by_label["Set pressure - Min"].location == "table2/row2/col2"
+    assert by_label["Set pressure - Max"].location == "table2/row2/col3"
+    # a prefilled neighbour under distinct labels is kept and not a target
+    assert "Temperature - Min" not in by_label
+    assert by_label["Temperature - Max"].location == "table2/row3/col3"
+
+
+def test_merged_cells_stay_one_field_and_duplicate_labels_are_not_guessed() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Open points")
+        u = doc.add_table(rows=2, cols=3)
+        for i, h in enumerate(("Topic", "Answer", "Answer")):
+            u.cell(0, i).text = h
+        doc.add_paragraph("Team")
+        v = doc.add_table(rows=2, cols=3)
+        for i, h in enumerate(("Role", "Name", "Phone")):
+            v.cell(0, i).text = h
+        v.cell(1, 1).merge(v.cell(1, 2))
+
+    result = parse_docx_form(_build(build), "t")
+    locs = {f.label: f.location for f in result.schema.fields}
+    assert locs == {"Team: Role": "table2/row2/col1"}
+    assert [s.location for s in result.skipped] == ["table1/row2/col1:3", "table2/row2/col2:3"]
+    assert "not distinct" in result.skipped[0].reason
+    assert "different labels" in result.skipped[1].reason
+
+
+def test_merged_span_with_one_effective_label_stays_a_field_and_conflict_spares_neighbours() -> (
+    None
+):
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Team")
+        t = doc.add_table(rows=2, cols=4)
+        for i, h in enumerate(("Role", "Name", "Name", "Phone")):
+            t.cell(0, i).text = h
+        t.cell(1, 1).merge(t.cell(1, 2))
+        doc.add_paragraph("Contacts")
+        u = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Role", "Name", "Phone", "Email")):
+            u.cell(0, i).text = h
+        u.cell(1, 0).text = "Manager"
+        u.cell(1, 1).merge(u.cell(1, 2))
+        u.cell(2, 0).text = "Lead"
+        u.cell(2, 1).merge(u.cell(2, 2))
+
+    result = parse_docx_form(_build(build), "t")
+    locs = {f.label: f.location for f in result.schema.fields}
+    assert locs == {
+        "Team: Role": "table1/row2/col1",
+        "Team: Name": "table1/row2/col2:3",
+        "Team: Phone": "table1/row2/col4",
+        "Manager - Email": "table2/row2/col4",
+        "Lead - Email": "table2/row3/col4",
+    }
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table2/row2/col2:3", "Manager"),
+        ("table2/row3/col2:3", "Lead"),
+    ]
+    assert all("different labels" in s.reason for s in result.skipped)
+
+
+def test_header_is_recognised_from_a_later_blank_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Registered office")
+        t = doc.add_table(rows=3, cols=3)
+        for i, h in enumerate(("Company", "Address", "Contact")):
+            t.cell(0, i).text = h
+        for i, v in enumerate(("Acme", "1 Main Street", "Jo")):
+            t.cell(1, i).text = v
+        doc.add_paragraph("Ambiguous")
+        u = doc.add_table(rows=3, cols=3)
+        for r, row in enumerate((("Topic", "Answer", "Answer"), ("a", "b", "c"))):
+            for i, v in enumerate(row):
+                u.cell(r, i).text = v
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Registered office row 2: Company", "table1/row3/col1"),
+        ("Registered office row 2: Address", "table1/row3/col2"),
+        ("Registered office row 2: Contact", "table1/row3/col3"),
+    ]
+    # the prefilled row is reported untouched; the second table repeats a label, so its first
+    # row is not trusted as a heading and nothing in it becomes a target
+    assert [s.location for s in result.skipped] == [
+        "table1/row2/col1:3",
+        "table2/row1/col1:3",
+        "table2/row2/col1:3",
+        "table2/row3/col1:3",
+    ]
+
+
+def _header_table(doc: DocxDocument, title: str, headers: tuple[str, ...], rows: int) -> None:
+    doc.add_paragraph(title)
+    t = doc.add_table(rows=rows + 1, cols=len(headers))
+    for i, h in enumerate(headers):
+        t.cell(0, i).text = h
+
+
+def test_form_with_only_ambiguous_rows_is_an_empty_schema_with_skipped_reasons() -> None:
+    result = parse_docx_form(
+        _build(lambda d: _header_table(d, "Notes", ("Topic", "Answer", "Answer"), 1)), "t"
+    )
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == ["table1/row2/col1:3"]
+    assert "not distinct" in result.skipped[0].reason
+
+
+def test_each_row_of_a_mixed_table_is_mapped_on_its_own() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Company", ("Company", "Address", "Contact"), 3)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Manufacturer"  # label row: both empty cells are separate responses
+        t.cell(2, 1).text = "Prefilled address"  # no label, one prefilled cell
+        # row 3 is fully blank
+
+    result = parse_docx_form(_build(build), "t")
+    locs = {f.label: f.location for f in result.schema.fields}
+    assert locs == {
+        "Manufacturer - Address": "table1/row2/col2",
+        "Manufacturer - Contact": "table1/row2/col3",
+        "Company row 2: Company": "table1/row3/col1",
+        "Company row 2: Contact": "table1/row3/col3",
+        "Company row 3: Company": "table1/row4/col1",
+        "Company row 3: Address": "table1/row4/col2",
+        "Company row 3: Contact": "table1/row4/col3",
+    }
+    assert result.skipped == []
+
+
+def test_grouped_entry_table_is_recognised_from_its_columns_without_a_heading() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Section 7", ("Item", "Clause", "Deviation", "Justification"), 2)
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == [
+        "table1/row2/col1:4",
+        "table1/row3/col1:4",
+    ]
+    assert all("deviation" in f.label.lower() for f in result.schema.fields)
+    # a pricing-style table that merely has an "Alternative" column stays per cell
+    plain = parse_docx_form(
+        _build(lambda d: _header_table(d, "Prices", ("Item", "Alternative", "Price"), 1)), "t"
+    )
+    assert len(plain.schema.fields) == 3
+
+
+def test_vertically_merged_response_cell_is_reported_not_written_per_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Team", ("Role", "Name", "Phone"), 2)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Lead"
+        t.cell(2, 0).text = "Deputy"
+        t.cell(1, 1).merge(t.cell(2, 1))
+
+    result = parse_docx_form(_build(build), "t")
+    assert {f.label: f.location for f in result.schema.fields} == {
+        "Lead - Phone": "table1/row2/col3",
+        "Deputy - Phone": "table1/row3/col3",
+    }
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row2/col2", "Lead"),
+        ("table1/row3/col2", "Deputy"),
+    ]
+    assert all("several rows" in s.reason for s in result.skipped)
+
+
+def test_marker_in_first_cell_does_not_hide_the_company_response() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Company", ("Company", "Address", "Contact"), 1)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "VTA"
+        t.cell(1, 1).text = "Prefilled address"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Company: Company", "table1/row2/col1"),
+        ("Company: Contact", "table1/row2/col3"),
+    ]
+    assert [(m.field_id, m.location, m.text) for m in result.markers] == [
+        ("cell_company_company", "table1/row2/col1", "VTA")
+    ]
+    assert result.skipped == []
+
+
+def test_numbered_entry_rows_stay_grouped_and_keep_the_prefilled_number() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Section 7", ("Item", "Clause", "Deviation", "Justification"), 3)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "1"
+        t.cell(2, 0).text = "2"
+        t.cell(2, 2).text = "4.1"  # prefilled cell inside the writable range: reported
+        t.cell(3, 0).text = "3"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == [
+        "table1/row2/col2:4",
+        "table1/row4/col2:4",
+    ]
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row3/col1:4", "Section 7 - deviation row 2")
+    ]
+
+
+def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> None:
+    for headers in (("Item", "Alternative reference", "Price"), ("Item", "Alternative", "Price")):
+
+        def build(doc: DocxDocument, h: tuple[str, ...] = headers) -> None:
+            _header_table(doc, "Prices", h, 1)
+
+        result = parse_docx_form(_build(build), "t")
+        assert [f.location for f in result.schema.fields] == [
+            "table1/row2/col1",
+            "table1/row2/col2",
+            "table1/row2/col3",
+        ]
+        assert all(f.field_id.startswith("cell_") for f in result.schema.fields)
+
+
+def test_blank_rows_without_any_header_are_reported() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Notes")
+        doc.add_table(rows=2, cols=2)
+
+    result = parse_docx_form(_build(build), "t")
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == ["table1/row1/col1:2", "table1/row2/col1:2"]
+    assert all("no label" in s.reason for s in result.skipped)
+
+
+def test_advice_marker_in_comment_column_belongs_to_every_response_in_the_row() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Data", ("Parameter", "Min", "Max", "Comments"), 1)
+        t = doc.tables[0]
+        t.cell(1, 0).text = "Set pressure"
+        t.cell(1, 3).text = "VTA"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == ["table1/row2/col2", "table1/row2/col3"]
+    assert sorted((m.field_id, m.location) for m in result.markers) == sorted(
+        (f.field_id, "table1/row2/col4") for f in result.schema.fields
+    )
+
+
+def test_table_with_omitted_grid_cells_is_reported_not_crashed() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Contacts")
+        t = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Role", "Name", "Phone", "Email")):
+            t.cell(0, i).text = h
+        t.cell(1, 0).text = "Lead"
+        tr = t.rows[0]._tr
+        tr.remove(tr.tc_lst[3])
+        doc.add_paragraph("Team")
+        _header_table(doc, "Team", ("Role", "Name", "Phone"), 1)
+
+    result = parse_docx_form(_build(build), "t")
+    assert [s.location for s in result.skipped] == ["table1/row1/col1:4"]
+    assert "omit grid cells" in result.skipped[0].reason
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Team: Role", "table2/row2/col1"),
+        ("Team: Name", "table2/row2/col2"),
+        ("Team: Phone", "table2/row2/col3"),
+    ]
+
+
+def test_rejected_response_spans_do_not_promote_the_comments_cell() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("Limits")
+        t = doc.add_table(rows=3, cols=4)
+        for i, h in enumerate(("Parameter", "Min", "Max", "Comments")):
+            t.cell(0, i).text = h
+        t.cell(1, 0).text = "Pressure"
+        t.cell(1, 1).merge(t.cell(1, 2))
+        t.cell(2, 1).merge(t.cell(2, 2))
+        t.cell(2, 0).text = "VTA"
+
+    result = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in result.schema.fields] == [
+        ("Limits row 2: Parameter", "table1/row3/col1")
+    ]
+    assert [(s.location, s.label) for s in result.skipped] == [
+        ("table1/row2/col2:3", "Pressure"),
+        ("table1/row3/col2:3", "Limits row 2"),
+        ("table1/row3/col4", "Limits row 2"),
+    ]
+    assert "different labels" in result.skipped[0].reason
+    assert "comment cell" in result.skipped[2].reason
+
+
+def test_populated_data_rows_are_not_promoted_to_a_header() -> None:
+    def build(doc: DocxDocument) -> None:
+        doc.add_paragraph("People")
+        t = doc.add_table(rows=3, cols=3)
+        for r, row in enumerate((("Acme", "1 Main Street", "Jo"), ("Beta", "2 High Road", "Al"))):
+            for i, v in enumerate(row):
+                t.cell(r, i).text = v
+        t.cell(2, 0).text = "Contact"
+
+    result = parse_docx_form(_build(build), "t")
+    assert result.schema.fields == []
+    assert [s.location for s in result.skipped] == [
+        "table1/row1/col1:3",
+        "table1/row2/col1:3",
+        "table1/row3/col1:3",
+    ]
