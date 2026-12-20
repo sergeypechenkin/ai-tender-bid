@@ -930,8 +930,9 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
 
 
+@pytest.mark.parametrize("older", [b"1", b"2", b"3"])
 async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
-    world_run: Callable[..., Any],
+    world_run: Callable[..., Any], older: bytes
 ) -> None:
     world = build_world("package_a_xlsx_quote")
     await world_run(world, after=cancel_after("extract_group_activity"))
@@ -942,7 +943,7 @@ async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
     assert blobs[policy_path(PACKAGE_ID)] == EVIDENCE_POLICY_VERSION.encode()
 
     # Results saved by an earlier release carry no marker for the current policy.
-    blobs[policy_path(PACKAGE_ID)] = b"1"
+    blobs[policy_path(PACKAGE_ID)] = older
     docs, extraction_calls = len(world.index.docs), len(world.field_model.payloads)
     retry_of(world, JOB_ID, "proc-2")
     run = await world_run(world, "proc-2")
@@ -1513,6 +1514,30 @@ async def test_logs_and_job_errors_never_hold_content(
 
 def _file(file_id: str, name: str, role: FileRole = FileRole.TEMPLATE_TO_FILL) -> PackageFile:
     return PackageFile(id=file_id, name=name, sha256="0" * 64, mime_type="x", role=role)
+
+
+def test_grid_without_slots_becomes_a_content_free_job_issue() -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Border, Side
+
+    from src.functions.processing import _grid_issues, parse_template
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for col, head in enumerate(["Section", "Item 1", "Item 2"], 1):
+        ws.cell(1, col, head)
+    ws["A2"] = "Secret-looking lone title"
+    for r in (2, 3, 4):
+        ws.cell(r, 2).border = Border(*(Side(style="thin"),) * 4)
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    file = _file("t1", "forms/Quote.xlsx")
+    issues = _grid_issues(file, parse_template(file, buffer.getvalue()))
+    assert [(i.code, i.path, i.file_id) for i in issues] == [
+        ("template_grid_without_slots", "Sheet!A1:C1", "t1")
+    ]
+    assert "Quote" in issues[0].message and "Secret" not in issues[0].message
 
 
 def test_output_names_are_safe_unique_and_stable() -> None:

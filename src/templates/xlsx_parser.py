@@ -12,6 +12,19 @@ Nothing about a particular template is hard-coded. The parser reads structure on
   mean items are columns (labels down the left); identifier-like keys down the left column mean
   items are rows (fields are the header columns). Each such field is ``per_line_item`` and its
   location is the cell range across the items, e.g. ``Quote!B15:D15``.
+* **Repeated grids** - a lone text line directly above a header row is that grid's title (bold or
+  not) and never gets an input cell beside it. A row that repeats the header row, or a new title,
+  closes the grid so each section keeps its own slots; equal item headers in several grids are
+  table-qualified. Generic headers such as ``Item 1`` only name a slot inside the template; they
+  are not evidence of which source equipment the slot is for.
+* **Label and response columns** - the label column is chosen from the columns left of the first
+  identifier-like item header (blank header cells included): header words come first (unit,
+  section and existing-value columns are context; one column headed "Parameter" or "Field" is the
+  label column), then the text-dense column, ignoring ``____`` placeholders. Columns left of it
+  (section titles) only start sections; the identifier-headed columns right of it (all headers but
+  units when none is identifier-like) are responses. A recognisable grid with blank response
+  cells but no distinguishable label column yields a ``GridWarning`` instead of silently
+  producing no slots (fully prefilled grids are legitimate and only listed in ``skipped``).
 
 Location convention: ``Sheet!A1`` (single cell, merged cells use their top-left cell) or
 ``Sheet!A1:D1`` (line-item range). Sheet names with spaces or punctuation are quoted:
@@ -28,6 +41,7 @@ import hashlib
 import io
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
 
@@ -53,6 +67,17 @@ _NUMBER_WORDS = re.compile(r"\b(qty|quantity|price|cost|amount|weight|total)\b",
 _IGNORED_PAREN = re.compile(r"^(optional|mandatory|required|if applicable|n/a)$", re.I)
 _ID_PREFIXED = re.compile(r"^(item|no|line|pos|position|tag|sl|s/n)[\s.#-]*\d+[a-z]?$", re.I)
 _ID_TOKEN = re.compile(r"^[\w./-]*\d[\w./-]*$")
+# Header words that declare a column's role. A unit or section column is context, never a label
+# or a response; "existing/current" columns hold the Contractor's own values, never labels.
+_UNIT_HEADER = re.compile(r"^(units?|uom|unit of measure(ment)?)$", re.I)
+_CONTEXT_HEADER = re.compile(
+    r"^((sub[\s-]?)?(section|group|category|area)|(existing|current|present|actual)\b.*)$", re.I
+)
+_LABEL_HEADER = re.compile(
+    r"^(parameter|field|property|characteristic|attribute|description|requirement"
+    r"|specification|data)s?\b",
+    re.I,
+)
 
 
 class TemplateParseError(ValueError):
@@ -66,6 +91,14 @@ class SkippedField:
     reason: str
 
 
+@dataclass(frozen=True)
+class GridWarning:
+    """A recognisable response grid whose slots could not be detected safely (never content)."""
+
+    location: str  # the grid's header range
+    message: str
+
+
 @dataclass
 class ParsedXlsxTemplate:
     schema: FieldSchema
@@ -73,6 +106,8 @@ class ParsedXlsxTemplate:
     slots: dict[str, dict[str, str]] = field(default_factory=dict)
     # Labelled cells that were deliberately not made fields (already filled by the Contractor).
     skipped: list[SkippedField] = field(default_factory=list)
+    # Template-level findings: grids with blank response cells but no detected slots.
+    warnings: list[GridWarning] = field(default_factory=list)
 
 
 def parse_xlsx_template(
@@ -141,6 +176,21 @@ def _is_identifier(text: str) -> bool:
     )
 
 
+def is_generic_item(text: str) -> bool:
+    """A positional item name ("Item 1", "No. 2") that only names a slot inside its own grid."""
+    return bool(_ID_PREFIXED.match(_norm(text)))
+
+
+def is_tag_identifier(text: str) -> bool:
+    """An identifier the source documents can use for the item itself (``V-101``, ``PSV-301``).
+
+    Positional names ("Item 1", "2") and template-only headers ("Minimum", "Unit A") are not: they
+    only name a slot of the grid that holds them.
+    """
+    text = _norm(text)
+    return _is_identifier(text) and not _ID_PREFIXED.match(text) and not text.isdigit()
+
+
 def _is_placeholder(value: object) -> bool:
     # blank-looking input boxes such as "____" or "..."; real text (even "TBD") is prefilled
     return isinstance(value, str) and bool(re.fullmatch(r"[\s_.\-]+", value))
@@ -193,6 +243,7 @@ class _Builder:
         self.tables: dict[str, list[tuple[str, str]]] = {}  # table id -> (display key, label)
         self.fields: list[_RawField] = []
         self.skipped: list[SkippedField] = []
+        self.warnings: list[GridWarning] = []
 
     def add_table(self, table_id: str, items: list[tuple[str, str]]) -> None:
         self.tables[table_id] = items
@@ -239,7 +290,11 @@ class _Builder:
                 )
         for raw in self.fields:
             base = _slug(_strip_paren(raw.label)) or _slug(raw.label) or "field"
-            fid = _unique(base, [_slug(raw.sheet) + "_" + base] if multi_sheet else [], field_ids)
+            section_id = section_ids.get(raw.section) if raw.section else None
+            preferred = [_slug(raw.sheet) + "_" + base] if multi_sheet else []
+            if section_id:  # equal labels in repeated grids stay distinct by their section
+                preferred.append(f"{section_id}_{base}")
+            fid = _unique(base, preferred, field_ids)
             synonyms = [
                 s
                 for s in dict.fromkeys([_strip_paren(raw.label), raw.label.lower()])
@@ -254,7 +309,7 @@ class _Builder:
                     unit_hint=raw.unit_hint,
                     synonyms=synonyms,
                     per_line_item=raw.per_item,
-                    section_id=section_ids.get(raw.section) if raw.section else None,
+                    section_id=section_id,
                 )
             )
             if raw.per_item:
@@ -268,7 +323,9 @@ class _Builder:
             line_items=line_items,
             fields=defs,
         )
-        return ParsedXlsxTemplate(schema=schema, slots=slots, skipped=self.skipped)
+        return ParsedXlsxTemplate(
+            schema=schema, slots=slots, skipped=self.skipped, warnings=self.warnings
+        )
 
 
 def _unique(base: str, preferred: list[str], taken: set[str]) -> str:
@@ -298,6 +355,9 @@ def _ref(sheet: str, cells: str) -> str:
 
 
 # --- sheet parsing --------------------------------------------------------------------------------
+
+
+_Signature = tuple[tuple[int, str], ...]
 
 
 @dataclass
@@ -336,6 +396,7 @@ class _SheetParser:
         self.validations = self._validations()
         self.section: tuple[str, str] | None = None
         self.implicit_count = 0
+        self.last_header: _Signature | None = None  # header of the grid emitted last
 
     # cell access
     def val(self, r: int, c: int) -> object | None:
@@ -430,40 +491,113 @@ class _SheetParser:
                 continue
             table = self._table(r, cols)
             if table:
+                self.last_header = self._signature(table.header_row)
                 self._emit_table(table)
                 r = table.rows[-1] + 1
                 continue
             self._header_fields(r, cols)
             r += 1
 
-    def _heading(self, r: int, cols: list[int]) -> str | None:
+    def _heading(self, r: int, cols: list[int], active: _Signature | None = None) -> str | None:
         if len(cols) != 1:
             return None
         c = cols[0]
         if any(self.val(r, x) is not None for x in range(1, self.max_col + 1) if x != c):
             return None
-        if not self.emphasised(r, c):
+        if not (self.emphasised(r, c) or self._is_title(r, c, active)):
             return None
         return _label_text(self.text(r, c))
 
-    def _table(self, r: int, cols: list[int]) -> _Table | None:
+    def _is_title(self, r: int, c: int, active: _Signature | None = None) -> bool:
+        """A lone, unboxed text line directly above a grid header: a title, not a label."""
+        label = self.text(r, c)
+        if not label or _is_note(label) or self.bordered(r, c):
+            return False
+        if any(self.bordered(r, x) for x in range(1, self.max_col + 1) if x != c):
+            return False
+        return self._grid_header(r + 1, self.labels(r + 1), active)
+
+    def _body_rows(self, r: int, cols: list[int]) -> int:
+        """Rows directly below header ``r`` that have a label and a fillable cell for it."""
+        n = 0
+        while r + n + 1 <= self.max_row and self.text(r + n + 1, cols[0]):
+            if not self.fillable(r + n + 1, cols[1]):
+                break
+            n += 1
+        return n
+
+    def _grid_header(self, r: int, cols: list[int], active: _Signature | None = None) -> bool:
         if len(cols) < 2 or r >= self.max_row:
-            return None
+            return False
+        if not self.row_has_content(r + 1, cols[0], cols[-1]):
+            return False  # a header with no body below it is not a grid
+        signature = self._signature(r)
+        for known in (active, self.last_header):
+            if known is not None and self._same_header(signature, known):
+                # a recognised repeat of a grid's header stays a header even when its first data
+                # rows are prefilled; later rows may still need answers
+                return True
         if len(cols) == 2 and not all(self.bold(r, c) for c in cols):
-            return None
+            # a plain two-cell row is a grid only as "<label> | Item N" over several label rows
+            return is_generic_item(self.text(r, cols[1]) or "") and self._body_rows(r, cols) >= 2
         # prefilled label/value rows are not headers: the row below must offer fillable cells
         beneath = sum(1 for c in cols[1:] if self.fillable(r + 1, c))
-        if beneath * 2 < len(cols) - 1 or beneath == 0:
+        return beneath != 0 and beneath * 2 >= len(cols) - 1
+
+    def _signature(self, r: int) -> _Signature:
+        return tuple(
+            (c, re.sub(r"\d+", "#", (self.text(r, c) or "").lower())) for c in self.labels(r)
+        )
+
+    def _table(self, r: int, cols: list[int]) -> _Table | None:
+        if not self._grid_header(r, cols):
             return None
         c_from, c_to = cols[0], cols[-1]
-        rows: list[int] = []
+        header = self._signature(r)
+        table = _Table(r, cols, [])
         rr = r + 1
         while rr <= self.max_row and self.row_has_content(rr, c_from, c_to):
-            if self._heading(rr, self.labels(rr)) or self._is_header_like(rr):
+            if self._closes_grid(rr, table, header):
                 break
-            rows.append(rr)
+            table.rows.append(rr)
             rr += 1
-        return _Table(r, cols, rows) if rows else None
+        return table if table.rows else None
+
+    @staticmethod
+    def _same_header(a: _Signature, b: _Signature) -> bool:
+        """Headers that differ only in how many item columns repeat after the shared ones."""
+        n = min(len(a), len(b))
+        if n < 2 or a[:n] != b[:n]:
+            return False
+        longer = a if len(a) > len(b) else b
+        return all(text == longer[n - 1][1] for _, text in longer[n:])
+
+    def _closes_grid(self, r: int, t: _Table, header: _Signature) -> bool:
+        """Whether row ``r`` ends the grid being collected."""
+        if self._is_header_like(r) or self._same_header(self._signature(r), header):
+            return True  # the next grid's header
+        cols = self.labels(r)
+        if not self._heading(r, cols, header):
+            return False
+        c = cols[0]
+        if self.emphasised(r, c):
+            return True
+        if not t.rows:
+            return False  # the grid's first row: a title cannot sit between a header and its body
+        # An unboxed lone line glued to the end of a grid and followed by a header is a title
+        # only when it sits left of the grid's field-label column (a section column). Under the
+        # label column itself it could equally be the last field, so say so instead of guessing.
+        label_col, _ = self._label_col(t)
+        if label_col is None or c >= label_col:
+            self.b.warnings.append(
+                GridWarning(
+                    _ref(self.ws.title, f"{get_column_letter(c)}{r}"),
+                    "A line directly above a repeated header sits in or right of the field-label "
+                    "column, so it could be a field row or a grid title and the layout cannot "
+                    "say which; it was not filled.",
+                )
+            )
+        return True
 
     def _is_header_like(self, r: int) -> bool:
         cols = self.labels(r)
@@ -475,14 +609,83 @@ class _SheetParser:
         title = "Line items" if self.implicit_count == 1 else f"Line items {self.implicit_count}"
         self.section = self.b.add_section(self.ws.title, title)
 
+    def _first_item_col(self, t: _Table) -> int | None:
+        """The first column (after the first) whose header is an identifier such as ``Item 1``."""
+        return next(
+            (
+                c
+                for i, c in enumerate(t.cols)
+                if i > 0 and _is_identifier(self.text(t.header_row, c) or "")
+            ),
+            None,
+        )
+
+    def _response_cols(self, t: _Table, label_col: int | None = None) -> list[int]:
+        """Header columns that hold responses: identifier-headed ones when there are any, else
+        every header column but unit columns; only those right of the label column."""
+        cols = t.cols[1:]
+        ids = [c for c in cols if _is_identifier(self.text(t.header_row, c) or "")]
+        if ids:
+            cols = ids
+        else:
+            cols = [c for c in cols if not _UNIT_HEADER.match(self.text(t.header_row, c) or "")]
+        return [c for c in cols if label_col is None or c > label_col]
+
+    def _label_col(self, t: _Table) -> tuple[int | None, str]:
+        """The field-label column of a grid whose items are columns, and why none was found.
+
+        Candidates are every column left of the first identifier-like item header (all but the
+        last column otherwise), including columns whose header cell is blank. Header words come
+        first: unit, section and existing-value columns are context and never labels, and a
+        single column headed "Parameter"/"Field"/... is the label column. Otherwise the column
+        most filled with text wins (at least half the rows, placeholders such as "____" do not
+        count). Equally filled columns cannot be told apart by structure, so they are reported
+        as ambiguous instead of picking one by content.
+        """
+        first_item = self._first_item_col(t)
+        candidates = range(t.cols[0], first_item if first_item else t.cols[-1])
+        ranked: list[tuple[Fraction, int]] = []
+        declared: list[int] = []
+        any_text = False
+        for c in candidates:
+            texts = [x for rr in t.rows if (x := self._label_cell(rr, c))]
+            if not texts:
+                continue
+            any_text = True
+            header = self.text(t.header_row, c) or ""
+            if _UNIT_HEADER.match(header) or _CONTEXT_HEADER.match(header):
+                continue
+            density = Fraction(len(texts), len(t.rows))
+            if _LABEL_HEADER.match(header):
+                declared.append(c)
+            if density >= Fraction(1, 2):  # eligibility: mostly filled with text
+                ranked.append((density, c))
+        if len(declared) == 1:
+            return declared[0], ""
+        if declared:
+            ranked = [(d, c) for d, c in ranked if c in declared]
+        if ranked:
+            top = max(density for density, _ in ranked)
+            best = [c for density, c in ranked if density == top]
+            if len(best) > 1:
+                return None, "several equally likely field-label columns"
+            return best[0], ""
+        # blank rows under a header are numbered slots, labelled by the first column
+        return (None, "no usable field-label column") if any_text else (t.cols[0], "")
+
+    def _label_cell(self, r: int, c: int) -> str | None:
+        text = self.text(r, c)
+        if not text or self.is_marker(r, c) or _is_placeholder(self.val(r, c)):
+            return None
+        return text
+
     def _emit_table(self, t: _Table) -> None:
         prev_is_heading = t.header_row > 1 and self._heading(
             t.header_row - 1, self.labels(t.header_row - 1)
         )
         if not prev_is_heading:
             self._implicit_section()
-        c0 = t.cols[0]
-        first_col = [self.text(rr, c0) for rr in t.rows]
+        first_col = [self.text(rr, t.cols[0]) for rr in t.rows]
         header_ids = sum(_is_identifier(self.text(t.header_row, c) or "") for c in t.cols[1:])
         left_ids = sum(_is_identifier(x or "") for x in first_col)
         top_score = header_ids / max(len(t.cols) - 1, 1)
@@ -491,14 +694,36 @@ class _SheetParser:
             items_are_columns = top_score > left_score
         else:
             items_are_columns = any(first_col)
+        before = len(self.b.fields)
         if items_are_columns:
-            self._columns_as_items(t)
+            lc, why = self._label_col(t)
+            if lc is None:
+                self._warn_without_slots(t, why, self._response_cols(t))
+                return
+            self._columns_as_items(t, lc, self._response_cols(t, lc))
+            responses = self._response_cols(t, lc)
         else:
-            self._rows_as_items(t)
+            self._rows_as_items(t, t.cols[0], t.cols[1:])
+            responses = t.cols[1:]
+        if len(self.b.fields) == before:
+            self._warn_without_slots(t, "no usable field-label column", responses)
 
-    def _columns_as_items(self, t: _Table) -> None:
-        c0 = t.cols[0]
-        item_cols = t.cols[1:]
+    def _warn_without_slots(self, t: _Table, why: str, response_cols: list[int]) -> None:
+        """Blank response cells but no slot: report it. A fully prefilled grid is legitimate."""
+        blanks = sum(self.fillable(rr, c) for rr in t.rows for c in response_cols)
+        if blanks:
+            self.b.warnings.append(
+                GridWarning(
+                    self._table_id(t),
+                    f"Response grid has {blanks} blank cell(s) but no fillable slot was "
+                    f"detected ({why}); it was not filled.",
+                )
+            )
+
+    def _columns_as_items(self, t: _Table, lc: int, item_cols: list[int]) -> None:
+        if not item_cols:
+            return
+        context = list(range(t.cols[0], lc))  # section titles beside the labels
         keys = dict(
             zip(
                 item_cols,
@@ -508,9 +733,16 @@ class _SheetParser:
         )
         table_id = self._table_id(t)
         self.b.add_table(table_id, [(keys[c], keys[c]) for c in item_cols])
+        sections: dict[str, tuple[str, str]] = {}  # a title repeated in this grid is one section
         for rr in t.rows:
-            label = self.text(rr, c0)
-            if not label or self.is_marker(rr, c0):
+            title = next((x for c in context if (x := self.text(rr, c))), None)
+            if title and not self.is_marker(rr, lc):
+                text = _label_text(title)
+                if text.casefold() not in sections:
+                    sections[text.casefold()] = self.b.add_section(self.ws.title, text)
+                self.section = sections[text.casefold()]
+            label = self.text(rr, lc)
+            if not label or self.is_marker(rr, lc):
                 continue
             cells = [c for c in item_cols if self.fillable(rr, c)]
             if not cells:
@@ -520,19 +752,18 @@ class _SheetParser:
                 label, table_id, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
             )
 
-    def _rows_as_items(self, t: _Table) -> None:
-        c0 = t.cols[0]
+    def _rows_as_items(self, t: _Table, lc: int, field_cols: list[int]) -> None:
         keys: dict[int, str] = {}
         raw_keys = _unique_keys(
-            [self.text(rr, c0) or str(i) for i, rr in enumerate(t.rows, start=1)]
+            [self.text(rr, lc) or str(i) for i, rr in enumerate(t.rows, start=1)]
         )
         table_id = self._table_id(t)
         items: list[tuple[str, str]] = []
         for index, (rr, key) in enumerate(zip(t.rows, raw_keys, strict=True), start=1):
             keys[rr] = key
-            items.append((key, key if self.text(rr, c0) else f"Item {index}"))
+            items.append((key, key if self.text(rr, lc) else f"Item {index}"))
         self.b.add_table(table_id, items)
-        for c in t.cols[1:]:
+        for c in field_cols:
             label = self.text(t.header_row, c)
             if not label:
                 continue

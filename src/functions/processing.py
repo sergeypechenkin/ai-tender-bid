@@ -138,7 +138,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "2"
+EVIDENCE_POLICY_VERSION: Final = "4"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
@@ -524,6 +524,21 @@ def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[Pre
             file_id=file_id,
         )
         for (catalog, document, file_id, location), n in counts.items()
+    ]
+
+
+def _grid_issues(file: PackageFile, template: LoadedTemplate) -> list[PreparationIssue]:
+    """XLSX grids with blank response cells but no detected slot: where they are, not what."""
+    if template.xlsx is None:
+        return []
+    return [
+        PreparationIssue(
+            code="template_grid_without_slots",
+            message=f"'{_safe_stem(file.name)}' ({w.location}): {w.message}",
+            path=w.location,
+            file_id=file.id,
+        )
+        for w in template.xlsx.warnings
     ]
 
 
@@ -1060,7 +1075,10 @@ async def answer_template(
             values=result.values,
             usage=_labelled(result.token_usage, "form_answering"),
             seconds=time.monotonic() - started,
-            issues=_excluded_issues("form_answering", result.excluded),
+            issues=[
+                *_excluded_issues("form_answering", result.excluded),
+                *_grid_issues(_template_file(package, file_id), template),
+            ],
             notes=[
                 f"{_safe_stem(_template_file(package, file_id).name)}: {i.message}"
                 for i in result.issues

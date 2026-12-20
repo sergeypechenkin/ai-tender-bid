@@ -132,6 +132,11 @@ def write_xlsx(
         location = f"{missing.location} (no slot)"
         issues.append(WriteIssue(location, value.field_id, value.line_item_key, message))
         rows.append(_source_row(location, missing, value, False, message))
+    for warning in parsed.warnings:
+        # a grid the parser could not turn into slots: surfaced next to the other issues
+        row: list[Any] = [None] * len(_COLUMNS)
+        row[0], row[1], row[-1] = warning.location, "(response grid)", warning.message
+        rows.append(row)
     _add_sources_sheet(wb, rows)
     out = io.BytesIO()
     wb.save(out)

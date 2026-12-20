@@ -1694,3 +1694,103 @@ def test_a_table_qualified_item_is_verified_by_its_source_identifier() -> None:
     assert value.line_item_key == "Quote!A1:D1:V1"  # slot identity keeps the qualifier
     other, rejected = decide(field_def, ("p", "Quote!A1:D1:V2"), found, {"C1": chunk}, FILES)
     assert other.status is Status.NOT_SPECIFIED and rejected == 1
+
+
+def _generic_item_case(
+    content: str,
+) -> tuple[FieldDef, dict[str, ContextChunk], list[ModelFinding]]:
+    chunk = ContextChunk("C1", "fa", content, locator="page 1")
+    field_def = FieldDef(
+        field_id="p",
+        label="Pressure",
+        location="S!B1",
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+        per_line_item=True,
+    )
+    return field_def, {"C1": chunk}, [finding("C1", content, "10", unit="barg")]
+
+
+def test_a_generic_item_shared_by_grids_needs_the_grid_title_in_the_record() -> None:
+    key = ("p", "Sheet!A1:C1:Item 1")
+    named = "In Process, Item 1 Pressure is 10 barg."
+    field_def, by_ref, found = _generic_item_case(named)
+    value, _ = decide(field_def, key, found, by_ref, FILES, grid_title="Process")
+    assert (value.status, value.value) == (Status.EXTRACTED, "10")
+
+    bare = "Item 1 Pressure is 10 barg."
+    field_def, by_ref, found = _generic_item_case(bare)
+    value, rejected = decide(field_def, key, found, by_ref, FILES, grid_title="Process")
+    assert (value.status, value.value, rejected) == (Status.NOT_SPECIFIED, None, 1)
+    # two sections with one title leave no unique grid to attribute to
+    value, _ = decide(field_def, key, found, by_ref, FILES, grid_title=None)
+    assert (value.status, value.value) == (Status.NOT_SPECIFIED, None)
+    field_def, by_ref, found = _generic_item_case(named)
+    value, _ = decide(field_def, key, found, by_ref, FILES, grid_title=None)
+    assert value.status is Status.NOT_SPECIFIED
+
+
+def test_groups_carry_a_grid_title_only_when_it_is_unique() -> None:
+    def sections(*titles: str) -> list[FieldGroup]:
+        fields = [
+            FieldDef(
+                field_id=f"f{i}",
+                label="Pressure",
+                location=f"S!B{i}",
+                expected_type=ExpectedType.NUMBER,
+                per_line_item=True,
+                section_id=f"s{i}",
+            )
+            for i, _ in enumerate(titles)
+        ]
+        schema = FieldSchema(
+            template_file_id="t",
+            template_hash="h",
+            fields=fields,
+            sections=[Section(section_id=f"s{i}", title=t) for i, t in enumerate(titles)],
+            line_items=[LineItem(key="Item 1", label="Item 1")],
+        )
+        return build_groups(schema)
+
+    assert {g.grid_title for g in sections("Process", "Connection")} == {"Process", "Connection"}
+    assert {g.grid_title for g in sections("Process", "process")} == {None}
+
+
+def test_grid_title_and_item_must_share_the_quote_bearing_record() -> None:
+    content = "Item 1 Pressure is 10 barg. In Process, Item 2 Pressure is 10 barg."
+    field_def, by_ref, found = _generic_item_case(content)
+    for item, expected in (("Item 1", Status.NOT_SPECIFIED), ("Item 2", Status.EXTRACTED)):
+        value, _ = decide(
+            field_def,
+            ("p", f"Sheet!A1:C1:{item}"),
+            [finding("C1", "Pressure is 10 barg", "10", unit="barg")],
+            by_ref,
+            FILES,
+            grid_title="Process",
+        )
+        assert value.status is expected
+
+
+def test_template_only_headers_shared_by_grids_need_grid_attribution_but_tags_do_not() -> None:
+    quote = "Pressure is 10 barg"
+
+    def verdict(item: str, content: str, title: str | None) -> Status:
+        field_def, by_ref, _ = _generic_item_case(content)
+        value, _ = decide(
+            field_def,
+            ("p", f"Sheet!A1:C1:{item}"),
+            [finding("C1", quote, "10", unit="barg")],
+            by_ref,
+            FILES,
+            grid_title=title,
+        )
+        return value.status
+
+    for header in ("Minimum", "Maximum"):
+        assert verdict(header, f"{header} Pressure is 10 barg.", "Process") is Status.NOT_SPECIFIED
+        named = f"In Process, {header} Pressure is 10 barg."
+        assert verdict(header, named, "Process") is Status.EXTRACTED
+        assert verdict(header, named, None) is Status.NOT_SPECIFIED  # ambiguous grid title
+    # an equipment tag names the item itself, in any grid
+    assert verdict("PSV-301", "PSV-301 Pressure is 10 barg.", None) is Status.EXTRACTED
+    assert verdict("PSV-301", "PSV-301 Pressure is 10 barg.", "Process") is Status.EXTRACTED

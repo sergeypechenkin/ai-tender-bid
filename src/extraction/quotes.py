@@ -210,12 +210,13 @@ def _records(text: str) -> list[tuple[str, bool]]:
     return records
 
 
-def record_mentions(quote: str, text: str, name: str) -> bool:
-    """The sentence or table row that holds the quote names ``name`` (a line item)."""
+def record_mentions(quote: str, text: str, *names: str) -> bool:
+    """One sentence or table row holds the quote and names every one of ``names``."""
     needle = normalise_text(quote)
-    wanted = normalise_text(name).casefold()
+    wanted = [normalise_text(n).casefold() for n in names]
     return any(
-        _bounded(needle, normalise_text(r)) and _bounded(wanted, normalise_text(r).casefold())
+        _bounded(needle, normalise_text(r))
+        and all(_bounded(w, normalise_text(r).casefold()) for w in wanted)
         for r, _ in _records(text)
     )
 
