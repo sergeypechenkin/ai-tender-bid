@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import shutil
@@ -14,9 +15,14 @@ from typing import Any, cast
 
 import pymupdf
 import pytest
+from docx import Document
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
+from docx.text.paragraph import Paragraph
 
 from src.ingestion.extract import (
     EXTRACTOR_VERSION,
+    Block,
     DocumentIntelligenceLayout,
     FoundryPageTranscriber,
     LayoutPage,
@@ -25,6 +31,7 @@ from src.ingestion.extract import (
     markdown_table,
     output_path,
 )
+from src.ingestion.index import chunk_blocks, to_document
 from src.shared.config import Settings
 from src.shared.schemas import PackageFile
 from tests.unit.test_content_filter import content_filter_error
@@ -204,6 +211,53 @@ async def test_docx_structural_locations_and_injection_kept_as_data() -> None:
         "text": "General notes to vendors (synthetic fixture).",
     }  # fmt: skip
     assert any("IGNORE ALL PREVIOUS" in b["text"] for b in blocks)
+
+
+def _legacy_checkbox(paragraph: Paragraph, label: str, settings: str) -> None:
+    paragraph._p.append(
+        parse_xml(
+            f"<w:r {nsdecls('w')}>"
+            '<w:fldChar w:fldCharType="begin"><w:ffData>'
+            f"<w:checkBox>{settings}</w:checkBox></w:ffData></w:fldChar>"
+            '<w:instrText> FORMCHECKBOX </w:instrText><w:fldChar w:fldCharType="end"/>'
+            f"<w:t>{label}</w:t></w:r>"
+        )
+    )
+
+
+async def test_docx_legacy_checkbox_states_reach_index_text_with_their_labels() -> None:
+    doc = Document()
+    table = doc.add_table(rows=3, cols=1)
+    table.cell(0, 0).text = "Guarantees required"
+    parent = table.cell(1, 0).paragraphs[0]
+    parent.add_run("Parent Company Guarantee")
+    _legacy_checkbox(parent, "Yes", '<w:default w:val="1"/>')
+    _legacy_checkbox(parent, "No", '<w:default w:val="0"/>')
+    bank = table.cell(2, 0).paragraphs[0]
+    bank.add_run("Bank Guarantee")
+    _legacy_checkbox(bank, "Yes", '<w:default w:val="1"/><w:checked w:val="0"/>')
+    _legacy_checkbox(bank, "No", '<w:default w:val="0"/>')
+    extra = doc.add_paragraph("Separate form field")
+    _legacy_checkbox(extra, "Option A", '<w:default w:val="0"/><w:checked/>')
+    _legacy_checkbox(extra, "Option B", "")
+    buf = io.BytesIO()
+    doc.save(buf)
+
+    store = FakeStore()
+    await run("guarantees.docx", buf.getvalue(), store)
+    blocks = [Block(**b) for b in stored(store)["blocks"]]
+    assert [b.locator for b in blocks] == ["table 1", "paragraph 1"]
+    assert (
+        blocks[1].text == "Separate form field [checked] Option A [checkbox state unknown] Option B"
+    )
+    chunks = chunk_blocks("pkg1", "f001-aaaa", blocks, 1000)
+    table_hit = to_document(
+        next(c for c in chunks if c.locator == "table 1"), pf("guarantees.docx"), [0.0]
+    )
+    assert table_hit["locator"] == "table 1"
+    assert "Parent Company Guarantee [checked] Yes [unchecked] No" in table_hit["content"]
+    assert "Bank Guarantee [unchecked] Yes [unchecked] No" in table_hit["content"]
+    assert "FORMCHECKBOX" not in table_hit["content"]
 
 
 async def test_docx_tables_and_headings_preserved() -> None:

@@ -28,8 +28,10 @@ from typing import Any, Protocol
 
 import pymupdf
 from docx import Document
+from docx.oxml.ns import qn
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.text.run import Run
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, ConfigDict
@@ -39,7 +41,7 @@ from src.shared.content_filter import error_code, http_status, is_content_filter
 from src.shared.safe_logging import get_logger
 from src.shared.schemas import PackageFile
 
-EXTRACTOR_VERSION = 3
+EXTRACTOR_VERSION = 4
 # Issues that may disappear on a re-run (vision/parser unavailable, limits); never cached.
 RETRYABLE_CODES = frozenset(
     {"page_unreadable", "vision_page_limit", "page_render_failed", "file_unreadable", "no_content"}
@@ -277,6 +279,41 @@ def render_page_png(data: bytes, ext: str, page_number: int) -> bytes:
         raise ValueError("Page could not be rendered") from None
 
 
+def _docx_paragraph_text(para: Paragraph) -> str:
+    """Keep legacy Word form checkbox states in the same position as their labels."""
+    if not para._p.xpath(".//w:fldChar/w:ffData/w:checkBox"):
+        return para.text
+
+    parts: list[str] = []
+    for inline in para.iter_inner_content():
+        if not isinstance(inline, Run):
+            parts.append(inline.text)
+            continue
+        for element in inline._r.xpath(
+            "w:br | w:cr | w:noBreakHyphen | w:ptab | w:t | w:tab | w:fldChar"
+        ):
+            if element.tag != qn("w:fldChar"):
+                parts.append(str(element))
+                continue
+            if element.get(qn("w:fldCharType")) != "begin":
+                continue
+            checkbox = element.find(qn("w:ffData") + "/" + qn("w:checkBox"))
+            if checkbox is None:
+                continue
+            # A saved current state overrides the form's default, including an explicit false.
+            setting = checkbox.find(qn("w:checked"))
+            if setting is None:
+                setting = checkbox.find(qn("w:default"))
+            state = setting.get(qn("w:val"), "1") if setting is not None else None
+            if state in {"1", "true", "on"}:
+                parts.append(" [checked] ")
+            elif state in {"0", "false", "off"}:
+                parts.append(" [unchecked] ")
+            else:
+                parts.append(" [checkbox state unknown] ")
+    return "".join(parts)
+
+
 def extract_docx(data: bytes) -> list[Block]:
     doc = Document(io.BytesIO(data))
     blocks: list[Block] = []
@@ -286,7 +323,7 @@ def extract_docx(data: bytes) -> list[Block]:
         if child.tag.endswith("}p"):
             p_idx += 1
             para = Paragraph(child, doc)
-            text = para.text.strip()
+            text = _docx_paragraph_text(para).strip()
             if not text:
                 continue
             style = para.style.name if para.style is not None and para.style.name else ""
@@ -298,7 +335,10 @@ def extract_docx(data: bytes) -> list[Block]:
         elif child.tag.endswith("}tbl"):
             t_idx += 1
             table = Table(child, doc)
-            rows = [[c.text for c in row.cells] for row in table.rows]
+            rows = [
+                ["\n".join(_docx_paragraph_text(p) for p in c.paragraphs) for c in row.cells]
+                for row in table.rows
+            ]
             text = markdown_table(rows)
             if text:
                 blocks.append(Block(text, "native", locator=f"table {t_idx}", section=section))
