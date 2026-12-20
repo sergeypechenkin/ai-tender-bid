@@ -943,6 +943,17 @@ def test_an_exclusion_only_hides_the_same_line_at_the_same_page_and_locator() ->
     assert [(i.page, i.quote) for i in items] == [(2, "VTC & confirm")]
 
 
+def test_excluded_html_chunk_hides_its_marker_without_hiding_another_rows_marker() -> None:
+    file = pf("rfq.pdf", "m17")
+    rejected = "<td>VTA</td>\n<td>First note</td>"
+    page = (
+        f"<table><tr><td>Pressure</td>\n{rejected}\n</tr>"
+        "<tr><td>Material</td><td>VTA</td><td>Second note</td></tr></table>"
+    )
+    items = find_markers(file, [(page, 3, None)], excluded=[(3, None, rejected)])
+    assert [i.locator for i in items] == ['table 1, row 2 ("Material"), cell 2']
+
+
 def test_a_marker_heading_is_quoted_without_the_rendered_hash() -> None:
     [item] = find_markers(pf("rfq.docx", "m13"), [("# 4 Technical data VTA", None, "paragraph 1")])
     assert item.quote == "4 Technical data VTA"

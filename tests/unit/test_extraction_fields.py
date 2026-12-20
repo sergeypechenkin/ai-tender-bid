@@ -1078,6 +1078,13 @@ def test_manufacturer_signatures_are_never_filled_but_a_vta_marker_is_kept() -> 
     assert marker.status is Status.VTA
 
 
+def test_required_signature_slot_is_not_an_answer_about_whether_to_sign() -> None:
+    field = FieldDef(field_id="s", label="Supplier signature required for tender", location="Q!B9")
+    quote = "Supplier signature: Signer A"
+    got, _ = decide(field, ("s", None), [finding("C1", quote, "Signer A")], _ctx(quote), FILES)
+    assert got.status is Status.MANUFACTURER_DECISION and got.value is None
+
+
 def test_technical_and_commercial_labels_are_not_party_fields() -> None:
     for label, text, value in [
         (

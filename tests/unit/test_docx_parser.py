@@ -416,6 +416,31 @@ def test_numbered_entry_rows_stay_grouped_and_keep_the_prefilled_number() -> Non
     ]
 
 
+def test_prefilled_clause_is_not_a_target_for_an_unrelated_draft() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Deviations", ("Item", "Clause", "Deviation", "Justification"), 2)
+        t = doc.tables[0]
+        t.cell(1, 0).text, t.cell(1, 1).text = "1", "4.1"
+        t.cell(2, 0).text = "2"
+
+    parsed = parse_docx_form(_build(build), "t")
+    assert [f.location for f in parsed.schema.fields] == ["table1/row3/col2:4"]
+    assert [s.location for s in parsed.skipped] == ["table1/row2/col1:4"]
+
+
+def test_questionnaire_skips_choices_sharing_a_vertical_merge() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Questions", ("Question", "Yes", "No", "Comments"), 3)
+        t = doc.tables[0]
+        for r in range(1, 4):
+            t.cell(r, 0).text = f"Question {r}?"
+        t.cell(1, 1).merge(t.cell(2, 1))
+
+    parsed = parse_docx_form(_build(build), "t")
+    assert [f.location for f in parsed.schema.fields] == ["table1/row4/col2:3"]
+    assert [s.location for s in parsed.skipped] == ["table1/row2/col2:3", "table1/row3/col2:3"]
+
+
 def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> None:
     for headers in (("Item", "Alternative reference", "Price"), ("Item", "Alternative", "Price")):
 

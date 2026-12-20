@@ -473,10 +473,6 @@ def _cells(line: str) -> list[str]:
     return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", body)]
 
 
-def _html_cells(row: str) -> list[str]:
-    return [_norm(html.unescape(_HTML_TAG.sub(" ", c))) for c in _HTML_CELL.findall(row)]
-
-
 class _Rows:
     """Row context of the table being read: its place, header and how far it has been read."""
 
@@ -501,21 +497,21 @@ class _Rows:
 
 def _marker_lines(
     text: str, locator: str | None, section: str | None, *, paginated: bool
-) -> list[tuple[str, str | None, str]]:
-    """(quote, location, whole source line) for each marker with the most specific location.
+) -> list[tuple[str, str | None, str, tuple[int, int] | None]]:
+    """Return each marker's quote, location, source line and optional raw HTML cell span.
 
     The quote is a line, or for a table row (Markdown or HTML) the text of each marker cell on
     its own: cell text is the only part of a rendered row that is also source text. The whole
-    row is returned too, so a passage excluded from analysis can be matched against it. The
-    location is built only from
-    what is present: the block's own locator, the enclosing Markdown heading, and for a table
+    row and the HTML cell's source span support matching an excluded passage. The location is
+    built only from what is present: the block's own locator, the enclosing Markdown heading,
+    and for a table
     row its number among the block's tables, its row and cell ordinals, its first cell and, for
     an HTML table whose first row is marked as a header (``th``), the column title of that cell.
     Ordinals count the rows and cells of the extracted table (a first row is not assumed to be
     a header, and a cell number is not a column across spans), not worksheet rows; the block
     locator carries any worksheet range.
     """
-    found: list[tuple[str, str | None, str]] = []
+    found: list[tuple[str, str | None, str, tuple[int, int] | None]] = []
     heading: str | None = section if section and section not in (locator or "") else None
     table_no = 0
 
@@ -546,21 +542,25 @@ def _marker_lines(
                 continue
             if rows is None:
                 place = ([locator] if locator else []) + tail(titled=bool(title))
-                found.append((title.group(1) if title else line, "; ".join(place) or None, line))
+                found.append(
+                    (title.group(1) if title else line, "; ".join(place) or None, line, None)
+                )
                 continue
             cells = _cells(line)
             hits = [i for i, c in enumerate(cells) if _MARKER.search(c)]
             for column in hits:
                 where = rows.locate(cells, column)
-                found.append((cells[column], "; ".join([where, *tail()]), line))
+                found.append((cells[column], "; ".join([where, *tail()]), line, None))
 
-    def scan_html(chunk: str) -> None:
+    def scan_html(chunk: str, offset: int) -> None:
         nonlocal table_no
         table_no += 1
         spans = bool(_HTML_SPAN.search(chunk))
         rows: _Rows | None = None
-        for row in _HTML_ROW.findall(chunk):
-            cells = _html_cells(row)
+        for row_match in _HTML_ROW.finditer(chunk):
+            row = row_match.group(0)
+            matches = list(_HTML_CELL.finditer(row))
+            cells = [_norm(html.unescape(_HTML_TAG.sub(" ", m[1]))) for m in matches]
             if rows is None:
                 tags = re.findall(r"<(t[hd])\b", row, re.IGNORECASE)
                 titled = bool(tags) and all(t.lower() == "th" for t in tags)
@@ -570,12 +570,21 @@ def _marker_lines(
             for column, cell in enumerate(cells):
                 if _MARKER.search(cell):
                     where = rows.locate(cells, column)
-                    found.append((cell, "; ".join([where, *tail()]), row))
+                    base_offset = offset + row_match.start()
+                    start, end = matches[column].span(1)
+                    found.append(
+                        (
+                            cell,
+                            "; ".join([where, *tail()]),
+                            row,
+                            (base_offset + start, base_offset + end),
+                        )
+                    )
 
     position = 0
     for table in _HTML_TABLE.finditer(text):
         scan_markdown(text[position : table.start()])
-        scan_html(table.group(0))
+        scan_html(table.group(0), table.start())
         position = table.end()
     scan_markdown(text[position:])
     return found
@@ -596,7 +605,7 @@ def find_markers(
     when it is part of an excluded passage, given as (page, locator, text) of the passage
     itself: only that page and locator is affected, never an identical line elsewhere.
     """
-    skipped = [(p, loc, _norm(t)) for p, loc, t in excluded]
+    skipped = [(p, loc, _norm(t)) for p, loc, t in excluded if t.strip()]
     basis = quote_basis_of(file)
     seen: dict[tuple[int | None, str | None, str], int] = {}  # key -> index in ``items``
     repeats: Counter[int] = Counter()
@@ -606,10 +615,23 @@ def find_markers(
         section = block[3] if len(block) > 3 else None
         if not _has_location(page, locator):
             continue
-        for line, where, source in _marker_lines(
+        relevant = [t for p, loc, t in skipped if p == page and loc == locator]
+        blocked_spans = (
+            [
+                hit.span()
+                for passage in relevant
+                for hit in re.finditer(r"\s+".join(map(re.escape, passage.split())), text)
+            ]
+            if relevant and _HTML_TABLE.search(text)
+            else []
+        )
+        for line, where, source, span in _marker_lines(
             text, locator, section, paginated=page is not None
         ):
-            if any(p == page and loc == locator and _norm(source) in t for p, loc, t in skipped):
+            if any(_norm(source) in t for t in relevant) or (
+                span is not None
+                and any(start < span[1] and span[0] < end for start, end in blocked_spans)
+            ):
                 continue
             markers = sorted(set(_MARKER.findall(line)))
             quote = _norm(line)

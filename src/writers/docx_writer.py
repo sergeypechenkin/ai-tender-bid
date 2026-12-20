@@ -339,13 +339,14 @@ def _fill(
             result.written.append(fd.field_id)
         return
 
-    plan = (
-        _plan_choice(fd, v, text, target, marker_cells, issue)
-        if fd.expected_type is ExpectedType.CHOICE
-        else _plan_row(v, text, target, issue)
-        if len(target) > 1
-        else _plan_cell(v, text, target[0], issue)
-    )
+    if fd.expected_type is ExpectedType.CHOICE:
+        plan = _plan_choice(fd, v, text, target, marker_cells, issue)
+    elif text and marker_cells:
+        plan = _withhold(v, text.replace(ROW_SEPARATOR, " / "), marker_cells, issue)
+    elif len(target) > 1:
+        plan = _plan_row(v, text, target, issue)
+    else:
+        plan = _plan_cell(v, text, target[0], issue)
     if plan is None:
         return
 

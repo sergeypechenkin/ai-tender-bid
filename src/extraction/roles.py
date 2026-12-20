@@ -65,9 +65,11 @@ _PARTY_SECTION = re.compile(r"\b(?:details|information|particulars|data|profile)
 # Wording that is not a request for the party's own detail: a communication method (``Delivery
 # notification by e-mail``), a question about a requirement (``Is a signature required ...?``).
 _METHOD = re.compile(r"\b(?:by|via|through|using|per)\s+(?:e-?mail|phone|telephone|fax)\b", re.I)
-_REQUIREMENT = re.compile(
-    r"^\W*(?:is|are|does|do|can|will|must|should|has|have|shall)\b"
-    r"|\b(?:required|needed|necessary|mandatory)\s+(?:on|for|in|at)\b",
+_REQUIREMENT_QUESTION = re.compile(
+    r"^\W*(?:is|are|does|do|can|will|must|should|has|have|shall)\b", re.IGNORECASE
+)
+_REQUIREMENT_CONTEXT = re.compile(
+    r"\b(?:required|needed|necessary|mandatory)\s+(?:on|for|in|at)\b",
     re.IGNORECASE,
 )
 # Recipient wording (``Contact person for Contractor correspondence``) names who receives, not
@@ -161,8 +163,12 @@ def classify(field_def: FieldDef, section_title: str | None = None) -> PartyFiel
     question, a requirement (``Is a signature required?``) and a communication method
     (``Delivery notification by e-mail``) are not requests for a party's own details."""
     text = _text(field_def)
-    if field_def.expected_type is ExpectedType.BOOLEAN or _REQUIREMENT.search(text):
+    if field_def.expected_type is ExpectedType.BOOLEAN or _REQUIREMENT_QUESTION.search(text):
         return None
+    if requirement := _REQUIREMENT_CONTEXT.search(text):
+        text = text[: requirement.start()]
+        if not _owner(text):
+            return None
     text = _METHOD.sub(" ", text)
     in_party_section = bool(
         section_title and _owner(section_title) is not None and _PARTY_SECTION.search(section_title)

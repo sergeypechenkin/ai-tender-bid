@@ -77,6 +77,8 @@ _ENTRY_SUPPORT = re.compile(
     r"clause|section|article|reference|justif|reason|remark|explanation|basis|comment",
     re.IGNORECASE,
 )
+_ENTRY_ID_HEADER = re.compile(r"(?:item(?:\s+(?:no\.?|number|#))?|no\.?|number|#)", re.I)
+_ENTRY_ID = re.compile(r"(?:item\s+)?(?:\d+[a-z]?|[a-z]+[-/]\d+)", re.I)
 _PREFILLED_REASON = "no unambiguous writable cell; row has prefilled content"
 _AMBIGUOUS_REASON = (
     "several empty cells and no distinct column labels to tell them apart; no target guessed"
@@ -398,12 +400,17 @@ class _Parser:
     ) -> None:
         c1, c2 = choice_cols[0] + 1, choice_cols[-1] + 1
         comment_col = next((i for i, h in enumerate(header) if _is_comment(h)), None)
+        shared = self._vertically_shared(table)
+        response_cols = choice_cols if comment_col is None else [*choice_cols, comment_col]
         for r in rows:
             cells = _row_cells(table, r)
             label = _text(cells[0])
             if not label:
                 continue
             loc = f"table{t_no}/row{r + 1}/col{c1}:{c2}"
+            if any(cells[i]._tc in shared for i in response_cols):
+                self.skipped.append(SkippedRow(loc, label, _VMERGED_REASON))
+                continue
             fd = self._add_field(
                 "q_", label, location=loc, expected_type=ExpectedType.CHOICE, section_id=section_id
             )
@@ -513,20 +520,19 @@ class _Parser:
         if entry:
             if not FREE_FORM_ENTRY_LABEL.search(title):
                 row_label = f"{title} - {entry} row {n}"
-            free = [i for i, c in enumerate(cells) if self._writable(c)]
+            start = int(
+                bool(_ENTRY_ID_HEADER.fullmatch(header[0]) and _ENTRY_ID.fullmatch(_text(cells[0])))
+            )
+            response = cells[start:]
             reason = _PREFILLED_REASON
-            if free:
-                inside = cells[free[0] : free[-1] + 1]
-                if all(self._writable(c) for c in inside):
-                    if any(c._tc in self._shared for c in inside):
-                        reason = _VMERGED_REASON
-                    else:
-                        loc = f"table{t_no}/row{r + 1}/col{free[0] + 1}:{free[-1] + 1}"
-                        fd = self._add_field(
-                            "rows_", row_label, location=loc, section_id=section_id
-                        )
-                        self._marker(fd.field_id, loc, inside)
-                        return
+            if response and all(self._writable(c) for c in response):
+                if any(c._tc in self._shared for c in response):
+                    reason = _VMERGED_REASON
+                else:
+                    loc = f"table{t_no}/row{r + 1}/col{start + 1}:{len(cells)}"
+                    fd = self._add_field("rows_", row_label, location=loc, section_id=section_id)
+                    self._marker(fd.field_id, loc, response)
+                    return
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
             self.skipped.append(SkippedRow(loc, row_label, reason))
             return
