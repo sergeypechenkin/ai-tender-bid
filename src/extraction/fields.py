@@ -65,7 +65,7 @@ from src.shared.schemas import (
     TokenUsage,
 )
 from src.templates.docx_parser import DocxFormParse
-from src.templates.xlsx_parser import ParsedXlsxTemplate, is_generic_item, parse_location
+from src.templates.xlsx_parser import ParsedXlsxTemplate, is_tag_identifier, parse_location
 
 PROMPT_PATH: Final = Path(__file__).resolve().parent.parent / "prompts" / "field_extraction.md"
 MAX_FIELDS_PER_CALL: Final = 12
@@ -228,7 +228,7 @@ class FieldGroup:
     peers: tuple[str, ...] = ()
     section_title: str | None = None
     # The section title when no other section of the template has it: the only thing that can tie
-    # a generic item name ("Item 1", reused by several grids) to one grid.
+    # a template-only item name ("Item 1", "Minimum", reused by several grids) to one grid.
     grid_title: str | None = None
 
     def key(self, field_def: FieldDef) -> FieldKey:
@@ -516,13 +516,14 @@ def _names_item(
 
     Heading-scoped attribution (a page or section titled with the item, values on their own
     lines) needs the schema's other items so it can refuse a scope that names more than one.
-    A generic item name shared by several grids ("Item 1" under a table-qualified key) is
+    A template-only item name shared by several grids ("Item 1", "Minimum" under a table-qualified
+    key; anything that is not an equipment-tag-like identifier) is
     attributed only by a record that also names the field's grid title; without one (or when
     two sections share the title) the evidence could belong to any grid, so it is not attributed.
     """
     assert key[1] is not None
     name = source_identifier(key[1])
-    if name != key[1] and is_generic_item(name):
+    if name != key[1] and not is_tag_identifier(name):
         return grid_title is not None and record_mentions(quote, chunk.content, name, grid_title)
     if record_mentions(quote, chunk.content, name):
         return True

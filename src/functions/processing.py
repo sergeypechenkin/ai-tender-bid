@@ -138,7 +138,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "3"
+EVIDENCE_POLICY_VERSION: Final = "4"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"

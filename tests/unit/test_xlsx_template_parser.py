@@ -14,6 +14,7 @@ from src.shared.schemas import ExpectedType
 from src.templates.xlsx_parser import (
     ParsedXlsxTemplate,
     TemplateParseError,
+    is_tag_identifier,
     parse_location,
     parse_xlsx_template,
 )
@@ -723,3 +724,26 @@ def test_a_context_title_repeated_within_a_grid_is_one_section() -> None:
     parsed = parse_xlsx_template(_to_bytes(wb), "tpl-ac")
     assert [s.title for s in parsed.schema.sections] == ["Process", "Connection"]
     assert len({f.section_id for f in parsed.schema.fields}) == 2
+
+
+def test_only_tag_like_headers_are_identifiers_the_source_can_use() -> None:
+    assert is_tag_identifier("PSV-301") and is_tag_identifier("V1")
+    assert not any(is_tag_identifier(x) for x in ("Item 1", "Minimum", "Maximum", "2", "No. 3"))
+
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    for top in (1, 5):
+        for col, head in enumerate(["Parameter", "Minimum", "Maximum"], 1):
+            ws.cell(top, col, head)
+        for r, label in ((top + 1, "Pressure"), (top + 2, "Flow")):
+            ws.cell(r, 1, label)
+            _box(ws, r, range(2, 4))
+    parsed = parse_xlsx_template(_to_bytes(wb), "tpl-ad")
+    keys = [i.key for i in parsed.schema.line_items]
+    assert keys == [
+        "Sheet!A1:C1:Minimum",
+        "Sheet!A1:C1:Maximum",
+        "Sheet!A5:C5:Minimum",
+        "Sheet!A5:C5:Maximum",
+    ]

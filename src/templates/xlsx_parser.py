@@ -181,6 +181,16 @@ def is_generic_item(text: str) -> bool:
     return bool(_ID_PREFIXED.match(_norm(text)))
 
 
+def is_tag_identifier(text: str) -> bool:
+    """An identifier the source documents can use for the item itself (``V-101``, ``PSV-301``).
+
+    Positional names ("Item 1", "2") and template-only headers ("Minimum", "Unit A") are not: they
+    only name a slot of the grid that holds them.
+    """
+    text = _norm(text)
+    return _is_identifier(text) and not _ID_PREFIXED.match(text) and not text.isdigit()
+
+
 def _is_placeholder(value: object) -> bool:
     # blank-looking input boxes such as "____" or "..."; real text (even "TBD") is prefilled
     return isinstance(value, str) and bool(re.fullmatch(r"[\s_.\-]+", value))

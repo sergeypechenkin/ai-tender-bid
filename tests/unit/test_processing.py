@@ -930,7 +930,7 @@ async def test_a_retry_after_a_cancel_resumes_from_the_recorded_steps(
     assert len(prompts) == len(set(prompts))  # usage is not counted twice
 
 
-@pytest.mark.parametrize("older", [b"1", b"2"])
+@pytest.mark.parametrize("older", [b"1", b"2", b"3"])
 async def test_a_retry_discards_results_made_under_an_older_evidence_policy(
     world_run: Callable[..., Any], older: bytes
 ) -> None:

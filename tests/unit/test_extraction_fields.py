@@ -1769,3 +1769,28 @@ def test_grid_title_and_item_must_share_the_quote_bearing_record() -> None:
             grid_title="Process",
         )
         assert value.status is expected
+
+
+def test_template_only_headers_shared_by_grids_need_grid_attribution_but_tags_do_not() -> None:
+    quote = "Pressure is 10 barg"
+
+    def verdict(item: str, content: str, title: str | None) -> Status:
+        field_def, by_ref, _ = _generic_item_case(content)
+        value, _ = decide(
+            field_def,
+            ("p", f"Sheet!A1:C1:{item}"),
+            [finding("C1", quote, "10", unit="barg")],
+            by_ref,
+            FILES,
+            grid_title=title,
+        )
+        return value.status
+
+    for header in ("Minimum", "Maximum"):
+        assert verdict(header, f"{header} Pressure is 10 barg.", "Process") is Status.NOT_SPECIFIED
+        named = f"In Process, {header} Pressure is 10 barg."
+        assert verdict(header, named, "Process") is Status.EXTRACTED
+        assert verdict(header, named, None) is Status.NOT_SPECIFIED  # ambiguous grid title
+    # an equipment tag names the item itself, in any grid
+    assert verdict("PSV-301", "PSV-301 Pressure is 10 barg.", None) is Status.EXTRACTED
+    assert verdict("PSV-301", "PSV-301 Pressure is 10 barg.", "Process") is Status.EXTRACTED
