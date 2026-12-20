@@ -74,9 +74,10 @@ FREE_FORM_ENTRY_LABEL = re.compile(
 )
 # A free-form entry table also names a clause or justification column.
 _ENTRY_SUPPORT = re.compile(
-    r"clause|section|article|reference|justif|reason|remark|explanation|basis|comment",
+    r"\b(?:clause|section|article|paragraph|justification|reason|explanation|basis)\b",
     re.IGNORECASE,
 )
+_ENTRY_TEXT_HEADER = re.compile(r"(?:description|entry|proposed text|details|text)", re.I)
 _ENTRY_ID_HEADER = re.compile(r"(?:item(?:\s+(?:no\.?|number|#))?|no\.?|number|#)", re.I)
 _ENTRY_ID = re.compile(r"(?:item\s+)?(?:\d+[a-z]?|[a-z]+[-/]\d+)", re.I)
 _PREFILLED_REASON = "no unambiguous writable cell; row has prefilled content"
@@ -361,11 +362,11 @@ class _Parser:
     @staticmethod
     def _irregular(table: Table) -> bool:
         """Rows that omit grid cells cannot be aligned with the header by column position."""
-        widths = {len(_row_cells(table, r)) for r in range(len(table.rows))}
-        omitted = any(
-            row._tr.xpath("./w:trPr/w:gridBefore | ./w:trPr/w:gridAfter") for row in table.rows
+        width = len(table.columns)
+        return any(
+            row.grid_cols_before or row.grid_cols_after or len(row.cells) != width
+            for row in table.rows
         )
-        return len(widths) > 1 or omitted
 
     @staticmethod
     def _contiguous(cols: list[int]) -> bool:
@@ -458,18 +459,20 @@ class _Parser:
 
     @staticmethod
     def _entry_kind(title: str, header: list[str] | None) -> str | None:
-        """Free-form entry lists (deviations, ...) are named by their heading or column roles.
+        """A draft needs an entry column and a distinct clause or justification column.
 
-        By columns, the entry role and the clause/justification role must be different columns:
-        one header such as "Alternative reference" cannot be both.
+        A heading can clarify a generic text column but cannot turn a pricing table into a
+        draft target.
         """
-        if m := FREE_FORM_ENTRY_LABEL.search(title):
-            return m[0].lower()
+        named = FREE_FORM_ENTRY_LABEL.search(title)
         for i, h in enumerate(header or []):
-            if (m := FREE_FORM_ENTRY_LABEL.search(h)) and any(
+            kind = FREE_FORM_ENTRY_LABEL.search(h) or (
+                named if _ENTRY_TEXT_HEADER.fullmatch(h) else None
+            )
+            if kind and any(
                 j != i and _ENTRY_SUPPORT.search(g) for j, g in enumerate(header or [])
             ):
-                return m[0].lower()
+                return kind[0].lower()
         return None
 
     def _drop_unmappable(

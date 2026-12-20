@@ -1085,6 +1085,33 @@ def test_required_signature_slot_is_not_an_answer_about_whether_to_sign() -> Non
     assert got.status is Status.MANUFACTURER_DECISION and got.value is None
 
 
+@pytest.mark.parametrize(
+    ("label", "record", "value"),
+    [
+        ("Contact person", "Supplier company name: Fixture Manufacturer", "Fixture Manufacturer"),
+        (
+            "Registered office address",
+            "Supplier email address: support@example.test",
+            "support@example.test",
+        ),
+        ("Contractor contact person", "Supplier contact person: Person A", "Person A"),
+        ("Contact person", "Contact person for the Supplier: Person A", "Person A"),
+        (
+            "Contact person",
+            "| Supplier contact person | Person AB | Contractor contact person | Person A |",
+            "Person A",
+        ),
+    ],
+)
+def test_party_detail_requires_the_correct_owner_attribute_and_value_boundary(
+    label: str, record: str, value: str
+) -> None:
+    field = FieldDef(field_id="f", label=label, location="Q!B9")
+    got, _ = decide(field, ("f", None), [finding("C1", value, value)], _ctx(record), FILES)
+    assert got.status is Status.NOT_SPECIFIED and got.value is None
+    assert got.rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+
 def test_technical_and_commercial_labels_are_not_party_fields() -> None:
     for label, text, value in [
         (
@@ -1250,6 +1277,9 @@ def test_party_fields_are_only_requests_for_the_partys_own_details() -> None:
     assert kind("Supplier company name") == ("identity", "manufacturer")
     # Recipient wording says who receives, not whose details are asked for.
     section = "Supplier details"
+    assert kind("Principal contact person", section) == ("contact", "manufacturer")
+    assert kind("Sub-supplier name", section) == ("identity", "ambiguous")
+    assert kind("Contractor name", section) == ("identity", "contractor")
     recipient = "Contact person for Contractor correspondence"
     assert kind(recipient, section) == ("contact", "manufacturer")
     assert kind("Contractor contact person", section) == ("contact", "contractor")

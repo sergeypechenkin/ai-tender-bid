@@ -6,7 +6,7 @@ quote copied from a table row has no cell separators). Case and wording are neve
 compatibility characters (superscripts, fullwidth digits) are not folded because that can change
 a number.
 
-A match must start and end on token boundaries (``_edges_ok``): it cannot begin or end inside a
+A match must start and end on token boundaries (``token_edges``): it cannot begin or end inside a
 word, an identifier (``PSV-101``), a decimal or grouped number (``15.5``, ``1,250.5``,
 ``1 250``), a fraction (``1/2``) or a superscript (``10³``), and it cannot drop a sign. A range
 dash between digits (``10-15``) separates two numbers. A number is only verified together with
@@ -43,7 +43,7 @@ def _is_unary(before: str) -> bool:
     return not (before and (before.isalnum() or before in ")%]}"))
 
 
-def _edges_ok(hay: str, start: int, end: int) -> bool:
+def token_edges(hay: str, start: int, end: int) -> bool:
     """The span ``hay[start:end]`` begins and ends on token boundaries."""
     first, last = hay[start], hay[end - 1]
     if start > 0 and (first.isalnum() or first in ".+-\u2212"):
@@ -96,7 +96,7 @@ def _bounded_spans(needle: str, hay: str) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     start = hay.find(needle)
     while start != -1:
-        if _edges_ok(hay, start + lead, start + len(needle) - trail):
+        if token_edges(hay, start + lead, start + len(needle) - trail):
             spans.append((start + lead, start + len(needle) - trail))
         start = hay.find(needle, start + 1)
     return spans
@@ -125,7 +125,7 @@ def _numbers(text: str) -> list[tuple[int, int, Fraction | str]]:
             before = text[start - 2] if start >= 2 else ""
             if _is_unary(before):  # a dash after a digit is a range separator
                 sign, start = ("-" if text[start - 1] in "-\u2212" else ""), start - 1
-        if not _edges_ok(text, start, end):
+        if not token_edges(text, start, end):
             continue
         token = sign + match.group()
         try:

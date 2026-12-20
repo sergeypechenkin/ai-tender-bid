@@ -49,6 +49,7 @@ from src.extraction.roles import (
     manufacturer_party_field,
     profile_attributes_for,
     repeats_prompt,
+    role_failure,
     signature_decision,
 )
 from src.response.deviations import is_deviation_field, place_drafts
@@ -636,6 +637,11 @@ async def answer_form(
         elif selected is not None:
             # A rejected package value is never replaced by a suggestion or profile value.
             answer = _from_summary(fd, key, proposal, source) if proposal and source else None
+            if answer is not None and answer.quote and is_contractor_party_field(fd, section(fd)):
+                reason = role_failure(fd, answer.value, answer.quote, section_title=section(fd))
+                if reason:
+                    reasons.append(reason)
+                    answer = None
             rejected += answer is None
         else:
             # Static Manufacturer profile data beats a catalog suggestion; a [TBD] profile value
