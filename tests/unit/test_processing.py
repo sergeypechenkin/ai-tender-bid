@@ -22,7 +22,9 @@ from unittest.mock import Mock
 
 import pytest
 from docx import Document
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
+from openpyxl.styles import Border, Side
 
 from src.commercial.model import ModelResponse
 from src.extraction.fields import FieldKey
@@ -1395,6 +1397,64 @@ async def test_xlsx_pipeline_only_requests_and_reports_writable_slots(
         "No writable slot" in str(cell) for row in sheet.iter_rows(values_only=True) for cell in row
     )
     assert not any(cell.value == f"Quote!{removed['coord']}" for cell in sheet["A"])
+
+
+async def test_xlsx_pipeline_uses_a_confirmed_tag_but_preserves_the_numbered_slot(
+    world_run: Callable[..., Any],
+) -> None:
+    world = build_world("package_a_xlsx_quote")
+    [template_id] = world.template_ids()
+    template = next(f for f in world.package.files if f.id == template_id)
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.append(["Parameter", "Valve 1", "Valve 2"])
+    sheet.append(["Set pressure (barg)", None, None])
+    sheet.append(["Body material", None, None])
+    for row in sheet.iter_rows(min_row=2, min_col=2):
+        for cell in row:
+            cell.border = Border(bottom=Side(style="thin"))
+    sheet["B1"].comment = Comment("Equipment tag: PSV-401", "Manufacturer")
+    buff = io.BytesIO()
+    workbook.save(buff)
+    world.prepared[template_id] = buff.getvalue()
+    template.sha256 = hashlib.sha256(buff.getvalue()).hexdigest()
+
+    [source, *_] = [f for f in world.package.files if f.role is FileRole.SOURCE]
+    path = output_path(SETTINGS, PACKAGE_ID, source.id)
+    document = json.loads(world.outputs.blobs[path])
+    document["blocks"] = [
+        {
+            "text": "| PSV-401 | Set pressure: 12 barg |\n| PSV-402 | Set pressure: 30 barg |",
+            "method": "native",
+            "page": 1,
+        }
+    ]
+    world.outputs.blobs[path] = json.dumps(document).encode()
+    world.answers.clear()
+    world.answers.update(
+        {
+            ("set_pressure", "Valve 1"): [
+                ("extracted", "12", "barg", "12 barg"),
+                ("extracted", "30", "barg", "30 barg"),
+            ],
+            ("set_pressure", "Valve 2"): [("extracted", "30", "barg", "30 barg")],
+        }
+    )
+    await world_run(world)
+
+    assert world.job.status is JobStatus.SUCCEEDED
+    item_payloads = [p["line_item"] for p in world.field_model.payloads]
+    assert any(
+        item["key"] == "Valve 1" and item["evidence_tag"] == "PSV-401" for item in item_payloads
+    )
+    filled = next(b for p, b in world.outputs.blobs.items() if p.startswith("filled_template/"))
+    output = load_workbook(io.BytesIO(filled))["Sheet"]
+    assert output["B1"].value == "Valve 1"
+    assert output["B1"].comment.text == "Equipment tag: PSV-401"
+    assert output["B2"].value == 12 and output["C2"].value is None
+    assert "template note at Sheet!B1" in output["B2"].comment.text
+    assert 'Quote: "12 barg"' in output["B2"].comment.text
 
 
 async def test_same_named_templates_get_distinct_coverage_rows(

@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import io
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -69,6 +70,8 @@ _ID_PREFIXED = re.compile(
     r"^(?:(?:item|no|line|pos|position|tag|sl|s/n)[\s.#-]*|valve\s+)\d+[a-z]?$", re.I
 )
 _ID_TOKEN = re.compile(r"^[\w./-]*\d[\w./-]*$")
+_TAG_NOTE = re.compile(r"^equipment tag\s*:", re.I)
+_TAG_NOTE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Header words that declare a column's role. A unit or section column is context, never a label
 # or a response; "existing/current" columns hold the Contractor's own values, never labels.
 _UNIT_HEADER = re.compile(r"^(units?|uom|unit of measure(ment)?)$", re.I)
@@ -95,10 +98,17 @@ class SkippedField:
 
 @dataclass(frozen=True)
 class GridWarning:
-    """A recognisable response grid whose slots could not be detected safely (never content)."""
+    """A response-grid issue (never tender content)."""
 
-    location: str  # the grid's header range
+    location: str
     message: str
+    code: str = "template_grid_without_slots"
+
+
+@dataclass(frozen=True)
+class ItemTag:
+    identifier: str
+    location: str
 
 
 @dataclass
@@ -108,8 +118,10 @@ class ParsedXlsxTemplate:
     slots: dict[str, dict[str, str]] = field(default_factory=dict)
     # Labelled cells that were deliberately not made fields (already filled by the Contractor).
     skipped: list[SkippedField] = field(default_factory=list)
-    # Template-level findings: grids with blank response cells but no detected slots.
+    # Template-level findings: ambiguous grids or unusable equipment tag notes.
     warnings: list[GridWarning] = field(default_factory=list)
+    # A confirmed equipment tag on a positional item's header note, not a different slot key.
+    item_tags: dict[str, ItemTag] = field(default_factory=dict)
 
 
 def parse_xlsx_template(
@@ -243,6 +255,7 @@ class _Builder:
     def __init__(self) -> None:
         self.sections: list[tuple[str, str, str]] = []  # (key, sheet, title)
         self.tables: dict[str, list[tuple[str, str]]] = {}  # table id -> (display key, label)
+        self.item_tags: dict[tuple[str, str], ItemTag] = {}
         self.fields: list[_RawField] = []
         self.skipped: list[SkippedField] = []
         self.warnings: list[GridWarning] = []
@@ -326,7 +339,13 @@ class _Builder:
             fields=defs,
         )
         return ParsedXlsxTemplate(
-            schema=schema, slots=slots, skipped=self.skipped, warnings=self.warnings
+            schema=schema,
+            slots=slots,
+            skipped=self.skipped,
+            warnings=self.warnings,
+            item_tags={
+                item_key(table, display): tag for (table, display), tag in self.item_tags.items()
+            },
         )
 
 
@@ -734,6 +753,47 @@ class _SheetParser:
                 )
             )
 
+    def _register_items(self, table_id: str, items: list[tuple[str, str, int, int]]) -> None:
+        self.b.add_table(table_id, [(key, label) for key, label, _, _ in items])
+        tags: dict[str, ItemTag] = {}
+        known: Counter[str] = Counter()
+
+        def warn(location: str, message: str) -> None:
+            self.b.warnings.append(GridWarning(location, message, "template_item_tag_note"))
+
+        for key, _, r, c in items:
+            header = self.text(r, c) or ""
+            if is_tag_identifier(header):
+                known[header.casefold()] += 1
+            cell = self.ws.cell(r, c)
+            if cell.comment is None:
+                continue
+            text = cell.comment.text.strip()
+            prefix = _TAG_NOTE.match(text)
+            if prefix is None:
+                continue
+            location = _ref(self.ws.title, cell.coordinate)
+            if (not is_generic_item(header) and not header.isdigit()) or (
+                (r, c) in self.merge_top or (r, c) in self.merge_inner
+            ):
+                warn(location, "Equipment tag note ignored: use an unmerged numbered item header.")
+                continue
+            identifier = text[prefix.end() :].strip()
+            if not (
+                _TAG_NOTE_VALUE.fullmatch(identifier)
+                and any(ch.isalpha() for ch in identifier)
+                and any(ch.isdigit() for ch in identifier)
+            ):
+                warn(location, "Equipment tag note ignored: specify one equipment tag only.")
+                continue
+            tags[key] = ItemTag(identifier, location)
+            known[identifier.casefold()] += 1
+        for key, tag in tags.items():
+            if known[tag.identifier.casefold()] > 1:
+                warn(tag.location, "Equipment tag note ignored: the tag is repeated in this grid.")
+            else:
+                self.b.item_tags[table_id, key] = tag
+
     def _columns_as_items(self, t: _Table, lc: int, item_cols: list[int]) -> None:
         if not item_cols:
             return
@@ -746,7 +806,7 @@ class _SheetParser:
             )
         )
         table_id = self._table_id(t)
-        self.b.add_table(table_id, [(keys[c], keys[c]) for c in item_cols])
+        self._register_items(table_id, [(keys[c], keys[c], t.header_row, c) for c in item_cols])
         sections: dict[str, tuple[str, str]] = {}  # a title repeated in this grid is one section
         for rr in t.rows:
             title = next((x for c in context if (x := self.text(rr, c))), None)
@@ -772,11 +832,11 @@ class _SheetParser:
             [self.text(rr, lc) or str(i) for i, rr in enumerate(t.rows, start=1)]
         )
         table_id = self._table_id(t)
-        items: list[tuple[str, str]] = []
+        items: list[tuple[str, str, int, int]] = []
         for index, (rr, key) in enumerate(zip(t.rows, raw_keys, strict=True), start=1):
             keys[rr] = key
-            items.append((key, key if self.text(rr, lc) else f"Item {index}"))
-        self.b.add_table(table_id, items)
+            items.append((key, key if self.text(rr, lc) else f"Item {index}", rr, lc))
+        self._register_items(table_id, items)
         for c in field_cols:
             label = self.text(t.header_row, c)
             if not label:

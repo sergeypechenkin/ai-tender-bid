@@ -25,6 +25,9 @@ Form filling leaves Manufacturer signature slots open even when the form describ
 signature as required. Word rows with shared choice cells or a prefilled draft clause
 are reported instead of guessed, and row-level `VTA`/`VTC` markers withhold proposed writes.
 See the [user guide](docs/user-guide.md#answer-coverage) for how this affects answer coverage.
+For numbered Excel items without source tags, a confirmed tag can be added as an
+[Excel note](docs/user-guide.md#numbered-equipment-in-excel) without changing the form's layout.
+Word scope-of-supply fields need a tender-specific answer, not a definition of the term.
 
 ## Topology at a glance
 - One shared environment (`dev`, resource group `rg-tender-dev`) for development and demonstrations, synthetic data only.

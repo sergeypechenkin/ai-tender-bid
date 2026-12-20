@@ -264,6 +264,14 @@ _WORDS = re.compile(r"[a-z0-9]+")
 _PARENTHESES = re.compile(r"\([^)]*\)")
 _SIGNOFF_SEPARATOR = re.compile(r"\s*[/&]\s*|\s+and\s+", re.IGNORECASE)
 _SIGNOFF_PARTS = frozenset({"name", "title", "date", "position", "signature", "designation"})
+_SCOPE_DEFINITION = re.compile(
+    r"^(?:scope of supply )?(?:means |is )?all "
+    r"(?:activities|goods|materials|obligations|services|works?)"
+    r"(?: and (?:activities|goods|materials|obligations|services|works?))* "
+    r"to be (?:carried out|performed|provided|supplied) by (?:or on behalf of )?"
+    r"(?:the )?(?:manufacturer|supplier|vendor) under (?:the |this )?"
+    r"(?:contract|purchase order|agreement)$"
+)
 
 
 def _words(text: str) -> list[str]:
@@ -309,7 +317,10 @@ def repeats_prompt(field_def: FieldDef, value: str | None) -> bool:
             if {"date", words[0]} <= parts <= _SIGNOFF_PARTS and len(parts) >= 2:
                 return True
     body = _question(text, label=False)
-    if body and body in [q for q in (_question(t) for t in labels) if q]:
+    questions = [_question(t) for t in labels]
+    if body and body in questions:
+        return True
+    if ["scope", "of", "supply"] in questions and _SCOPE_DEFINITION.fullmatch(" ".join(words)):
         return True
     if _INSTRUCTION.match(text) and len(words) > 1:
         vocabulary = {w for t in labels for w in _question(t)}

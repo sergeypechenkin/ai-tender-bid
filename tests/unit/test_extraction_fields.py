@@ -43,6 +43,7 @@ from src.shared.schemas import (
     Section,
     Status,
 )
+from src.templates.xlsx_parser import ItemTag
 from tests.accuracy import score
 from tests.extraction_harness import (
     DIMS,
@@ -1062,6 +1063,48 @@ def test_a_compound_signoff_label_fragment_is_not_an_answer(label: str, value: s
     answer = _extracted(label, f"{label}: ______________", value)
     assert answer.status is Status.NOT_SPECIFIED
     assert answer.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
+def test_scope_of_supply_requires_more_than_a_generic_definition() -> None:
+    definition = (
+        "All activities and obligations to be performed by or on behalf of Supplier "
+        "under the purchase order"
+    )
+    answer = _extracted("Scope of supply", f"Scope of supply means {definition}.", definition)
+    assert answer.status is Status.NOT_SPECIFIED
+    assert answer.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+    specific = "Two pressure relief valves and installation support"
+    answer = _extracted("Scope of supply", f"Scope of supply: {specific}.", specific)
+    assert (answer.status, answer.value) == (Status.EXTRACTED, specific)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "PSV-401 and PSV-402: set pressure 12 barg.",
+        "PSV-401\n\n| Set pressure | 12 barg |",
+    ],
+)
+def test_a_confirmed_tag_needs_an_unambiguous_record(text: str) -> None:
+    fd = FieldDef(
+        field_id="pressure",
+        label="Set pressure",
+        location="Sheet!B2",
+        per_line_item=True,
+        expected_type=ExpectedType.NUMBER,
+        unit_hint="barg",
+    )
+    answer, _ = decide(
+        fd,
+        ("pressure", "Valve 1"),
+        [finding("C1", "12 barg", "12", unit="barg")],
+        _ctx(text),
+        FILES,
+        ("PSV-401", "PSV-402"),
+        item_tag=ItemTag("PSV-401", "Sheet!B1"),
+    )
+    assert answer.status is Status.NOT_SPECIFIED
+    assert answer.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
 
 
 def test_manufacturer_signatures_are_never_filled_but_a_vta_marker_is_kept() -> None:

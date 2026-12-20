@@ -65,7 +65,7 @@ from src.shared.schemas import (
     TokenUsage,
 )
 from src.templates.docx_parser import DocxFormParse
-from src.templates.xlsx_parser import ParsedXlsxTemplate, is_tag_identifier, parse_location
+from src.templates.xlsx_parser import ItemTag, ParsedXlsxTemplate, is_tag_identifier, parse_location
 
 PROMPT_PATH: Final = Path(__file__).resolve().parent.parent / "prompts" / "field_extraction.md"
 MAX_FIELDS_PER_CALL: Final = 12
@@ -231,6 +231,7 @@ class FieldGroup:
     # The section title when no other section of the template has it: the only thing that can tie
     # a template-only item name ("Item 1", "Minimum", reused by several grids) to one grid.
     grid_title: str | None = None
+    item_tag: ItemTag | None = None
 
     def key(self, field_def: FieldDef) -> FieldKey:
         return (field_def.field_id, self.line_item.key if self.line_item else None)
@@ -291,6 +292,7 @@ def build_groups(
     skip: Collection[FieldKey] = (),
     *,
     line_item_slots: LineItemSlots | None = None,
+    item_tags: Mapping[str, ItemTag] | None = None,
 ) -> list[FieldGroup]:
     """Section groups, split per line item for per-line-item fields and into model-sized batches."""
     section_order: list[str | None] = [s.section_id for s in schema.sections]
@@ -301,13 +303,21 @@ def build_groups(
     ordered += [s for s in by_section if s not in section_order]
 
     groups: list[FieldGroup] = []
-    peers = tuple(source_identifier(i.key) for i in schema.line_items)
+    tags = item_tags or {}
+    item_names = [(i.key, source_identifier(i.key)) for i in schema.line_items]
+    peers = tuple(name for _, name in item_names)
+    tag_peers = tuple(
+        tags[key].identifier if key in tags else name
+        for key, name in item_names
+        if key in tags or is_tag_identifier(name)
+    )
     titles = {s.section_id: s.title for s in schema.sections}
     title_counts = Counter(t.casefold() for t in titles.values())
     unique_titles = {k: t for k, t in titles.items() if title_counts[t.casefold()] == 1}
 
     def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
         key = item.key if item else None
+        tag = tags.get(key) if key is not None else None
         wanted = [
             f
             for f in fields
@@ -323,9 +333,10 @@ def build_groups(
                     section,
                     batch,
                     item,
-                    peers,
+                    tag_peers if tag is not None else peers,
                     titles.get(section or ""),
                     unique_titles.get(section or ""),
+                    tag,
                 )
             )
 
@@ -339,7 +350,9 @@ def build_groups(
 
 def _query(group: FieldGroup, field_def: FieldDef) -> str:
     parts = [field_def.label, *field_def.synonyms]
-    if group.line_item is not None:
+    if group.item_tag is not None:
+        parts.insert(0, group.item_tag.identifier)
+    elif group.line_item is not None:
         parts.insert(0, group.line_item.label)
     return " ".join(parts)[:MAX_QUERY_CHARS]
 
@@ -421,6 +434,9 @@ def build_payload(
     group: FieldGroup, chunks: Sequence[ContextChunk], files: Mapping[str, PackageFile]
 ) -> str:
     item = group.line_item
+    item_payload = {"key": item.key, "label": item.label} if item else None
+    if item_payload is not None and group.item_tag is not None:
+        item_payload["evidence_tag"] = group.item_tag.identifier
     return json.dumps(
         {
             "fields": [
@@ -433,7 +449,7 @@ def build_payload(
                 }
                 for f in group.fields
             ],
-            "line_item": {"key": item.key, "label": item.label} if item else None,
+            "line_item": item_payload,
             "context": [
                 {
                     "ref": c.ref,
@@ -530,6 +546,7 @@ def _names_item(
     key: FieldKey,
     peers: Collection[str],
     grid_title: str | None = None,
+    item_tag: ItemTag | None = None,
 ) -> bool:
     """The quote's own record names the line item, or the chunk's heading scope is that item's.
 
@@ -541,6 +558,13 @@ def _names_item(
     two sections share the title) the evidence could belong to any grid, so it is not attributed.
     """
     assert key[1] is not None
+    if item_tag is not None:
+        name = item_tag.identifier
+        return record_mentions(quote, chunk.content, name) and not any(
+            record_mentions(quote, chunk.content, name, peer)
+            for peer in set(peers)
+            if peer.casefold() != name.casefold()
+        )
     name = source_identifier(key[1])
     if name != key[1] and not is_tag_identifier(name):
         return grid_title is not None and record_mentions(quote, chunk.content, name, grid_title)
@@ -574,6 +598,7 @@ def _verify(
     peers: Collection[str] = (),
     section_title: str | None = None,
     grid_title: str | None = None,
+    item_tag: ItemTag | None = None,
 ) -> _Verified | RejectionReason:
     chunk = chunks.get(finding.source_ref)
     if chunk is None or (chunk.page is None and not chunk.locator):
@@ -583,7 +608,7 @@ def _verify(
     quote = finding.quote.strip()
     # A value for one line item must come from a sentence or row that names that item, or from
     # text under a heading that names only that item.
-    if key[1] is not None and not _names_item(chunk, quote, key, peers, grid_title):
+    if key[1] is not None and not _names_item(chunk, quote, key, peers, grid_title, item_tag):
         return RejectionReason.ITEM_NOT_NAMED
     file = files[chunk.file_id]
     outcome = finding.outcome
@@ -652,6 +677,7 @@ def decide(
     peers: Collection[str] = (),
     section_title: str | None = None,
     grid_title: str | None = None,
+    item_tag: ItemTag | None = None,
 ) -> tuple[FieldValue, int]:
     """The final value for one field and line item, and how many findings were rejected.
 
@@ -660,9 +686,10 @@ def decide(
     ``section_title`` is the template section holding the field; it says whose field it is when
     the label does not. ``grid_title`` is that title when it is unique in the template
     (``FieldGroup.grid_title``); it attributes generic item names shared by several grids.
+    For a confirmed ``item_tag``, the record must name that tag and no other known tag.
     """
     checked = [
-        _verify(f, field_def, key, chunks, files, peers, section_title, grid_title)
+        _verify(f, field_def, key, chunks, files, peers, section_title, grid_title, item_tag)
         for f in findings
     ]
     verified = [c for c in checked if isinstance(c, _Verified)]
@@ -835,7 +862,13 @@ async def extract_group(
             group.peers,
             group.section_title,
             group.grid_title,
+            group.item_tag,
         )
+        if group.item_tag is not None:
+            note = f"Equipment tag supplied in the template note at {group.item_tag.location}."
+            value = value.model_copy(
+                update={"notes": " ".join(n for n in (value.notes, note) if n)}
+            )
         if excluded and value.status is Status.NOT_SPECIFIED:
             value = value.model_copy(
                 update={"notes": " ".join(n for n in (value.notes, EXCLUDED_NOTE) if n)}

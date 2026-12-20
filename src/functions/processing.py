@@ -139,7 +139,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "6"
+EVIDENCE_POLICY_VERSION: Final = "7"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
@@ -529,12 +529,12 @@ def _excluded_issues(step: str, excluded: Sequence[ExcludedPassage]) -> list[Pre
 
 
 def _grid_issues(file: PackageFile, template: LoadedTemplate) -> list[PreparationIssue]:
-    """XLSX grids with blank response cells but no detected slot: where they are, not what."""
+    """Report XLSX grid and tag-note issues without including cell or note text."""
     if template.xlsx is None:
         return []
     return [
         PreparationIssue(
-            code="template_grid_without_slots",
+            code=w.code,
             message=f"'{_safe_stem(file.name)}' ({w.location}): {w.message}",
             path=w.location,
             file_id=file.id,
@@ -646,7 +646,12 @@ async def _load_template(
 
 def template_groups(template: LoadedTemplate) -> list[FieldGroup]:
     """Field groups to extract; slots already holding a template VTA/VTC marker are not asked."""
-    return build_groups(template.schema, template.markers, line_item_slots=template.line_item_slots)
+    return build_groups(
+        template.schema,
+        template.markers,
+        line_item_slots=template.line_item_slots,
+        item_tags=template.xlsx.item_tags if template.xlsx is not None else None,
+    )
 
 
 def merge_extraction(

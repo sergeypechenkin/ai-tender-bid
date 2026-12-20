@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook
+from openpyxl.comments import Comment
 from openpyxl.styles import Border, Font, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.worksheet import Worksheet
@@ -222,6 +223,29 @@ def test_numbered_valve_columns_use_the_adjacent_parameter_labels() -> None:
     assert parsed.slots[fields["Body material"].field_id] == {"Valve 1": "C7"}
     assert not is_tag_identifier("Valve 1")
     assert is_tag_identifier("VALVE-1")
+
+
+def test_equipment_tag_note_is_scoped_to_its_numbered_header_and_grid() -> None:
+    wb = Workbook()
+    for name, tag in (("Grid A", "PSV-101"), ("Grid B", "PSV-201")):
+        ws = wb.create_sheet(name)
+        ws.append(["Parameter", "Valve 1", "Valve 2", "Valve 3", "Valve 4"])
+        ws.append(["Set pressure (barg)", None, None, None, None])
+        ws.append(["Body material", None, None, None, None])
+        for row in ws.iter_rows(min_row=2, min_col=2):
+            for cell in row:
+                cell.border = BOX
+        ws["B1"].comment = Comment(f"Equipment tag: {tag}", "Manufacturer")
+        ws["C1"].comment = Comment("Equipment tag: PSV-102", "Manufacturer")
+        ws["D1"].comment = Comment("Equipment tag: psv-102", "Manufacturer")
+        ws["E1"].comment = Comment("Equipment tag: PSV-103 or PSV-104", "Manufacturer")
+    parsed = parse_xlsx_template(_to_bytes(wb), "t")
+    assert {key: (tag.identifier, tag.location) for key, tag in parsed.item_tags.items()} == {
+        "'Grid A'!A1:E1:Valve 1": ("PSV-101", "'Grid A'!B1"),
+        "'Grid B'!A1:E1:Valve 1": ("PSV-201", "'Grid B'!B1"),
+    }
+    assert len(parsed.warnings) == 6
+    assert {warning.code for warning in parsed.warnings} == {"template_item_tag_note"}
 
 
 def test_partially_prefilled_item_range_keeps_prefilled_cells_out_of_slots() -> None:
