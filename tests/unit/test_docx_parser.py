@@ -416,19 +416,57 @@ def test_numbered_entry_rows_stay_grouped_and_keep_the_prefilled_number() -> Non
     ]
 
 
-def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> None:
-    for headers in (("Item", "Alternative reference", "Price"), ("Item", "Alternative", "Price")):
+def test_prefilled_clause_is_not_a_target_for_an_unrelated_draft() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Deviations", ("Item", "Clause", "Deviation", "Justification"), 2)
+        t = doc.tables[0]
+        t.cell(1, 0).text, t.cell(1, 1).text = "1", "4.1"
+        t.cell(2, 0).text = "2"
 
-        def build(doc: DocxDocument, h: tuple[str, ...] = headers) -> None:
-            _header_table(doc, "Prices", h, 1)
+    parsed = parse_docx_form(_build(build), "t")
+    assert [f.location for f in parsed.schema.fields] == ["table1/row3/col2:4"]
+    assert [s.location for s in parsed.skipped] == ["table1/row2/col1:4"]
+
+
+def test_questionnaire_skips_choices_sharing_a_vertical_merge() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Questions", ("Question", "Yes", "No", "Comments"), 3)
+        t = doc.tables[0]
+        for r in range(1, 4):
+            t.cell(r, 0).text = f"Question {r}?"
+        t.cell(1, 1).merge(t.cell(2, 1))
+
+    parsed = parse_docx_form(_build(build), "t")
+    assert [f.location for f in parsed.schema.fields] == ["table1/row4/col2:3"]
+    assert [s.location for s in parsed.skipped] == ["table1/row2/col2:3", "table1/row3/col2:3"]
+
+
+def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> None:
+    for title, headers in (
+        ("Prices", ("Item", "Alternative reference", "Price")),
+        ("Pricing alternatives", ("Item", "Alternative", "Price")),
+        ("Prices", ("Item", "Alternative", "Price", "Remarks")),
+    ):
+
+        def build(doc: DocxDocument, heading: str = title, h: tuple[str, ...] = headers) -> None:
+            _header_table(doc, heading, h, 1)
 
         result = parse_docx_form(_build(build), "t")
-        assert [f.location for f in result.schema.fields] == [
-            "table1/row2/col1",
-            "table1/row2/col2",
-            "table1/row2/col3",
+        assert [f.location for f in result.schema.fields[:3]] == [
+            f"table1/row2/col{col}" for col in range(1, 4)
         ]
         assert all(f.field_id.startswith("cell_") for f in result.schema.fields)
+
+
+def test_clarification_question_keeps_its_label_and_response_location() -> None:
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Clarifications", ("Topic", "Response", "Remarks"), 1)
+        doc.tables[0].cell(1, 0).text = "Delivery time"
+
+    parsed = parse_docx_form(_build(build), "t")
+    assert [(f.label, f.location) for f in parsed.schema.fields] == [
+        ("Delivery time", "table1/row2/col2")
+    ]
 
 
 def test_blank_rows_without_any_header_are_reported() -> None:
@@ -475,6 +513,30 @@ def test_table_with_omitted_grid_cells_is_reported_not_crashed() -> None:
         ("Team: Role", "table2/row2/col1"),
         ("Team: Name", "table2/row2/col2"),
         ("Team: Phone", "table2/row2/col3"),
+    ]
+
+
+def test_table_rows_must_match_declared_grid_but_zero_omission_is_valid() -> None:
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    def build(doc: DocxDocument) -> None:
+        _header_table(doc, "Contacts", ("Role", "Name", "Phone", "Email"), 1)
+        _header_table(doc, "Team", ("Role", "Name", "Phone"), 1)
+        for row in doc.tables[0].rows:
+            row._tr.remove(row._tr.tc_lst[-1])
+        for row in doc.tables[1].rows:
+            for name in ("gridBefore", "gridAfter"):
+                omission = OxmlElement(f"w:{name}")
+                omission.set(qn("w:val"), "0")
+                row._tr.get_or_add_trPr().append(omission)
+
+    parsed = parse_docx_form(_build(build), "t")
+    assert [s.location for s in parsed.skipped] == ["table1/row1/col1:3"]
+    assert [f.location for f in parsed.schema.fields] == [
+        "table2/row2/col1",
+        "table2/row2/col2",
+        "table2/row2/col3",
     ]
 
 

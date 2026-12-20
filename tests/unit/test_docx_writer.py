@@ -421,6 +421,26 @@ def test_marker_cell_keeps_vta_and_proposal_is_withheld_with_reason() -> None:
     assert texts[4].startswith("Not written: original VTA marker stands")
 
 
+def test_comment_marker_withholds_other_scalar_responses_in_the_row() -> None:
+    doc = Document()
+    table = doc.add_table(rows=2, cols=4)
+    for cell, text in zip(
+        table.rows[0].cells, ("Parameter", "Min", "Max", "Comments"), strict=True
+    ):
+        cell.text = text
+    table.cell(1, 0).text, table.cell(1, 3).text = "Set pressure", "VTA"
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    data = buffer.getvalue()
+    parsed = parse_docx_form(data, "t")
+    fid = _fid(parsed, "table1/row2/col3")
+    result = write_docx_form(data, parsed, [_profile(fid, "40")])
+    row = Document(io.BytesIO(result.content)).tables[0].rows[1]
+    assert [c.text for c in row.cells] == ["Set pressure", "", "", "VTA"]
+    assert fid not in result.written
+    assert "original VTA marker stands" in result.withheld[fid]
+
+
 def test_written_and_withheld_are_distinguished_in_the_appendix() -> None:
     _, result, out = _synthetic_write(
         lambda p: [

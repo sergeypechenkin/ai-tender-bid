@@ -21,6 +21,11 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 | [`.github/copilot-instructions.md`](.github/copilot-instructions.md) | Project rules (naming, security, statuses) |
 | [`src/webapp/README.md`](src/webapp/README.md) | Web backend API, frontend (real vs mocked endpoints), config, prerequisites |
 
+Form filling leaves Manufacturer signature slots open even when the form describes the
+signature as required. Word rows with shared choice cells or a prefilled draft clause
+are reported instead of guessed, and row-level `VTA`/`VTC` markers withhold proposed writes.
+See the [user guide](docs/user-guide.md#answer-coverage) for how this affects answer coverage.
+
 ## Topology at a glance
 - One shared environment (`dev`, resource group `rg-tender-dev`) for development and demonstrations, synthetic data only.
 - Public Entra-protected web ingress. Storage, Cosmos DB, AI Search, Key Vault, Document Intelligence, Foundry, Durable Task Scheduler and the worker Function App use private endpoints and private DNS with public access disabled; App Service and the worker reach them through VNet integration.

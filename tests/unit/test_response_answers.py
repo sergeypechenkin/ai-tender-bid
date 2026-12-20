@@ -823,6 +823,19 @@ async def test_a_contractor_owned_contact_never_takes_profile_or_catalog_data() 
     assert got["marked"].status is Status.VTC and got["marked"].catalog_reference is None
 
 
+async def test_contractor_contact_rejects_a_manufacturer_summary_value() -> None:
+    summary = TenderSummary(sdrl_items=[_item("Contact", "Supplier contact: Person A", 1)])
+    fields = [FieldDef(field_id="contact", label="Contractor contact person", location="Q!B1")]
+    probe = FakeModel()
+    await _answer(fields, probe, summary=summary)
+    sid = _id_of(probe, "Contact")
+    got = await _answer(
+        fields, FakeModel({"contact": {"summary_id": sid, "value": "Person A"}}), summary=summary
+    )
+    assert got["contact"].status is Status.NOT_SPECIFIED
+    assert got["contact"].rejected_reasons == [RejectionReason.WRONG_PARTY]
+
+
 async def test_a_known_conflict_about_the_manufacturers_details_is_never_replaced() -> None:
     quote = "Supplier e-mail: a@example.invalid or b@example.invalid"
     item = _item("Contact", quote, 1)

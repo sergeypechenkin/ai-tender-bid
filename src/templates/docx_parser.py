@@ -74,9 +74,12 @@ FREE_FORM_ENTRY_LABEL = re.compile(
 )
 # A free-form entry table also names a clause or justification column.
 _ENTRY_SUPPORT = re.compile(
-    r"clause|section|article|reference|justif|reason|remark|explanation|basis|comment",
+    r"\b(?:clause|section|article|paragraph|justification|reason|explanation|basis)\b",
     re.IGNORECASE,
 )
+_ENTRY_TEXT_HEADER = re.compile(r"(?:description|entry|proposed text|details|text)", re.I)
+_ENTRY_ID_HEADER = re.compile(r"(?:item(?:\s+(?:no\.?|number|#))?|no\.?|number|#)", re.I)
+_ENTRY_ID = re.compile(r"(?:item\s+)?(?:\d+[a-z]?|[a-z]+[-/]\d+)", re.I)
 _PREFILLED_REASON = "no unambiguous writable cell; row has prefilled content"
 _AMBIGUOUS_REASON = (
     "several empty cells and no distinct column labels to tell them apart; no target guessed"
@@ -359,11 +362,11 @@ class _Parser:
     @staticmethod
     def _irregular(table: Table) -> bool:
         """Rows that omit grid cells cannot be aligned with the header by column position."""
-        widths = {len(_row_cells(table, r)) for r in range(len(table.rows))}
-        omitted = any(
-            row._tr.xpath("./w:trPr/w:gridBefore | ./w:trPr/w:gridAfter") for row in table.rows
+        width = len(table.columns)
+        return any(
+            row.grid_cols_before or row.grid_cols_after or len(row.cells) != width
+            for row in table.rows
         )
-        return len(widths) > 1 or omitted
 
     @staticmethod
     def _contiguous(cols: list[int]) -> bool:
@@ -398,12 +401,17 @@ class _Parser:
     ) -> None:
         c1, c2 = choice_cols[0] + 1, choice_cols[-1] + 1
         comment_col = next((i for i, h in enumerate(header) if _is_comment(h)), None)
+        shared = self._vertically_shared(table)
+        response_cols = choice_cols if comment_col is None else [*choice_cols, comment_col]
         for r in rows:
             cells = _row_cells(table, r)
             label = _text(cells[0])
             if not label:
                 continue
             loc = f"table{t_no}/row{r + 1}/col{c1}:{c2}"
+            if any(cells[i]._tc in shared for i in response_cols):
+                self.skipped.append(SkippedRow(loc, label, _VMERGED_REASON))
+                continue
             fd = self._add_field(
                 "q_", label, location=loc, expected_type=ExpectedType.CHOICE, section_id=section_id
             )
@@ -451,18 +459,20 @@ class _Parser:
 
     @staticmethod
     def _entry_kind(title: str, header: list[str] | None) -> str | None:
-        """Free-form entry lists (deviations, ...) are named by their heading or column roles.
+        """A draft needs an entry column and a distinct clause or justification column.
 
-        By columns, the entry role and the clause/justification role must be different columns:
-        one header such as "Alternative reference" cannot be both.
+        A heading can clarify a generic text column but cannot turn a pricing table into a
+        draft target.
         """
-        if m := FREE_FORM_ENTRY_LABEL.search(title):
-            return m[0].lower()
+        named = FREE_FORM_ENTRY_LABEL.search(title)
         for i, h in enumerate(header or []):
-            if (m := FREE_FORM_ENTRY_LABEL.search(h)) and any(
+            kind = FREE_FORM_ENTRY_LABEL.search(h) or (
+                named if _ENTRY_TEXT_HEADER.fullmatch(h) else None
+            )
+            if kind and any(
                 j != i and _ENTRY_SUPPORT.search(g) for j, g in enumerate(header or [])
             ):
-                return m[0].lower()
+                return kind[0].lower()
         return None
 
     def _drop_unmappable(
@@ -513,20 +523,19 @@ class _Parser:
         if entry:
             if not FREE_FORM_ENTRY_LABEL.search(title):
                 row_label = f"{title} - {entry} row {n}"
-            free = [i for i, c in enumerate(cells) if self._writable(c)]
+            start = int(
+                bool(_ENTRY_ID_HEADER.fullmatch(header[0]) and _ENTRY_ID.fullmatch(_text(cells[0])))
+            )
+            response = cells[start:]
             reason = _PREFILLED_REASON
-            if free:
-                inside = cells[free[0] : free[-1] + 1]
-                if all(self._writable(c) for c in inside):
-                    if any(c._tc in self._shared for c in inside):
-                        reason = _VMERGED_REASON
-                    else:
-                        loc = f"table{t_no}/row{r + 1}/col{free[0] + 1}:{free[-1] + 1}"
-                        fd = self._add_field(
-                            "rows_", row_label, location=loc, section_id=section_id
-                        )
-                        self._marker(fd.field_id, loc, inside)
-                        return
+            if response and all(self._writable(c) for c in response):
+                if any(c._tc in self._shared for c in response):
+                    reason = _VMERGED_REASON
+                else:
+                    loc = f"table{t_no}/row{r + 1}/col{start + 1}:{len(cells)}"
+                    fd = self._add_field("rows_", row_label, location=loc, section_id=section_id)
+                    self._marker(fd.field_id, loc, response)
+                    return
             loc = f"table{t_no}/row{r + 1}/col1:{len(cells)}"
             self.skipped.append(SkippedRow(loc, row_label, reason))
             return

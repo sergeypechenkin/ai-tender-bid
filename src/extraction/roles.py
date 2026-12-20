@@ -22,7 +22,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from src.extraction.quotes import normalise_text
+from src.extraction.quotes import normalise_text, token_edges
 from src.shared.schemas import ExpectedType, FieldDef, FieldValue, RejectionReason, Status
 
 FieldKind = Literal["signature", "contact", "identity"]
@@ -30,7 +30,8 @@ Owner = Literal["manufacturer", "contractor", "ambiguous"]
 
 _MANUFACTURER = r"(?:manufacturer|supplier|vendor|bidder|tenderer|seller|offeror|respondent)"
 _CONTRACTOR = (
-    r"(?:contractor|customer|purchaser|buyer|client|employer|owner|principal|end[- ]user"
+    r"(?:contractor|customer|purchaser|buyer|client|employer|owner"
+    r"|principal(?!\s+(?:contact|representative|signatory)\b)|end[- ]user"
     r"|operator|procurement|issuer|enquirer|inquirer|epc)"
 )
 _MANUFACTURER_WORD = re.compile(rf"\b{_MANUFACTURER}\b", re.IGNORECASE)
@@ -50,9 +51,9 @@ _CONTACT = re.compile(
     re.IGNORECASE,
 )
 _IDENTITY = re.compile(
-    r"\b(?:company|legal|trading|registered|business)\s+(?:name|address)\b"
-    rf"|\b{_MANUFACTURER}(?:'s)?\s+(?:name|address)\b"
-    rf"|\bname\s+of\s+(?:the\s+)?(?:company|{_MANUFACTURER}|representative)\b"
+    r"\b(?:company|legal|trading|registered|business)\s+(?:office\s+)?(?:name|address)\b"
+    rf"|\b(?:{_MANUFACTURER}|{_CONTRACTOR})(?:'s)?\s+(?:name|address)\b"
+    rf"|\bname\s+of\s+(?:the\s+)?(?:company|{_MANUFACTURER}|{_CONTRACTOR}|representative)\b"
     r"|\b(?:authori[sz]ed\s+)?representative(?:'s)?\s+name\b"
     r"|\b(?:company\s+)?registration\s+(?:no|number|id)\b|\b(?:vat|tax)\s+(?:no|number|id)\b"
     r"|\bbank\s+(?:name|account|details|address)\b|\b(?:iban|swift)\b",
@@ -61,13 +62,16 @@ _IDENTITY = re.compile(
 # A bare label (``Name``, ``Address``) is the party's own detail only under a section that says
 # so (``Supplier details``).
 _BARE_IDENTITY = re.compile(r"^\W*(?:name|address|name\s+and\s+address)\W*$", re.IGNORECASE)
+_SUBORDINATE = re.compile(r"\bsub[- ]?(?:supplier|vendor|contractor)\b", re.IGNORECASE)
 _PARTY_SECTION = re.compile(r"\b(?:details|information|particulars|data|profile)\b", re.IGNORECASE)
 # Wording that is not a request for the party's own detail: a communication method (``Delivery
 # notification by e-mail``), a question about a requirement (``Is a signature required ...?``).
 _METHOD = re.compile(r"\b(?:by|via|through|using|per)\s+(?:e-?mail|phone|telephone|fax)\b", re.I)
-_REQUIREMENT = re.compile(
-    r"^\W*(?:is|are|does|do|can|will|must|should|has|have|shall)\b"
-    r"|\b(?:required|needed|necessary|mandatory)\s+(?:on|for|in|at)\b",
+_REQUIREMENT_QUESTION = re.compile(
+    r"^\W*(?:is|are|does|do|can|will|must|should|has|have|shall)\b", re.IGNORECASE
+)
+_REQUIREMENT_CONTEXT = re.compile(
+    r"\b(?:required|needed|necessary|mandatory)\s+(?:on|for|in|at)\b",
     re.IGNORECASE,
 )
 # Recipient wording (``Contact person for Contractor correspondence``) names who receives, not
@@ -134,6 +138,8 @@ def _owner(text: str) -> Owner | None:
     """Which party ``text`` names. Both parties named: unclear when they are offered as
     alternatives (``Supplier or Contractor``), else the one it starts with."""
     text = _RECIPIENT.sub(" ", text)
+    if _SUBORDINATE.search(text):
+        return "ambiguous"
     manufacturer = bool(_MANUFACTURER_WORD.search(text))
     contractor = bool(_CONTRACTOR_WORD.search(text))
     if manufacturer != contractor:
@@ -161,8 +167,12 @@ def classify(field_def: FieldDef, section_title: str | None = None) -> PartyFiel
     question, a requirement (``Is a signature required?``) and a communication method
     (``Delivery notification by e-mail``) are not requests for a party's own details."""
     text = _text(field_def)
-    if field_def.expected_type is ExpectedType.BOOLEAN or _REQUIREMENT.search(text):
+    if field_def.expected_type is ExpectedType.BOOLEAN or _REQUIREMENT_QUESTION.search(text):
         return None
+    if requirement := _REQUIREMENT_CONTEXT.search(text):
+        text = text[: requirement.start()]
+        if not _owner(text):
+            return None
     text = _METHOD.sub(" ", text)
     in_party_section = bool(
         section_title and _owner(section_title) is not None and _PARTY_SECTION.search(section_title)
@@ -316,11 +326,18 @@ _NOUN = (
     r"|signature|signatory|registration|vat|tax|id|bank|account|office)"
 )
 _LABEL_START = r"(?:^|(?<=[|;\n]))\s*(?:(?:[-*\u2022]|\(?\d+[.)])\s*)?"
-_ATTRIBUTION = re.compile(
-    rf"{_LABEL_START}\b{_MANUFACTURER}\b(?:['\u2019]s)?(?:\s+{_NOUN})*\s*[:|=]"
-    rf"|{_LABEL_START}\b{_NOUN}(?:\s+{_NOUN})*\s+(?:of|for|at)\s+(?:the\s+)?{_MANUFACTURER}\b\s*[:|=]",
-    re.IGNORECASE,
-)
+
+
+def _attribution_label(party: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"{_LABEL_START}\b{party}\b(?:['\u2019]s)?(?:\s+{_NOUN})*\s*[:|=]"
+        rf"|{_LABEL_START}\b{_NOUN}(?:\s+{_NOUN})*\s+(?:of|at)\s+(?:the\s+)?{party}\b\s*[:|=]",
+        re.IGNORECASE,
+    )
+
+
+_ATTRIBUTION = _attribution_label(_MANUFACTURER)
+_CONTRACTOR_ATTRIBUTION = _attribution_label(_CONTRACTOR)
 # What a label or a field asks for. A specific attribute must match; "name" is the fallback for
 # a field, and a label that names no attribute (``Supplier:``) fits any field.
 _SPECIFIC: Final[dict[str, re.Pattern[str]]] = {
@@ -333,16 +350,21 @@ _SPECIFIC: Final[dict[str, re.Pattern[str]]] = {
     "bank": re.compile(r"\b(?:bank|account|iban|swift)\b", re.IGNORECASE),
     "signature": re.compile(r"\b(?:signature|signatory)\b", re.IGNORECASE),
 }
-_NAMEISH = re.compile(r"\b(?:name|person|representative)\b", re.IGNORECASE)
+_PERSON_NAME = re.compile(r"\b(?:contact|person|representative)\b", re.IGNORECASE)
+_EMAIL_ADDRESS = re.compile(r"\be-?mail\s+address\b", re.IGNORECASE)
 # Between the label and the value only whitespace and a title may stand: the value is the
 # labelled one, not later prose or a later table cell.
 _ADJACENT = re.compile(r"\s*(?:(?:mr|mrs|ms|dr|prof|eng)\.?\s+)?", re.IGNORECASE)
 
 
 def _attributes(text: str, *, fallback: bool) -> set[str]:
+    text = _EMAIL_ADDRESS.sub("email", text)
     found = {name for name, rx in _SPECIFIC.items() if rx.search(text)}
-    if not found and (fallback or _NAMEISH.search(text)):
-        found = {"name"}
+    if not found:
+        if _PERSON_NAME.search(text):
+            found = {"person_name"}
+        elif fallback or _NAME.search(text):
+            found = {"company_name"}
     return found
 
 
@@ -352,37 +374,40 @@ def _flexible(text: str) -> re.Pattern[str] | None:
     return re.compile(r"[\s|]+".join(map(re.escape, words)), re.IGNORECASE) if words else None
 
 
-def attributed_to_manufacturer(
-    record: str, quote: str, value: str | None, field_text: str = ""
+def _attributed_to_party(
+    record: str, quote: str, value: str | None, field_text: str, *, contractor: bool = False
 ) -> bool:
-    """The value stands directly after a label that gives it as the Manufacturer's own.
+    """The value stands directly after a label that gives it as the requested party's own.
 
     The label (``Supplier e-mail:``, ``Name of bidder:``, a ``| Supplier |`` cell) must name
-    the Manufacturer and, when it names an attribute, the attribute the field asks for. The
+    the requested party and, when it names an attribute, the attribute the field asks for. The
     value must follow it immediately, in the same cell: directives (``Supplier e-mail: Send
     correspondence to ...``) and values of a later cell do not qualify.
     """
     text = unicodedata.normalize("NFC", record).replace("\\|", " ")
     pattern = _flexible(quote)
-    found = pattern.search(text) if pattern else None
-    if found is None:
+    if pattern is None:
         return False
-    start, end = found.start(), found.end()
-    if value:
-        inner = _flexible(value)
-        hit = inner.search(text, found.start(), found.end()) if inner else None
-        if hit is None:
-            return False
-        start, end = hit.start(), hit.end()
-    labels = [m for m in _ATTRIBUTION.finditer(text) if m.end() <= start]
-    if not labels or not _ADJACENT.fullmatch(text[labels[-1].end() : start]):
-        return False
-    # A Contractor named in the rest of the same cell or sentence (``Supplier: Person A, for
-    # Contractor``) makes the value's owner unclear.
-    if _CONTRACTOR_WORD.search(re.split(r"[|;\n]", text[end:], maxsplit=1)[0]):
-        return False
-    label = _attributes(labels[-1].group(0), fallback=False)
-    return not label or bool(label & _attributes(field_text, fallback=True))
+    inner = _flexible(value) if value else None
+    label_pattern = _CONTRACTOR_ATTRIBUTION if contractor else _ATTRIBUTION
+    other = _MANUFACTURER_WORD if contractor else _CONTRACTOR_WORD
+    for found in pattern.finditer(text):
+        if not token_edges(text, *found.span()):
+            continue
+        hits = inner.finditer(text, *found.span()) if inner else (found,)
+        for hit in hits:
+            start, end = hit.span()
+            if not token_edges(text, start, end) or re.search(r"[|;\n]", text[start:end]):
+                continue
+            labels = [m for m in label_pattern.finditer(text, 0, start)]
+            if not labels or not _ADJACENT.fullmatch(text[labels[-1].end() : start]):
+                continue
+            if other.search(re.split(r"[|;\n]", text[start:], maxsplit=1)[0]):
+                continue
+            label = _attributes(labels[-1].group(0), fallback=False)
+            if not label or label & _attributes(field_text, fallback=True):
+                return True
+    return False
 
 
 _ADDRESSED = re.compile(
@@ -421,7 +446,7 @@ def marker_failure(
     if not contractor:
         return None
     if manufacturer and (
-        _ADDRESSED.search(quote) or attributed_to_manufacturer(text, quote, None, _text(field_def))
+        _ADDRESSED.search(quote) or _attributed_to_party(text, quote, None, _text(field_def))
     ):
         return None
     return RejectionReason.WRONG_PARTY
@@ -442,10 +467,14 @@ def role_failure(
     if repeats_prompt(field_def, value):
         return RejectionReason.PROMPT_AS_ANSWER
     found = classify(field_def, section_title)
-    if found is None or found.contractor:
+    if found is None:
         return None
-    if found.ambiguous or not attributed_to_manufacturer(
-        quote if record is None else record, quote, value, _text(field_def)
+    if found.ambiguous or not _attributed_to_party(
+        quote if record is None else record,
+        quote,
+        value,
+        _text(field_def),
+        contractor=found.contractor,
     ):
         return RejectionReason.WRONG_PARTY
     return None
