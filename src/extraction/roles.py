@@ -262,6 +262,8 @@ _LEAD_WORDS = frozenset(
 )
 _WORDS = re.compile(r"[a-z0-9]+")
 _PARENTHESES = re.compile(r"\([^)]*\)")
+_SIGNOFF_SEPARATOR = re.compile(r"\s*[/&]\s*|\s+and\s+", re.IGNORECASE)
+_SIGNOFF_PARTS = frozenset({"name", "title", "date", "position", "signature", "designation"})
 
 
 def _words(text: str) -> list[str]:
@@ -301,6 +303,11 @@ def repeats_prompt(field_def: FieldDef, value: str | None) -> bool:
     labels = [field_def.label, *field_def.synonyms]
     if words in [_words(t) for t in labels]:
         return True
+    if len(words) == 1 and words[0] in _SIGNOFF_PARTS:
+        for label in labels:
+            parts = {" ".join(_question(part)) for part in _SIGNOFF_SEPARATOR.split(label)}
+            if {"date", words[0]} <= parts <= _SIGNOFF_PARTS and len(parts) >= 2:
+                return True
     body = _question(text, label=False)
     if body and body in [q for q in (_question(t) for t in labels) if q]:
         return True

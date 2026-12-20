@@ -80,6 +80,14 @@ _ENTRY_SUPPORT = re.compile(
 _ENTRY_TEXT_HEADER = re.compile(r"(?:description|entry|proposed text|details|text)", re.I)
 _ENTRY_ID_HEADER = re.compile(r"(?:item(?:\s+(?:no\.?|number|#))?|no\.?|number|#)", re.I)
 _ENTRY_ID = re.compile(r"(?:item\s+)?(?:\d+[a-z]?|[a-z]+[-/]\d+)", re.I)
+_OPTION_HEADER = re.compile(r"\b(?:alternative|option)s?\b", re.I)
+_IMPACT_HEADER = re.compile(
+    r"\b(?:(?:price|cost|delivery|schedule)\s+impact|impact\s+on\s+(?:price|cost|delivery|schedule))\b",
+    re.I,
+)
+_OPTION_IMPACT_REASON = (
+    "alternative and its commercial impact require a Manufacturer decision; not filled"
+)
 _PREFILLED_REASON = "no unambiguous writable cell; row has prefilled content"
 _AMBIGUOUS_REASON = (
     "several empty cells and no distinct column labels to tell them apart; no target guessed"
@@ -436,6 +444,22 @@ class _Parser:
         never added or removed.
         """
         title = self._table_label(t_no, section_id)
+        if header and any(
+            i != j and _OPTION_HEADER.search(option) and _IMPACT_HEADER.search(impact)
+            for i, option in enumerate(header)
+            for j, impact in enumerate(header)
+        ):
+            for r in rows:
+                cells = _row_cells(table, r)
+                if any(self._writable(c) for c in cells):
+                    self.skipped.append(
+                        SkippedRow(
+                            f"table{t_no}/row{r + 1}/col1:{len(cells)}",
+                            title,
+                            _OPTION_IMPACT_REASON,
+                        )
+                    )
+            return
         entry = self._entry_kind(title, header)
         self._shared = self._vertically_shared(table)
         for n, r in enumerate(rows, start=1):

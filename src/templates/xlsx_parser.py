@@ -65,7 +65,9 @@ _NUMBER_UNITS = frozenset(
 )  # fmt: skip
 _NUMBER_WORDS = re.compile(r"\b(qty|quantity|price|cost|amount|weight|total)\b", re.I)
 _IGNORED_PAREN = re.compile(r"^(optional|mandatory|required|if applicable|n/a)$", re.I)
-_ID_PREFIXED = re.compile(r"^(item|no|line|pos|position|tag|sl|s/n)[\s.#-]*\d+[a-z]?$", re.I)
+_ID_PREFIXED = re.compile(
+    r"^(?:(?:item|no|line|pos|position|tag|sl|s/n)[\s.#-]*|valve\s+)\d+[a-z]?$", re.I
+)
 _ID_TOKEN = re.compile(r"^[\w./-]*\d[\w./-]*$")
 # Header words that declare a column's role. A unit or section column is context, never a label
 # or a response; "existing/current" columns hold the Contractor's own values, never labels.
@@ -177,7 +179,7 @@ def _is_identifier(text: str) -> bool:
 
 
 def is_generic_item(text: str) -> bool:
-    """A positional item name ("Item 1", "No. 2") that only names a slot inside its own grid."""
+    """A positional name ("Item 1", "Valve 2") that only names a slot inside its own grid."""
     return bool(_ID_PREFIXED.match(_norm(text)))
 
 
@@ -504,9 +506,21 @@ class _SheetParser:
         c = cols[0]
         if any(self.val(r, x) is not None for x in range(1, self.max_col + 1) if x != c):
             return None
-        if not (self.emphasised(r, c) or self._is_title(r, c, active)):
+        if not (self.emphasised(r, c) or self._display_title(r, c) or self._is_title(r, c, active)):
             return None
         return _label_text(self.text(r, c))
+
+    def _display_title(self, r: int, c: int) -> bool:
+        """Lone large text with no marked input beside it is presentation, not a form label."""
+        next_col = self.merge_top.get((r, c), (c, r))[0] + 1
+        label = self.ws.cell(r, c)
+        neighbour = self.ws.cell(r, next_col)
+        return (
+            not (self.text(r, c) or "").endswith((":", "?"))
+            and not neighbour.has_style
+            and (r, next_col) not in self.validations
+            and (label.font.sz or 0) >= (neighbour.font.sz or 0) + 3
+        )
 
     def _is_title(self, r: int, c: int, active: _Signature | None = None) -> bool:
         """A lone, unboxed text line directly above a grid header: a title, not a label."""

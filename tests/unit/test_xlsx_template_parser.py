@@ -198,6 +198,32 @@ def test_prefilled_cells_are_reported_not_silently_dropped() -> None:
     }
 
 
+def test_numbered_valve_columns_use_the_adjacent_parameter_labels() -> None:
+    wb = Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws["B1"], ws["B2"] = "Technical datasheet", "Request for quotation"
+    ws["B1"].font, ws["B2"].font = Font(size=18), Font(size=16)
+    ws["B4"], ws["C4"] = "Offer number", None
+    ws["B4"].font, ws["C4"].border = Font(size=16), BOX
+    ws.append(["Valve characteristics", "Details", "Valve 1", "Valve 2"])
+    ws.append([None, "Set pressure (barg)", None, "VTA"])
+    ws.append([None, "Body material", None, "Prefilled"])
+    for row in ws.iter_rows(min_row=6, max_row=7, min_col=3, max_col=4):
+        for cell in row:
+            cell.border = BOX
+
+    parsed = parse_xlsx_template(_to_bytes(wb), "t")
+    fields = {f.label: f for f in parsed.schema.fields}
+    assert set(fields) == {"Offer number", "Set pressure (barg)", "Body material"}
+    assert [item.key for item in parsed.schema.line_items] == ["Valve 1", "Valve 2"]
+    pressure = fields["Set pressure (barg)"]
+    assert parsed.slots[pressure.field_id] == {"Valve 1": "C6", "Valve 2": "D6"}
+    assert parsed.slots[fields["Body material"].field_id] == {"Valve 1": "C7"}
+    assert not is_tag_identifier("Valve 1")
+    assert is_tag_identifier("VALVE-1")
+
+
 def test_partially_prefilled_item_range_keeps_prefilled_cells_out_of_slots() -> None:
     wb = Workbook()
     ws = wb.active

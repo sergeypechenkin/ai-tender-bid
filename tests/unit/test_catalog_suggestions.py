@@ -649,7 +649,10 @@ def test_a_quantity_written_with_its_unit_never_identifies_an_entry() -> None:
         assert item_verdict(ORIFICE, finding, STEAM_SENTENCE, "PSV-103", [known]) is None
 
 
-async def test_an_open_designation_in_another_section_is_still_seen() -> None:
+@pytest.mark.parametrize("orifice_writable", [True, False])
+async def test_an_unverified_designation_still_blocks_a_catalog_guess(
+    orifice_writable: bool,
+) -> None:
     fields = [
         FieldDef(
             field_id="series", label="Series", location="a", per_line_item=True, section_id="s1"
@@ -668,8 +671,9 @@ async def test_an_open_designation_in_another_section_is_still_seen() -> None:
     values = [
         extracted("series", "A", "SV-100"),
         open_value("outlet_size", "A", Status.NOT_SPECIFIED),
-        open_value("orifice", "A", Status.VTA),
     ]
+    if orifice_writable:
+        values.append(open_value("orifice", "A", Status.VTA))
     text = "Series SV-100, orifice J: outlet 4 inch."
     docs: list[dict[str, Any]] = [
         {"id": "1", "source_document": "d.pdf", "page": 1, "locator": None, "content": text}
@@ -682,6 +686,11 @@ async def test_an_open_designation_in_another_section_is_still_seen() -> None:
         embedder=ZeroEmbedder(),
         model=model,
         settings=SETTINGS,
+        line_item_slots={
+            "series": {"A"},
+            "outlet_size": {"A"},
+            "orifice": {"A"} if orifice_writable else set(),
+        },
     )
     assert outcome.suggestions == [] and outcome.rejected_findings == 1
 

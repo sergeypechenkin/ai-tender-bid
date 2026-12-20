@@ -44,6 +44,7 @@ from src.extraction.fields import (
     FieldExtractor,
     FieldGroup,
     FieldKey,
+    LineItemSlots,
     ModelOutputError,
     ModelReply,
     asks_for_commitment,
@@ -480,13 +481,17 @@ def suggestable_field(field_def: FieldDef) -> bool:
     )
 
 
-def eligible_keys(schema: FieldSchema, values: Sequence[FieldValue]) -> set[FieldKey]:
+def eligible_keys(
+    schema: FieldSchema,
+    values: Sequence[FieldValue],
+    line_item_slots: LineItemSlots | None = None,
+) -> set[FieldKey]:
     """Slots a catalog value may be proposed for: still open, and not a commitment or answer."""
     by_id = {f.field_id: f for f in schema.fields}
     current = _index_values(values)
     return {
         key
-        for key in schema_keys(schema)
+        for key in schema_keys(schema, line_item_slots)
         if (v := current.get(key)) is not None
         and v.status in SUGGESTABLE
         and suggestable_field(by_id[key[0]])
@@ -522,7 +527,8 @@ def _open_designations(
     """Every designation field of the group's whole line item the tender did not establish.
 
     Taken from the full schema and current values, not from the batch being asked about, so an
-    open designation in another section or batch is still seen.
+    open designation in another section or batch is still seen. Do not assume that a
+    designation outside the writable slots is irrelevant: it may already be prefilled.
     """
     if group.line_item is None:
         return []
@@ -727,6 +733,7 @@ async def suggest_fields(
     embedder: Embedder,
     model: FieldExtractor,
     settings: Settings,
+    line_item_slots: LineItemSlots | None = None,
 ) -> SuggestionOutcome:
     """Catalog suggestions for the open fields of one template, in schema order.
 
@@ -734,11 +741,12 @@ async def suggest_fields(
     are ``vta``, ``vtc`` or ``not_specified`` are looked at; the values themselves are not changed
     (see ``apply_suggestions``).
     """
-    eligible = eligible_keys(schema, values)
+    eligible = eligible_keys(schema, values, line_item_slots)
     current = _index_values(values)
-    skip = [key for key in schema_keys(schema) if key not in eligible]
+    wanted = schema_keys(schema, line_item_slots)
+    slots = set(wanted)
     outcome = SuggestionOutcome()
-    for group in build_groups(schema, skip):
+    for group in build_groups(schema, slots - eligible, line_item_slots=line_item_slots):
         outcome.merge(
             await suggest_group(
                 group,
@@ -751,7 +759,7 @@ async def suggest_fields(
             )
         )
     produced = {(s.field_id, s.line_item_key): s for s in outcome.suggestions}
-    outcome.suggestions = [produced[key] for key in schema_keys(schema) if key in produced]
+    outcome.suggestions = [produced[key] for key in wanted if key in produced]
     return outcome
 
 

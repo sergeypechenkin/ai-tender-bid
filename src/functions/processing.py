@@ -40,6 +40,7 @@ from src.extraction.fields import (
     FieldExtractor,
     FieldGroup,
     FieldKey,
+    LineItemSlots,
     build_groups,
     docx_markers,
     extract_group,
@@ -138,7 +139,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "5"
+EVIDENCE_POLICY_VERSION: Final = "6"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
@@ -619,6 +620,10 @@ class LoadedTemplate:
     xlsx: ParsedXlsxTemplate | None = None
     docx: DocxFormParse | None = None
 
+    @property
+    def line_item_slots(self) -> LineItemSlots | None:
+        return self.xlsx.slots if self.xlsx is not None else None
+
 
 def parse_template(file: PackageFile, data: bytes) -> LoadedTemplate:
     """Deterministic: the same bytes always give the same schema, markers and slots."""
@@ -641,15 +646,14 @@ async def _load_template(
 
 def template_groups(template: LoadedTemplate) -> list[FieldGroup]:
     """Field groups to extract; slots already holding a template VTA/VTC marker are not asked."""
-    wanted = set(schema_keys(template.schema))
-    return build_groups(template.schema, {key for key in template.markers if key in wanted})
+    return build_groups(template.schema, template.markers, line_item_slots=template.line_item_slots)
 
 
 def merge_extraction(
     template: LoadedTemplate, artifacts: Sequence[GroupArtifact]
 ) -> list[FieldValue]:
     """Group results plus kept template markers, one value per slot in schema order."""
-    wanted = schema_keys(template.schema)
+    wanted = schema_keys(template.schema, template.line_item_slots)
     produced = {(v.field_id, v.line_item_key): v for a in artifacts for v in a.values}
     for key, text in template.markers.items():
         if key in wanted:
@@ -1025,6 +1029,7 @@ async def suggest_template(
             embedder=backend.embedder,
             model=backend.suggestion_model,
             settings=settings,
+            line_item_slots=template.line_item_slots,
         )
         artifact = SuggestionArtifact(
             values=record_rejections(values, outcome.reasons, outcome.no_basis),
@@ -1065,6 +1070,7 @@ async def answer_template(
             model=backend.structured_model,
             settings=settings,
             suggestions=extracted.suggestions,
+            line_item_slots=template.line_item_slots,
             row_headers=(
                 docx_row_headers(template.data, template.schema)
                 if template.kind == "docx"

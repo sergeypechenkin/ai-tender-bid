@@ -475,7 +475,7 @@ async def test_risks_carry_clause_quote_and_drafts_are_manufacturer_decisions() 
             draft={"kind": "deviation", "draft_text": "Propose a lower cap, for review."},
         ),
         _risk(
-            title="Made-up clause",
+            title="Liquidated damages",
             quote="A performance guarantee of 10% of order value is required.",
             clause_reference="Clause 99.9",
             commitment=False,
@@ -493,6 +493,13 @@ async def test_risks_carry_clause_quote_and_drafts_are_manufacturer_decisions() 
     assert result.drafts[0].clause_reference == "3. Contractual terms"
     assert result.drafts[1].clause_reference is None
     assert {i.label for i in result.summary.manufacturer_decisions} == {"Open-ended LDs"}
+    [damages] = result.summary.liquidated_damages
+    assert damages.text == damages.quote == quote
+    assert (damages.source_document, damages.page, damages.locator) == (
+        first.source_document,
+        first.page,
+        first.locator,
+    )
 
 
 async def test_hostile_or_unsourced_model_output_is_dropped_and_counted() -> None:

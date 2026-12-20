@@ -38,6 +38,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from src.commercial.model import StructuredModel, load_prompt
 from src.extraction.fields import (
     FieldKey,
+    LineItemSlots,
     ModelOutputError,
     asks_for_commitment,
     grounded_value,
@@ -497,11 +498,12 @@ async def answer_form(
     settings: Settings,
     suggestions: Sequence[FieldValue] = (),
     row_headers: Mapping[str, Sequence[str]] | None = None,
+    line_item_slots: LineItemSlots | None = None,
 ) -> FormAnswers:
     """One ``FieldValue`` per slot of ``schema``, in schema order (activity body)."""
     started = time.monotonic()
     profile = profile or ManufacturerProfile.tbd()
-    slots = schema_keys(schema)
+    slots = schema_keys(schema, line_item_slots)
     keys = set(slots)
     defs = {f.field_id: f for f in schema.fields}
     titles = {s.section_id: s.title for s in schema.sections}

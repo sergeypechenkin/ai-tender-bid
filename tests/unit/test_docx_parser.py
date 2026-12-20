@@ -458,6 +458,29 @@ def test_price_option_columns_are_per_cell_fields_not_deviation_entries() -> Non
         assert all(f.field_id.startswith("cell_") for f in result.schema.fields)
 
 
+def test_alternative_impacts_are_left_for_manufacturer_review() -> None:
+    def build(doc: DocxDocument) -> None:
+        headers = ("Alternative / Option", "Price Impact", "Delivery Impact")
+        _header_table(doc, "Schedule", headers, 3)
+        table = doc.tables[0]
+        table.cell(2, 0).text = "Option A"
+        table.cell(3, 2).text = "VTA"
+        _header_table(doc, "Delivery", ("Item", "Delivery Period", "Remarks"), 1)
+
+    result = parse_docx_form(_build(build), "t")
+    assert [f.location for f in result.schema.fields] == [
+        "table2/row2/col1",
+        "table2/row2/col2",
+        "table2/row2/col3",
+    ]
+    assert [s.location for s in result.skipped] == [
+        "table1/row2/col1:3",
+        "table1/row3/col1:3",
+        "table1/row4/col1:3",
+    ]
+    assert all("Manufacturer" in s.reason for s in result.skipped)
+
+
 def test_clarification_question_keeps_its_label_and_response_location() -> None:
     def build(doc: DocxDocument) -> None:
         _header_table(doc, "Clarifications", ("Topic", "Response", "Remarks"), 1)

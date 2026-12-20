@@ -1364,18 +1364,25 @@ async def test_index_replay_does_not_embed_again(
     assert world.embedder.calls == embedded
 
 
-async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
+async def test_xlsx_pipeline_only_requests_and_reports_writable_slots(
     world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import src.functions.processing as processing
 
     real = processing.parse_template
+    removed: dict[str, str] = {}
 
     def without_a_slot(file: PackageFile, data: bytes) -> Any:
         template = real(file, data)
         if template.xlsx is not None:
             field_id = next(iter(template.xlsx.slots))
-            template.xlsx.slots[field_id].popitem()
+            item, coord = template.xlsx.slots[field_id].popitem()
+            removed.update(field_id=field_id, item=item, coord=coord)
+            assert (field_id, item) not in {
+                group.key(field)
+                for group in processing.template_groups(template)
+                for field in group.fields
+            }
         return template
 
     world = build_world("package_a_xlsx_quote")
@@ -1384,9 +1391,10 @@ async def test_xlsx_answers_without_a_writable_slot_are_reported_not_fatal(
     assert world.job.status is JobStatus.SUCCEEDED
     filled = next(b for p, b in world.outputs.blobs.items() if p.startswith("filled_template/"))
     sheet = load_workbook(io.BytesIO(filled))["Sources & Issues"]
-    assert any(
+    assert not any(
         "No writable slot" in str(cell) for row in sheet.iter_rows(values_only=True) for cell in row
     )
+    assert not any(cell.value == f"Quote!{removed['coord']}" for cell in sheet["A"])
 
 
 async def test_same_named_templates_get_distinct_coverage_rows(

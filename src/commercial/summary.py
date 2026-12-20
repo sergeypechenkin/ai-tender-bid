@@ -69,6 +69,11 @@ _MARKER = re.compile(r"\b(VTA|VTC)\b")
 _MARKER_MEANING = {"VTA": "Manufacturer to advise", "VTC": "To be confirmed"}
 _PASSAGE_TAG = re.compile(r"</?\s*passage", re.IGNORECASE)
 _TOKEN = re.compile(r"[^\W\d_]+|\d+(?:[.,]\d+)*|[%$€£]")
+_LIQUIDATED_DAMAGES = re.compile(r"\bliquidated[\s-]+damages\b", re.I)
+_DAMAGES_TERM = re.compile(
+    r"\b(?:shall|will|apply|applies|payable|deducted|capped|not applicable)\b|\d\s*%",
+    re.I,
+)
 
 
 # --------------------------------------------------------------------------------------
@@ -1065,6 +1070,13 @@ async def build_tender_summary(
     drafts = [d for _, _, d, _ in risk_results if d is not None]
     risks.extend(r for _, r, _, _ in risk_results)
     decisions.extend(d for _, _, _, d in risk_results if d is not None)
+    if not fields["liquidated_damages"]:
+        for passage, risk, _, _ in risk_results:
+            quote = risk.quote or ""
+            if _LIQUIDATED_DAMAGES.search(quote) and _DAMAGES_TERM.search(quote):
+                fields["liquidated_damages"].append(
+                    _item("Liquidated damages", quote, passage, quote, location=risk.locator)
+                )
 
     summary = TenderSummary(
         key_dates=_dedupe(fields["key_dates"]),

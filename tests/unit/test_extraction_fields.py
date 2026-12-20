@@ -1057,6 +1057,13 @@ def _extracted(label: str, text: str, value: str, *, section: str | None = None)
     return got
 
 
+@pytest.mark.parametrize(("label", "value"), [("Title / Date", "Title"), ("Name and Date", "Date")])
+def test_a_compound_signoff_label_fragment_is_not_an_answer(label: str, value: str) -> None:
+    answer = _extracted(label, f"{label}: ______________", value)
+    assert answer.status is Status.NOT_SPECIFIED
+    assert answer.rejected_reasons == [RejectionReason.PROMPT_AS_ANSWER]
+
+
 def test_manufacturer_signatures_are_never_filled_but_a_vta_marker_is_kept() -> None:
     sign = FieldDef(field_id="s", label="Supplier signature", location="Q!B9")
     chunks = _ctx("Supplier signature: Signer A", "Signature: to be advised by Manufacturer")

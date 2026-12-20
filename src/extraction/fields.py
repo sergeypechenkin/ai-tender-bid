@@ -106,6 +106,7 @@ _NOTE_DEF = re.compile(r"^[\s|*#>-]*notes?\s+(\d+[A-Za-z]?)\s*[:.)|\u2013\u2014-
 log = get_logger("tra.extraction.fields")
 
 FieldKey = tuple[str, str | None]  # (field_id, line_item_key)
+LineItemSlots = Mapping[str, Collection[str]]  # (field_id, line_item_key)
 
 # The XLSX parser qualifies an item key shared by several tables as <table range>:<item>,
 # for example Quote!A1:D1:X-1; only the item is written in the source documents.
@@ -268,18 +269,29 @@ class FieldExtractionOutcome:
         return dict(sorted(counts.items()))
 
 
-def schema_keys(schema: FieldSchema) -> list[FieldKey]:
-    """Every (field, line item) slot the schema asks for, in schema order."""
+def schema_keys(
+    schema: FieldSchema, line_item_slots: LineItemSlots | None = None
+) -> list[FieldKey]:
+    """Every (field, line item) slot in schema order, restricted to the parser's slots if given."""
     keys: list[FieldKey] = []
     for f in schema.fields:
         if f.per_line_item:
-            keys.extend((f.field_id, item.key) for item in schema.line_items)
+            keys.extend(
+                (f.field_id, item.key)
+                for item in schema.line_items
+                if line_item_slots is None or item.key in line_item_slots.get(f.field_id, ())
+            )
         else:
             keys.append((f.field_id, None))
     return keys
 
 
-def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[FieldGroup]:
+def build_groups(
+    schema: FieldSchema,
+    skip: Collection[FieldKey] = (),
+    *,
+    line_item_slots: LineItemSlots | None = None,
+) -> list[FieldGroup]:
     """Section groups, split per line item for per-line-item fields and into model-sized batches."""
     section_order: list[str | None] = [s.section_id for s in schema.sections]
     by_section: dict[str | None, list[FieldDef]] = {}
@@ -296,7 +308,14 @@ def build_groups(schema: FieldSchema, skip: Collection[FieldKey] = ()) -> list[F
 
     def add(section: str | None, fields: list[FieldDef], item: LineItem | None) -> None:
         key = item.key if item else None
-        wanted = [f for f in fields if (f.field_id, key) not in skip]
+        wanted = [
+            f
+            for f in fields
+            if (f.field_id, key) not in skip
+            and (
+                key is None or line_item_slots is None or key in line_item_slots.get(f.field_id, ())
+            )
+        ]
         for start in range(0, len(wanted), MAX_FIELDS_PER_CALL):
             batch = tuple(wanted[start : start + MAX_FIELDS_PER_CALL])
             groups.append(
