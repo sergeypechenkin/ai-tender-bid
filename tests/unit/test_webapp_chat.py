@@ -411,7 +411,7 @@ def test_user_message_numbers_passages_and_cleans_names() -> None:
 
 def test_prompt_file_is_versioned_and_states_the_required_rules() -> None:
     version, body = load_prompt()
-    assert version == "1"
+    assert version == "2"
     for phrase in ("Use only the provided passages", "verbatim", "do not state it", "never invent"):
         assert phrase.lower() in body.lower()
 
@@ -540,7 +540,81 @@ async def test_rest_search_sends_filter_vector_and_semantic_and_falls_back_on_40
     for body in seen:
         assert body["filter"] == "package_id eq 'pkg-a'"
         assert body["vectorFilterMode"] == "preFilter"
-        assert body["vectorQueries"][0]["vector"] == [0.5] and body["top"] == 3
+        assert body["vectorQueries"][0]["vector"] == [0.5]
+        assert body["vectorQueries"][0]["k"] == 3
+    assert semantic["top"] == 3 and plain["top"] == 50
+
+
+@pytest.mark.parametrize(
+    ("subject", "competing_selection"),
+    [("Factory Inspection", False), ("Factory Inspection", True), ("Hydraulic Test", False)],
+)
+async def test_package_fallback_delivers_matching_checkbox_evidence_to_chat(
+    subject: str, competing_selection: bool
+) -> None:
+    question = f"Does this tender require {subject}?"
+    general = [
+        _doc("pkg-a", "file-a1", f"Clause {n}: {subject} may be required under some conditions.")
+        for n in range(6)
+    ]
+    table = {
+        **_doc(
+            "pkg-a",
+            "file-a2",
+            "| Requirements  Factory inspection\t [checked] \tYes [unchecked] No |",
+            page=None,
+        ),
+        "locator": "table 1",
+    }
+    other = _doc("pkg-a", "file-a1", "Pressure testing [unchecked] Yes [checked] No")
+    competing = {
+        **_doc("pkg-a", "file-a1", "Factory inspection [unchecked] Yes [checked] No", page=None),
+        "locator": "table 2",
+    }
+    candidates = [*general, other, table]
+    if competing_selection:
+        candidates.append(competing)
+    model = FakeModel("See the source. [5][6]" if competing_selection else "See the source. [6]")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body.get("queryType") == "semantic":
+            return httpx.Response(402)
+        if request.url.path == "/indexes/catalog-chunks/docs/search":
+            assert body["top"] == 4 and "filter" not in body
+            return httpx.Response(200, json={"value": []})
+        assert body["filter"] == package_filter("pkg-a")
+        assert body["vectorQueries"][0]["k"] == 6
+        return httpx.Response(200, json={"value": candidates[: body["top"]]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        service = ChatService(
+            embedder=FakeEmbedder(),
+            package_index=RestChunkSearch(
+                http, _Credential(), "https://search.example.net", "package-chunks", ["content"]
+            ),
+            catalog_index=RestChunkSearch(
+                http, _Credential(), "https://search.example.net", "catalog-chunks", ["content"]
+            ),
+            model=model,
+            deployment="reasoning",
+        )
+        events = await _events(service, PACKAGE_A, question)
+
+    _, prompt = model.calls[0]
+    assert prompt.count("<passage ") == 6
+    citation = events[0]["citations"][0]
+    if subject == "Factory Inspection":
+        assert table["content"] in prompt
+        assert general[-1]["content"] not in prompt
+        assert citation["file_id"] == "file-a2" and citation["locator"] == "table 1"
+        if competing_selection:
+            assert competing["content"] in prompt
+            assert events[0]["citations"][1]["locator"] == "table 2"
+    else:
+        assert table["content"] not in prompt
+        assert general[-1]["content"] in prompt
+        assert citation["file_id"] == "file-a1"
 
 
 async def test_rest_search_requires_https_and_surfaces_errors() -> None:

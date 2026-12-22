@@ -118,6 +118,10 @@ any hit that is not for this package or for a file outside it, then read the ans
 `TRA_REASONING_DEPLOYMENT` model. Search is queried over its REST data plane with the Entra token
 (the web identity is read-only there); embeddings and the answer use the Foundry project client.
 
+- If the free semantic ranker quota is exhausted, chat retries hybrid search without semantic
+  ranking. For the package query it considers up to 50 ranked hits and gives the strongest
+  direct matches to checkbox labels room in the six passages, including equally specific
+  selections that disagree. The catalog fallback is unchanged.
 - **Events** (`application/x-ndjson`, one JSON object per line): `citations {citations[]}` (each
   `ref`, `source` = `package`|`catalog`, `file_id`, `file_name`, `page`, `locator`; a catalog
   `file_id` is the full catalog blob path) is sent first, then `delta {text}` (the validated
