@@ -134,9 +134,13 @@ def xlsx_coverage(
     parsed: ParsedXlsxTemplate,
     values: Sequence[FieldValue],
     written: Collection[SlotKey],
+    *,
+    applicable: Collection[SlotKey] | None = None,
 ) -> TemplateCoverage:
     """``written`` is ``XlsxWriteResult.written``."""
     slots = _schema_slots(parsed.schema, parsed.slots)
+    if applicable is not None:
+        slots = [key for key in slots if key in applicable]
     # The writer strips invalid control characters, so judge the text that is stored in the cell.
     return _count(slots, values, written, len(parsed.skipped), emitted=clean_cell_text)
 

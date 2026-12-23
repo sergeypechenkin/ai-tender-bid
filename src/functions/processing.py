@@ -29,7 +29,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -49,6 +49,13 @@ from src.extraction.fields import (
     xlsx_markers,
 )
 from src.functions.steps import SKIPPABLE, STEPS
+from src.functions.valve_workbook import (
+    applicable_keys,
+    load_inventory,
+    source_group,
+    valve_groups,
+    valve_values,
+)
 from src.ingestion.index import ChunkIndex, Embedder, IndexOutputs, index_file
 from src.response.answers import answer_form
 from src.response.deviations import docx_row_headers
@@ -89,6 +96,7 @@ from src.shared.schemas import (
 from src.shared.usage import estimate_cost, merge_usage
 from src.suggestions.suggest import CatalogRetriever, record_rejections, suggest_fields
 from src.templates.docx_parser import DocxFormError, DocxFormParse, parse_docx_form
+from src.templates.valve_workbook import ValveBindings, WorkbookInventory, bind_valves
 from src.templates.xlsx_parser import ParsedXlsxTemplate, TemplateParseError, parse_xlsx_template
 from src.writers.coverage import TemplateCoverage, docx_coverage, xlsx_coverage
 from src.writers.docx_writer import write_docx_form
@@ -139,7 +147,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "7"
+EVIDENCE_POLICY_VERSION: Final = "8"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
@@ -300,6 +308,11 @@ def answers_path(package_id: str, file_id: str) -> str:
 
 def coverage_path(package_id: str, file_id: str) -> str:
     return _template_path(package_id, file_id, "coverage.json")
+
+
+def valve_inventory_path(package_id: str) -> str:
+    _check(package_id)
+    return f"{WORK_PREFIX}/{package_id}/templates/valve-inventory.json"
 
 
 def template_kind(file: PackageFile) -> Literal["xlsx", "docx"] | None:
@@ -612,6 +625,12 @@ def _template_file(package: PreparedPackage, file_id: str) -> PackageFile:
 
 
 @dataclass(frozen=True)
+class ValveWork:
+    inventory: WorkbookInventory
+    bindings: ValveBindings
+
+
+@dataclass(frozen=True)
 class LoadedTemplate:
     kind: Literal["xlsx", "docx"]
     data: bytes
@@ -619,6 +638,7 @@ class LoadedTemplate:
     markers: dict[FieldKey, str]
     xlsx: ParsedXlsxTemplate | None = None
     docx: DocxFormParse | None = None
+    valves: ValveWork | None = None
 
     @property
     def line_item_slots(self) -> LineItemSlots | None:
@@ -641,11 +661,25 @@ async def _load_template(
     backend: ProcessingBackend, package: PreparedPackage, file_id: str
 ) -> LoadedTemplate:
     file = _template_file(package, file_id)
-    return parse_template(file, await backend.read_prepared(package.id, file.id))
+    template = parse_template(file, await backend.read_prepared(package.id, file.id))
+    if template.xlsx and template.xlsx.valve_slots:
+        inventory = await _require(
+            backend.outputs, valve_inventory_path(package.id), WorkbookInventory
+        )
+        template = _with_valves(template, inventory)
+    return template
+
+
+def _with_valves(template: LoadedTemplate, inventory: WorkbookInventory) -> LoadedTemplate:
+    if template.xlsx is None:
+        raise ValueError("Expected an XLSX valve worksheet")
+    return replace(template, valves=ValveWork(inventory, bind_valves(template.xlsx, inventory)))
 
 
 def template_groups(template: LoadedTemplate) -> list[FieldGroup]:
     """Field groups to extract; slots already holding a template VTA/VTC marker are not asked."""
+    if template.valves and template.xlsx:
+        return valve_groups(template.xlsx, template.valves.bindings, template.markers)
     return build_groups(
         template.schema,
         template.markers,
@@ -658,7 +692,17 @@ def merge_extraction(
     template: LoadedTemplate, artifacts: Sequence[GroupArtifact]
 ) -> list[FieldValue]:
     """Group results plus kept template markers, one value per slot in schema order."""
-    wanted = schema_keys(template.schema, template.line_item_slots)
+    wanted: list[FieldKey]
+    if template.valves and template.xlsx:
+        applicable = applicable_keys(template.xlsx, template.valves.bindings)
+        wanted = [
+            (field.field_id, key)
+            for field in template.schema.fields
+            for key in template.xlsx.slots.get(field.field_id, {})
+            if (field.field_id, key) in applicable
+        ]
+    else:
+        wanted = schema_keys(template.schema, template.line_item_slots)
     produced = {(v.field_id, v.line_item_key): v for a in artifacts for v in a.values}
     for key, text in template.markers.items():
         if key in wanted:
@@ -856,6 +900,7 @@ async def start_processing(
         await backend.save_job(job)
 
         refs: list[TemplateRef] = []
+        inventory: WorkbookInventory | None = None
         for file in sorted(templates, key=_by_id):
             try:
                 template = parse_template(file, await backend.read_prepared(package.id, file.id))
@@ -866,6 +911,16 @@ async def start_processing(
                     "template_parsing",
                     f"Template {_named([file])} could not be read as a valid XLSX or DOCX form.",
                 )
+            if template.xlsx and template.xlsx.valve_slots:
+                if inventory is None:
+                    path = valve_inventory_path(package.id)
+                    inventory = await _read(backend.outputs, path, WorkbookInventory)
+                    if inventory is None:
+                        inventory = await load_inventory(
+                            package.id, list(_sources(package).values()), backend.outputs, settings
+                        )
+                        await _write(backend.outputs, path, inventory)
+                template = _with_valves(template, inventory)
             refs.append(TemplateRef(id=file.id, groups=len(template_groups(template))))
 
         set_total(job, "field_extraction", sum(ref.groups for ref in refs))
@@ -986,11 +1041,18 @@ async def extract_template_group(
         if cached is not None:
             await record_unit(backend, message, "field_extraction", unit, step="field_extraction")
             return _usage_of(cached)
-        groups = template_groups(await _load_template(backend, package, file_id))
+        template = await _load_template(backend, package, file_id)
+        groups = template_groups(template)
         if not 0 <= group_no < len(groups):
             raise ValueError("Unknown field group")
+        target = groups[group_no]
+        group = (
+            source_group(target, template.valves.bindings, template.valves.inventory)
+            if template.valves
+            else target
+        )
         outcome = await extract_group(
-            groups[group_no],
+            group,
             package_id=package.id,
             files=_sources(package),
             index=backend.index,
@@ -999,7 +1061,9 @@ async def extract_template_group(
             settings=settings,
         )
         artifact = GroupArtifact(
-            values=outcome.values,
+            values=valve_values(outcome.values, group, target)
+            if template.valves
+            else outcome.values,
             usage=_labelled(outcome.token_usage, "field_extraction"),
             seconds=outcome.duration_seconds,
             rejections=outcome.rejection_counts(),
@@ -1027,6 +1091,11 @@ async def suggest_template(
             for n in range(len(template_groups(template)))
         ]
         values = merge_extraction(template, groups)
+        if template.valves:
+            artifact = SuggestionArtifact(values=values, suggestions=[])
+            await _write(backend.outputs, path, artifact)
+            await record_unit(backend, message, _SUGGEST, file_id, step=_SUGGEST)
+            return _usage_of(artifact)
         outcome = await suggest_fields(
             template.schema,
             values,
@@ -1065,6 +1134,34 @@ async def answer_template(
         extracted = await _require(
             backend.outputs, suggestions_path(package.id, file_id), SuggestionArtifact
         )
+        if template.valves:
+            file = _template_file(package, file_id)
+            issues = _grid_issues(file, template)
+            notes: list[str] = []
+            if (
+                template.valves.inventory.issues
+                or any(entry.issue for entry in template.valves.bindings.provenance)
+                or issues
+            ):
+                note = (
+                    f"'{_safe_stem(file.name)}': Incomplete valve worksheet; see Sources & Issues "
+                    "for unassigned valves, ambiguous slots or inventory findings."
+                )
+                notes.append(note)
+                issues.append(
+                    PreparationIssue(
+                        code="valve_worksheet_incomplete", message=note, file_id=file.id
+                    )
+                )
+            artifact = AnswerArtifact(
+                values=extracted.values,
+                notes=notes,
+                issues=issues,
+                seconds=time.monotonic() - started,
+            )
+            await _write(backend.outputs, path, artifact)
+            await record_unit(backend, message, "form_answering", file_id, step="form_answering")
+            return _usage_of(artifact)
         summary = await _require(backend.outputs, summary_path(package.id), SummaryArtifact)
         result = await answer_form(
             schema=template.schema,
@@ -1111,6 +1208,21 @@ def _fill_template(
 ) -> tuple[bytes, TemplateCoverage]:
     """Run the deterministic writer; its outcome, not the proposal, decides answer coverage."""
     if template.kind == "xlsx" and template.xlsx is not None:
+        if template.valves:
+            bindings = template.valves.bindings
+            result = write_xlsx(
+                template.data,
+                template.xlsx,
+                list(values),
+                valve_provenance=bindings.provenance,
+                valve_inventory_issues=template.valves.inventory.issues,
+            )
+            return result.content, xlsx_coverage(
+                template.xlsx,
+                values,
+                result.written,
+                applicable=applicable_keys(template.xlsx, bindings),
+            )
         slots = template.xlsx.slots
         exposed: list[FieldValue] = []
         unplaced: list[FieldValue] = []

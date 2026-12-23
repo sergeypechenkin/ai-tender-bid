@@ -36,6 +36,7 @@ from src.ingestion.index import (
     file_filter,
     index_file,
     package_filter,
+    read_indexed_page,
     search_package,
     split_text,
 )
@@ -607,6 +608,26 @@ async def test_search_adapter_uses_merge_filter_and_prefilter() -> None:
 async def test_search_adapter_fails_when_documents_are_rejected() -> None:
     with pytest.raises(RuntimeError, match="rejected 1"):
         await AzureSearchChunkIndex(FakeSearchClient(succeeded=False)).upsert([{"id": "a"}])
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+async def test_page_lookup_is_exact_and_does_not_use_ranked_search(foreign: bool) -> None:
+    row = {"id": "a", "package_id": "p", "file_id": "f", "page": 3, "content": "Fluid: Water"}
+
+    class Client(FakeSearchClient):
+        async def search(self, **kw: Any) -> _Paged:
+            self.calls.append(("search", kw))
+            return _Paged([{**row, "file_id": "foreign"}] if foreign else [row])
+
+    client = Client()
+    found = await read_indexed_page(
+        AzureSearchChunkIndex(client), package_id="p", file_id="f", page=3, limit=8
+    )
+    assert found == ([] if foreign else [row])
+    [(_, query)] = client.calls
+    assert query["filter"] == "package_id eq 'p' and file_id eq 'f' and page eq 3"
+    assert query["search_text"] == "*" and query["top"] == 9
+    assert "vector_queries" not in query and "query_type" not in query
 
 
 @pytest.mark.parametrize("status", [402, 403])

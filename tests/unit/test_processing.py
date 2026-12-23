@@ -13,21 +13,25 @@ import io
 import json
 import logging
 import runpy
-from collections.abc import Callable
+import zipfile
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import pytest
 from docx import Document
 from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
-from openpyxl.styles import Border, Side
+from openpyxl.styles import Border, Font, PatternFill, Side
 
 from src.commercial.model import ModelResponse
-from src.extraction.fields import FieldKey
+from src.extraction.fields import FieldExtractionOutcome, FieldGroup, FieldKey
+from src.functions import processing, valve_workbook
 from src.functions.processing import (
     EVIDENCE_POLICY_VERSION,
     REPORT_NAME,
@@ -41,15 +45,20 @@ from src.functions.processing import (
     step_path,
     summary_path,
     template_kind,
+    valve_inventory_path,
 )
 from src.functions.steps import SKIPPABLE, STEPS
 from src.functions.worker import processing_orchestration
-from src.ingestion.extract import output_path
+from src.ingestion.extract import Block, output_path
 from src.ingestion.index import Embeddings
 from src.shared.config import Settings
 from src.shared.profile import parse_profile
 from src.shared.schemas import (
+    Candidate,
+    CatalogReference,
+    FieldValue,
     FileRole,
+    ItemSource,
     Job,
     JobError,
     JobMessage,
@@ -62,6 +71,8 @@ from src.shared.schemas import (
     TokenUsage,
 )
 from src.suggestions.suggest import CatalogRetriever
+from src.templates.valve_workbook import WorkbookInventory, WorkbookValve, bind_valves
+from src.templates.xlsx_parser import parse_xlsx_template
 from tests.extraction_harness import (
     DIMS,
     FIXTURES,
@@ -504,6 +515,458 @@ async def test_pipeline_produces_all_outputs_and_a_complete_job(
             assert value.quote_verified and value.quote and (value.page or value.locator)
     assert world.index.docs and {d["package_id"] for d in world.index.docs.values()} == {PACKAGE_ID}
     assert set(world.index.filters) == {f"package_id eq '{PACKAGE_ID}'"}
+
+
+def valve_template(*, ambiguous: bool = False) -> bytes:
+    wb = Workbook()
+    sheet = wb.active
+    assert sheet is not None
+    sheet.title = "Technical A"
+    sheet.append(["Process data"])
+    sheet.merge_cells("A1:D1")
+    sheet.append(["Parameter", "Valve 2", "Valve 1", "Valve 3", "Unit"])
+    sheet.append(["Set pressure", None, None, None, "barg"])
+    sheet.append(["Temperature class", None, None, "___"])
+    sheet.append(["Actuation", "VTC", "VTA", None])
+    sheet.append(["Quoted SKU", None, None, None])
+    sheet.append(["Contractor reference", "Keep", "=1+1", "Keep"])
+    sheet.append([])
+    sheet.append(["Mechanical data"])
+    sheet.merge_cells("A9:D9")
+    sheet.append(["Parameter", "Valve 1", "Valve 2", "Valve 3"])
+    sheet.append(["Connection size (mm)", None, None, None])
+    sheet.append(["Body material", None, None, None])
+    for row in (2, 10):
+        for cell in sheet[row]:
+            cell.font = Font(bold=True)
+    for row in (3, 4, 5, 6, 11, 12):
+        for cell in sheet[row]:
+            cell.border = Border(bottom=Side(style="thin"))
+            cell.fill = PatternFill("solid", fgColor="DDEEFF")
+    sheet["B3"].number_format = "0.00"
+    sheet["D4"].comment = Comment("Original note", "Contractor")
+    if ambiguous:
+        sheet["B2"].comment = Comment("Tag: PSV-101", "Contractor")
+        sheet["C10"] = "Valve 1"
+        sheet["D10"] = "Valve 2 (PSV-205)"
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _valve_world() -> tuple[World, str, bytes]:
+    world = build_world("package_a_xlsx_quote")
+    file_id = world.template_ids()[0]
+    template = valve_template()
+    world.prepared[file_id] = template
+    file = next(file for file in world.package.files if file.id == file_id)
+    file.sha256 = hashlib.sha256(template).hexdigest()
+    file.name = "Technical form.xlsx"
+    return world, file_id, template
+
+
+def _workbook_inventory(tags: tuple[str, ...]) -> WorkbookInventory:
+    return WorkbookInventory(
+        items=[
+            WorkbookValve(
+                item_id=f"v-{tag}",
+                equipment_tag=tag,
+                source=ItemSource(
+                    source_document="Request.pdf",
+                    page=2,
+                    locator=f"table 1, row {n}",
+                    quote=f"Quote requested for {tag}",
+                ),
+            )
+            for n, tag in enumerate(tags, 1)
+        ]
+    )
+
+
+def _extracted_valve_group(group: FieldGroup) -> FieldExtractionOutcome:
+    item = group.line_item
+    assert item is not None and item.key == item.label and item.key in group.peers
+    assert len(group.peers) == len(set(group.peers))
+    assert group.grid_title is None
+    values = []
+    for definition in group.fields:
+        assert definition.label != "Quoted SKU"
+        assert definition.label != "Actuation" or item.key == "PSV-303"
+        if definition.label == "Set pressure":
+            value = "12" if item.key == "PSV-410" else "18"
+            values.append(
+                FieldValue(
+                    field_id=definition.field_id,
+                    line_item_key=item.key,
+                    status=Status.EXTRACTED,
+                    value=value,
+                    unit="barg",
+                    source_document="Datasheet.pdf",
+                    page=3,
+                    locator="table 2",
+                    quote=f"{item.key} | Set pressure | {value} barg",
+                    quote_verified=True,
+                )
+            )
+        elif definition.label == "Temperature class":
+            values.append(
+                FieldValue(
+                    field_id=definition.field_id,
+                    line_item_key=item.key,
+                    status=Status.SUGGESTED,
+                    value="Must not reach the form",
+                    catalog_reference=CatalogReference(document="Catalog.pdf", page=1),
+                )
+            )
+        elif definition.label == "Connection size (mm)" and item.key == "PSV-410":
+            values.append(
+                FieldValue(
+                    field_id=definition.field_id,
+                    line_item_key=item.key,
+                    status=Status.CONFLICT,
+                    candidates=[
+                        Candidate(
+                            value=value,
+                            unit="mm",
+                            source_document=f"Revision-{n}.pdf",
+                            page=n,
+                            quote=f"Connection size: {value} mm",
+                        )
+                        for n, value in enumerate(("25", "40"), 1)
+                    ],
+                )
+            )
+        elif definition.label == "Body material" and item.key == "PSV-205":
+            values.append(
+                FieldValue(
+                    field_id=definition.field_id,
+                    line_item_key=item.key,
+                    status=Status.VTC,
+                    source_document="Datasheet.pdf",
+                    page=5,
+                    quote="PSV-205 | Body material | VTC",
+                    quote_verified=True,
+                )
+            )
+        else:
+            values.append(
+                FieldValue(
+                    field_id=definition.field_id,
+                    line_item_key=item.key,
+                    status=Status.NOT_SPECIFIED,
+                )
+            )
+    return FieldExtractionOutcome(values=values)
+
+
+@pytest.mark.parametrize(
+    ("overflow", "unresolved"),
+    [(False, False), (True, False), (False, True)],
+    ids=["unused", "overflow", "inventory-findings"],
+)
+async def test_numbered_valve_workbook_offline(
+    world_run: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    overflow: bool,
+    unresolved: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    world, file_id, template = _valve_world()
+    caplog.set_level(logging.INFO, logger="tra.processing")
+    tags: tuple[str, ...] = ("PSV-410", "PSV-205")
+    if overflow:
+        tags += ("PSV-303", "PSV-120")
+    inventory = _workbook_inventory(tags)
+    unavailable_source: str | None = None
+
+    def discover(
+        files: Sequence[PackageFile], blocks: Mapping[str, Sequence[Block]]
+    ) -> SimpleNamespace:
+        nonlocal unavailable_source
+        assert {f.id for f in files} == set(blocks) and file_id not in blocks
+        assert files and all(f.role is FileRole.SOURCE and not f.duplicate_of for f in files)
+        assert any(block.text for records in blocks.values() for block in records)
+        unavailable_source = files[0].name
+        findings = [
+            SimpleNamespace(
+                code="conflicting_inclusion",
+                equipment_tag="PSV-707",
+                file_id=None,
+                evidence=[
+                    SimpleNamespace(source_document="Scope.pdf", page=4, locator="row 7"),
+                    SimpleNamespace(source_document="Addendum.xlsx", page=None, locator="RFQ!A1"),
+                ],
+            ),
+            SimpleNamespace(
+                code="unresolved_identity",
+                equipment_tag=None,
+                file_id=None,
+                evidence=[SimpleNamespace(source_document="Scope.pdf", page=5, locator="row 9")],
+            ),
+            SimpleNamespace(
+                code="source_unavailable", equipment_tag=None, file_id=files[0].id, evidence=[]
+            ),
+        ]
+        return SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    item_id=valve.item_id,
+                    equipment_tag=valve.equipment_tag,
+                    evidence=[valve.source],
+                )
+                for valve in inventory.items
+            ],
+            issues=findings if unresolved else [],
+        )
+
+    async def extract(group: FieldGroup, **kwargs: Any) -> FieldExtractionOutcome:
+        assert group.peers == tags
+        return _extracted_valve_group(group)
+
+    async def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("numbered valve workbooks must not use catalog or form answering")
+
+    monkeypatch.setattr(valve_workbook, "discover_inventory", discover)
+    monkeypatch.setattr(processing, "extract_group", extract)
+    monkeypatch.setattr(processing, "suggest_fields", unexpected)
+    monkeypatch.setattr(processing, "answer_form", unexpected)
+    monkeypatch.setattr(world, "load_profile", unexpected)
+    run = await world_run(world)
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    incomplete = overflow or unresolved
+    assert any(i.code == "valve_worksheet_incomplete" for i in world.job.issues) is incomplete
+
+    folder, name = output_names(world.package.files)[file_id]
+    output = world.outputs.blobs[f"{folder}/{PACKAGE_ID}/{name}"]
+    before = load_workbook(io.BytesIO(template))
+    after = load_workbook(io.BytesIO(output))
+    assert after.sheetnames == [*before.sheetnames, "Sources & Issues"]
+    original, filled = before["Technical A"], after["Technical A"]
+    assert original.merged_cells == filled.merged_cells
+    assert filled["B3"].value == 18 and filled["C3"].value == 12
+    assert filled["B7"].value == "Keep" and filled["C7"].value == "=1+1"
+    assert list(filled.values)[1] == ("Parameter", "Valve 2", "Valve 1", "Valve 3", "Unit")
+    assert filled["E3"].value == "barg"
+    assert filled["B5"].value == "VTC" and filled["C5"].value == "VTA"
+    assert filled["C12"].value == "VTC"
+    assert (
+        filled["C12"].comment
+        and 'Quote: "PSV-205 | Body material | VTC"' in filled["C12"].comment.text
+    )
+    assert filled["B4"].value is None and filled["B11"].value is None
+    assert filled["B6"].value is filled["C6"].value is None
+    assert (
+        filled["C3"].comment
+        and 'Quote: "PSV-410 | Set pressure | 12 barg"' in filled["C3"].comment.text
+    )
+    assert (
+        filled["B11"].comment
+        and "Candidate 1: 25 mm (Revision-1.pdf, page 1)" in filled["B11"].comment.text
+    )
+    for row in original.iter_rows():
+        for cell in row:
+            assert cell.style_id == filled[cell.coordinate].style_id
+
+    source = list(after["Sources & Issues"].values)
+    header = len(Status) + 2
+    assert source[header][:7] == (
+        "Location", "Field", "Line item", "Status", "Value", "Unit", "Written to cell"
+    )  # fmt: skip
+    rows = source[header + 1 :]
+    bindings = [r for r in rows if r[1] == "Valve slot" and r[15] == "Bound to requested valve"]
+    assert [(r[0], r[4], r[7:12]) for r in bindings[:2]] == [
+        (
+            "'Technical A'!B2",
+            "PSV-205",
+            ("Request.pdf", 2, "table 1, row 2", "Quote requested for PSV-205", True),
+        ),
+        (
+            "'Technical A'!C2",
+            "PSV-410",
+            ("Request.pdf", 2, "table 1, row 1", "Quote requested for PSV-410", True),
+        ),
+    ]
+    assert [(r[0], r[4]) for r in bindings if r[2] == "Valve 1"] == [
+        ("'Technical A'!C2", "PSV-410"),
+        ("'Technical A'!B10", "PSV-410"),
+    ]
+    pressure = next(r for r in rows if r[0] == "Technical A!C3")
+    assert pressure[3:12] == (
+        "extracted", "12", "barg", "yes", "Datasheet.pdf", 3, "table 2",
+        "PSV-410 | Set pressure | 12 barg", True,
+    )  # fmt: skip
+    assert not any(row[12] is not None or row[13] is not None for row in rows)
+    report = Document(io.BytesIO(world.outputs.blobs[f"summary_report/{PACKAGE_ID}/{REPORT_NAME}"]))
+    assert any("Incomplete valve worksheet" in p.text for p in report.paragraphs) is incomplete
+    findings = [(r[-1], r[4], *r[7:10]) for r in rows if r[1] == "Valve inventory"]
+    if unresolved:
+        assert unavailable_source is not None
+        assert findings == [
+            ("conflicting_inclusion", "PSV-707", "Scope.pdf", 4, "row 7"),
+            ("conflicting_inclusion", "PSV-707", "Addendum.xlsx", None, "RFQ!A1"),
+            ("unresolved_identity", None, "Scope.pdf", 5, "row 9"),
+            ("source_unavailable", None, unavailable_source, None, None),
+        ]
+        private_details = ("PSV-707", "Scope.pdf", "Addendum.xlsx", "RFQ!A1")
+        assert "processing.succeeded" in caplog.text
+        log_fields = repr([record.__dict__ for record in caplog.records])
+        assert all(text not in world.job.model_dump_json() for text in private_details)
+        assert all(text not in log_fields for text in private_details)
+        assert all(text not in p.text for p in report.paragraphs for text in private_details)
+    else:
+        assert not findings
+    if overflow:
+        unassigned = [r for r in rows if str(r[-1]).startswith("Unassigned:")]
+        assert len(unassigned) == 2 and {r[4] for r in unassigned} == {"PSV-120"}
+        assert all("exceeds this grid's numbered slots" in str(r[-1]) for r in unassigned)
+        assert all(
+            r[7:11] == ("Request.pdf", 2, "table 1, row 4", "Quote requested for PSV-120")
+            for r in unassigned
+        )
+        assert filled["D3"].value == 18
+    else:
+        assert len([r for r in rows if r[15] == "Unused valve slot"]) == 2
+        assert filled["D3"].value is None and filled["D3"].comment is None
+        assert filled["D4"].value == "___"
+        assert filled["D4"].comment and filled["D4"].comment.text == "Original note"
+        assert [c.text for c in report.tables[0].rows[1].cells][1:3] == ["10", "2"]
+    with zipfile.ZipFile(io.BytesIO(output)) as xlsx:
+        xml = ElementTree.fromstring(xlsx.read("xl/worksheets/sheet1.xml"))
+        ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        assert xml.findtext(".//s:c[@r='C7']/s:f", namespaces=ns) == "1+1"
+        assert xml.findtext(".//s:c[@r='C3']/s:v", namespaces=ns) == "12"
+
+
+async def test_phase1_uses_discovered_datasheet_tags_and_verified_extraction(
+    world_run: Callable[..., Any],
+) -> None:
+    world, file_id, template = _valve_world()
+    template_file = next(file for file in world.package.files if file.id == file_id)
+    source = PackageFile(
+        id="sheet",
+        name="Relief Valve Datasheet.pdf",
+        sha256=hashlib.sha256(b"synthetic-valve-datasheet").hexdigest(),
+        mime_type="application/pdf",
+        role=FileRole.SOURCE,
+        doc_type="datasheet",
+    )
+    world.package.files = [source, template_file]
+    blocks = [
+        {
+            "text": "# Relief Valve Datasheet",
+            "method": "layout",
+            "page": 1,
+        }
+    ]
+    pressure = next(
+        field.field_id
+        for field in processing.parse_template(template_file, template).schema.fields
+        if field.label == "Set pressure"
+    )
+    valves = ((2, "80-RV-201", 12), (4, "80-RV-202", 18))
+    for page, tag, value in valves:
+        quote = f"| 35 | Set pressure | barg | {value} |"
+        blocks.append(
+            {
+                "text": (
+                    "| Row | Description | Unit | Value |\n"
+                    "| --- | --- | --- | --- |\n"
+                    f"| 1 | TAG NUMBER | | {tag} |\n{quote}"
+                ),
+                "method": "layout",
+                "page": page,
+            }
+        )
+        world.field_model.answers[pressure, tag] = [("extracted", str(value), "barg", quote)]
+    world.outputs.blobs[output_path(SETTINGS, PACKAGE_ID, source.id)] = json.dumps(
+        {
+            "schema_version": 1,
+            "package_id": PACKAGE_ID,
+            "file_id": source.id,
+            "sha256": source.sha256,
+            "complete": True,
+            "blocks": blocks,
+        }
+    ).encode()
+
+    run = await world_run(world)
+
+    assert not run.failed and world.job.status is JobStatus.SUCCEEDED
+    assert not any(i.code == "valve_worksheet_incomplete" for i in world.job.issues)
+    folder, name = output_names(world.package.files)[file_id]
+    workbook = load_workbook(io.BytesIO(world.outputs.blobs[f"{folder}/{PACKAGE_ID}/{name}"]))
+    sheet = workbook["Technical A"]
+    rows = list(workbook["Sources & Issues"].values)
+    assert (sheet["C3"].value, sheet["B3"].value, sheet["D3"].value) == (12, 18, None), [
+        (row[0], row[3], row[15]) for row in rows if row[0] in {"Technical A!B3", "Technical A!C3"}
+    ]
+    assert [(r[2], r[4], r[8]) for r in rows if r[15] == "Bound to requested valve"] == [
+        ("Valve 2", "80-RV-202", 4),
+        ("Valve 1", "80-RV-201", 2),
+        ("Valve 1", "80-RV-201", 2),
+        ("Valve 2", "80-RV-202", 4),
+    ]
+    for cell, (page, _, value) in zip(("C3", "B3"), valves, strict=True):
+        record = next(r for r in rows if r[0] == f"Technical A!{cell}")
+        assert record[3:12] == (
+            "extracted",
+            str(value),
+            "barg",
+            "yes",
+            source.name,
+            page,
+            None,
+            f"| 35 | Set pressure | barg | {value} |",
+            True,
+        )
+        assert record[12:14] == (None, None)
+
+
+def test_numbered_valve_disagreement_and_ambiguity_are_not_remapped() -> None:
+    parsed = parse_xlsx_template(valve_template(ambiguous=True), "template")
+    bindings = bind_valves(parsed, _workbook_inventory(("PSV-410", "PSV-205")))
+    issues = {p.location: p.issue for p in bindings.provenance if p.issue}
+    assert "Template identity (PSV-101) disagrees" in str(issues["'Technical A'!B2"])
+    assert issues["'Technical A'!B10"] == issues["'Technical A'!C10"]
+    assert "Ambiguous numbered slot" in str(issues["'Technical A'!B10"])
+    assert {
+        (p.location, p.valve.equipment_tag) for p in bindings.provenance if p.note and p.valve
+    } == {
+        ("'Technical A'!C2", "PSV-410"),
+        ("'Technical A'!D10", "PSV-205"),
+    }
+
+
+async def test_old_policy_invalidates_valve_mapping_and_extraction(
+    world_run: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, file_id, _ = _valve_world()
+    tags: tuple[str, ...] = ("PSV-410", "PSV-205")
+    loaded = 0
+
+    async def load_from_sources(*args: Any, **kwargs: Any) -> WorkbookInventory:
+        nonlocal loaded
+        loaded += 1
+        return _workbook_inventory(tags)
+
+    async def extract(group: FieldGroup, **kwargs: Any) -> FieldExtractionOutcome:
+        return _extracted_valve_group(group)
+
+    monkeypatch.setattr(processing, "load_inventory", load_from_sources)
+    monkeypatch.setattr(processing, "extract_group", extract)
+    await world_run(world, after=cancel_after("extract_group_activity"))
+    assert loaded == 1 and world.job.status is JobStatus.CANCELLED
+    blobs = world.outputs.blobs
+    path = valve_inventory_path(PACKAGE_ID)
+    group = group_path(PACKAGE_ID, file_id, 0)
+    prior_inventory, prior_group = blobs[path], blobs[group]
+    blobs[policy_path(PACKAGE_ID)] = b"5"
+    tags = tuple(reversed(tags))
+    retry_of(world, JOB_ID, "proc-2")
+    run = await world_run(world, "proc-2")
+    assert not run.failed and loaded == 2
+    assert blobs[path] != prior_inventory and blobs[group] != prior_group
+    assert "index_activity" not in run.calls and "extract_group_activity" in run.calls
 
 
 async def test_profile_answers_come_from_the_profile_only_when_the_model_points_to_it(
@@ -1408,7 +1871,7 @@ async def test_xlsx_pipeline_uses_a_confirmed_tag_but_preserves_the_numbered_slo
     workbook = Workbook()
     sheet = workbook.active
     assert sheet is not None
-    sheet.append(["Parameter", "Valve 1", "Valve 2"])
+    sheet.append(["Parameter", "Item 1", "Item 2"])
     sheet.append(["Set pressure (barg)", None, None])
     sheet.append(["Body material", None, None])
     for row in sheet.iter_rows(min_row=2, min_col=2):
@@ -1434,11 +1897,11 @@ async def test_xlsx_pipeline_uses_a_confirmed_tag_but_preserves_the_numbered_slo
     world.answers.clear()
     world.answers.update(
         {
-            ("set_pressure", "Valve 1"): [
+            ("set_pressure", "Item 1"): [
                 ("extracted", "12", "barg", "12 barg"),
                 ("extracted", "30", "barg", "30 barg"),
             ],
-            ("set_pressure", "Valve 2"): [("extracted", "30", "barg", "30 barg")],
+            ("set_pressure", "Item 2"): [("extracted", "30", "barg", "30 barg")],
         }
     )
     await world_run(world)
@@ -1446,11 +1909,11 @@ async def test_xlsx_pipeline_uses_a_confirmed_tag_but_preserves_the_numbered_slo
     assert world.job.status is JobStatus.SUCCEEDED
     item_payloads = [p["line_item"] for p in world.field_model.payloads]
     assert any(
-        item["key"] == "Valve 1" and item["evidence_tag"] == "PSV-401" for item in item_payloads
+        item["key"] == "Item 1" and item["evidence_tag"] == "PSV-401" for item in item_payloads
     )
     filled = next(b for p, b in world.outputs.blobs.items() if p.startswith("filled_template/"))
     output = load_workbook(io.BytesIO(filled))["Sheet"]
-    assert output["B1"].value == "Valve 1"
+    assert output["B1"].value == "Item 1"
     assert output["B1"].comment.text == "Equipment tag: PSV-401"
     assert output["B2"].value == 12 and output["C2"].value is None
     assert "template note at Sheet!B1" in output["B2"].comment.text

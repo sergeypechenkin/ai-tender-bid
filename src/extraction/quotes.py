@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Collection
+from collections.abc import Collection, Iterator, Sequence
 from fractions import Fraction
 from typing import Final
 
@@ -146,15 +146,39 @@ def _unit_names(unit: str) -> set[str]:
     return names
 
 
-def _unit_follows(text: str, end: int, unit: str) -> bool:
-    rest = text[end:].lstrip(" ").casefold()
-    for name in _unit_names(unit):
-        if rest.startswith(name):
-            nxt = rest[len(name) : len(name) + 1]
+def _stated_unit(text: str, end: int, unit: str) -> str | None:
+    rest = text[end:].lstrip(" ")
+    folded = rest.casefold()
+    for name in sorted(_unit_names(unit), key=len, reverse=True):
+        if folded.startswith(name):
+            nxt = folded[len(name) : len(name) + 1]
             # A compound unit (kg/h, mm^2, mm²) is a different unit than its prefix.
             if not nxt.isalnum() and nxt not in ("/", "^", "*", "\u00b7"):
-                return True
-    return False
+                return rest[: len(name)]
+    return None
+
+
+def _quoted_quantity(
+    wanted: Fraction | str, quoted: str, unit: str | None
+) -> tuple[str, str | None] | None:
+    for start, end, number in _numbers(quoted):
+        if number == wanted:
+            stated = _stated_unit(quoted, end, unit) if unit else None
+            if unit is None or stated is not None:
+                return quoted[start:end], stated
+    return None
+
+
+def _numeric_token(value: str) -> Fraction | str:
+    try:
+        return parse_number(value)
+    except AmbiguousNumberError:
+        return re.sub(r"\s+", "", value)
+
+
+def quantity_as_written(value: str, quote: str, unit: str | None) -> tuple[str, str | None] | None:
+    """Verify a proposed quantity and return the source spelling rather than the model's."""
+    return _quoted_quantity(_numeric_token(value), normalise_text(quote), unit)
 
 
 def value_in_quote(value: str, quote: str, unit: str | None = None) -> bool:
@@ -167,15 +191,10 @@ def value_in_quote(value: str, quote: str, unit: str | None = None) -> bool:
     """
     quoted = normalise_text(quote)
     try:
-        wanted: Fraction | str = parse_number(value)
-    except AmbiguousNumberError:
-        wanted = re.sub(r"\s+", "", value)
+        wanted = _numeric_token(value)
     except UnitError:
         return _bounded(normalise_text(value).casefold(), quoted.casefold())
-    return any(
-        number == wanted and (not unit or _unit_follows(quoted, end, unit))
-        for _, end, number in _numbers(quoted)
-    )
+    return _quoted_quantity(wanted, quoted, unit or None) is not None
 
 
 def is_number(value: str) -> bool:
@@ -221,10 +240,7 @@ def record_mentions(quote: str, text: str, *names: str) -> bool:
     )
 
 
-def _locate(quote: str, text: str) -> tuple[str, bool, str] | None:
-    """The single record of ``text`` holding ``quote`` as (record, is a table row, header row of
-    its own table or ""); None when no single record holds it (spans records or not found)."""
-    needle = normalise_text(quote)
+def _with_table_headers(text: str) -> Iterator[tuple[str, bool, str]]:
     records = _records(text)
     header = ""
     for n, (raw, table) in enumerate(records):
@@ -232,8 +248,15 @@ def _locate(quote: str, text: str) -> tuple[str, bool, str] | None:
             header = ""
         elif n + 1 < len(records) and records[n + 1][1] and _is_separator(records[n + 1][0]):
             header = raw
+        yield raw, table, header if table and header != raw else ""
+
+
+def _locate(quote: str, text: str) -> tuple[str, bool, str] | None:
+    """The first single record holding ``quote``, with its table header if any."""
+    needle = normalise_text(quote)
+    for raw, table, header in _with_table_headers(text):
         if _bounded(needle, normalise_text(raw)):
-            return raw, table, header if table and header != raw else ""
+            return raw, table, header
     return None
 
 
@@ -335,9 +358,9 @@ def _row_cells(row: str) -> list[str]:
 
 
 def _unit_annotation(head: str) -> str:
-    """The unit in the trailing parentheses or brackets of a column header, casefolded."""
-    match = re.search(r"[(\[]([^)\]]*)[)\]]\s*$", head)
-    return normalise_text(match.group(1)).casefold() if match else ""
+    """The unit in the trailing parentheses or brackets of a column header, as written."""
+    match = _TRAILING_UNIT.search(head)
+    return normalise_text(match[1] or match[2] or "") if match else ""
 
 
 def _names_field(head: str, label: str, synonyms: Collection[str]) -> bool:
@@ -378,7 +401,7 @@ def quantity_in_table_row(
             if value_in_quote(value, cell, unit):
                 return True
         elif value_in_quote(value, cell) and (
-            unit is None or _unit_annotation(head) in _unit_names(unit)
+            unit is None or _unit_annotation(head).casefold() in _unit_names(unit)
         ):
             return True
     return False
@@ -391,6 +414,32 @@ def names_text(text: str, name: str) -> bool:
 
 
 _TABLE_MARKUP = re.compile(r"\||</?(?:table|thead|tbody|tr|td|th)\b", re.IGNORECASE)
+_TAG_LABEL = r"(?:(?:equipment|valve)\s+)?tag(?:\s+(?:no\.?|number))?"
+_TAG_TOKEN = r"[\w][\w./-]*"
+_PAGE_ITEM = re.compile(
+    rf"(?:(?:#{{1,6}}\s+)?(?:"
+    rf"data\s*sheet(?:\s+addendum)?(?:\s+for)?(?:\s*:\s*|\s+)(?P<title>{_TAG_TOKEN})"
+    rf"|{_TAG_LABEL}\s*:\s*(?P<label>{_TAG_TOKEN})"
+    rf"|\|\s*{_TAG_LABEL}\s*\|\s*(?P<cell>{_TAG_TOKEN})\s*\|"
+    rf")|#{{1,6}}\s+(?P<tag>{_TAG_TOKEN}))",
+    re.IGNORECASE,
+)
+_NOTE_LINE = re.compile(r"#*\s*(?:notes?|general|common|remarks?|comments?)\b", re.IGNORECASE)
+_NOTE_SCOPE = re.compile(
+    r"(?:note\s+\d+[a-z]?\s*\(\s*applies\s+to\s+(?P<note>[^():]+)\)\s*"
+    r"|(?:note\s+\d+[a-z]?\s*:\s*)?applies\s+to\s+(?P<direct>[^():]+)):\s*(?P<body>.+)",
+    re.IGNORECASE,
+)
+_TAG_COLUMN = re.compile(_TAG_LABEL, re.IGNORECASE)
+_TAGGED_RECORD = re.compile(rf"(?:{_TAG_LABEL}\s+)?(?P<tag>{_TAG_TOKEN}):\s*(?P<body>.+)", re.I)
+_LABEL = r"[A-Za-z][\w /().\[\]%-]*"
+_LABELLED = re.compile(rf"(?P<label>{_LABEL}):\s*(?P<value>\S.*)")
+_PARAMETER_HEADER = re.compile(
+    r"\|\s*(?:(?:parameter|field)\s*\||row\s*\|\s*description\s*\|\s*unit\s*\|)\s*value\s*\|",
+    re.I,
+)
+_TAG_LIKE_LABEL = re.compile(r"\b[A-Za-z]+[-_/]?\d+\b")
+_TRAILING_UNIT = re.compile(r"\s*(?:\(((?:[^()]|\([^()]*\))*)\)|\[([^\]]*)\])\s*$")
 
 
 def _identifier_starts(text: str, ident: str) -> list[int]:
@@ -414,24 +463,211 @@ def _identifier_starts(text: str, ident: str) -> list[int]:
 
 def _names_identifier(text: str, ident: str) -> bool:
     """``ident`` occurs in ``text`` as a whole tag: not inside a longer tag (``X-PSV-101``)."""
-    return bool(_identifier_starts(text, ident))
+    return bool(_identifier_starts(text.casefold(), ident))
 
 
-def scope_mentions_only(
-    quote: str, text: str, name: str, others: Collection[str], heading: str | None = None
-) -> bool:
-    """Heading-scoped evidence: the quote is plain text in a scope, the chunk plus its section
-    heading, that names ``name`` as a whole tag and none of ``others``.
+def page_item_anchor(texts: Sequence[str], item: str, peers: Collection[str]) -> int | None:
+    """Locate a tag heading/row on a complete, single-item datasheet page.
 
-    A scope that names any other line item, or that contains table markup of any kind (a row
-    split across chunks loses its tag and pipes), never attributes its text to ``name``.
+    With no source order across search chunks, a second heading, grid or note section makes
+    scope ambiguous. Tolerate only flat label/value rows, never a grid of tagged items.
     """
-    if _TABLE_MARKUP.search(text):
-        return False
-    scope = normalise_text(f"{heading or ''}\n{text}").casefold()
-    if not _names_identifier(scope, normalise_text(name)):
-        return False
-    if any(_names_identifier(scope, normalise_text(o)) for o in others):
-        return False
-    needle = normalise_text(quote)
-    return any(_bounded(needle, normalise_text(r)) for r, _ in _records(text))
+    anchor = None
+    for index, text in enumerate(texts):
+        if any(_names_identifier(normalise_text(text), peer) for peer in peers):
+            return None
+        for line in filter(None, map(str.strip, text.splitlines())):
+            pair = _labelled_pair(line)
+            matched = _PAGE_ITEM.fullmatch(line)
+            if matched or (pair and _TAG_COLUMN.fullmatch(pair[0])):
+                if matched:
+                    tag = next(tag for tag in matched.groups() if tag is not None)
+                elif pair is not None and not pair[2] and re.fullmatch(_TAG_TOKEN, pair[1]):
+                    tag = pair[1]
+                else:
+                    return None
+                if tag.casefold() != item.casefold():
+                    return None
+                if anchor is None:
+                    anchor = index
+                continue
+            if _PARAMETER_HEADER.fullmatch(line) or (
+                line.startswith("|") and _is_separator(line) and len(_row_cells(line)) in (2, 4)
+            ):
+                continue
+            if pair is None or _NOTE_LINE.match(pair[0]) or _TAG_LIKE_LABEL.search(pair[0]):
+                return None
+    return anchor
+
+
+def _field_label(text: str) -> str:
+    label = _TRAILING_UNIT.sub("", text) if _field_unit(text) else text
+    return normalise_text(label).casefold()
+
+
+def _field_unit(text: str) -> str:
+    unit = _unit_annotation(text)
+    if unit:
+        try:
+            unit_aliases(unit)
+        except UnitError:
+            return ""
+    return unit
+
+
+def _labelled_pair(line: str) -> tuple[str, str, str] | None:
+    """Label, value and explicit unit cell from a flat datasheet record."""
+    if line.startswith("|") and line.endswith("|"):
+        cells = [c.strip() for c in _row_cells(line)]
+        if len(cells) == 2 and re.fullmatch(_LABEL, cells[0]):
+            return cells[0], cells[1], ""
+        if len(cells) == 4 and cells[0].isdigit() and re.fullmatch(_LABEL, cells[1]):
+            return cells[1], cells[3], cells[2]
+    elif not _TABLE_MARKUP.search(line) and (pair := _LABELLED.fullmatch(line)):
+        return pair["label"], pair["value"], ""
+    return None
+
+
+def has_labelled_field(text: str, names: Collection[str]) -> bool:
+    wanted = {_field_label(name) for name in names}
+    return any(
+        pair[1] and _field_label(pair[0]) in wanted
+        for line in text.splitlines()
+        if (pair := _labelled_pair(line.strip())) is not None
+    )
+
+
+def labelled_item_values(quote: str, text: str, label: str, synonyms: Collection[str]) -> list[str]:
+    """Value portions of labelled lines that contain this quote and name the requested field."""
+    names = {_field_label(name) for name in (label, *synonyms)}
+    values = []
+    for line in text.splitlines():
+        line = line.strip()
+        pair = _labelled_pair(line)
+        if pair and _field_label(pair[0]) in names and quote_in_text(quote, line):
+            shown = normalise_text(quote)
+            if quote_in_text(shown, pair[1]):
+                value = shown
+            elif shown == normalise_text(line) or (
+                line.startswith("|")
+                and shown
+                in (
+                    normalise_text(f"{pair[0]} {pair[2]} {pair[1]}"),
+                    normalise_text(f"{pair[2]} {pair[1]}"),
+                )
+            ):
+                value = pair[1]
+            elif normalise_text(shown.partition(":")[0]) == normalise_text(pair[0]):
+                value = shown.partition(":")[2].strip()
+            else:
+                continue
+            if not value:
+                continue
+            unit = pair[2] or _field_unit(pair[0])
+            values.append(f"{value} {unit}" if unit and is_number(value) else value)
+    return values
+
+
+def item_records(
+    quote: str, text: str, item: str, peers: Collection[str]
+) -> Iterator[tuple[str, str | None]]:
+    """Scoped records with their table header, or None for an explicitly scoped note."""
+    # A heading or note on its own line is never part of an adjacent prose record.
+    lines = []
+    for line in text.splitlines():
+        clean = line.strip()
+        standalone = bool(_PAGE_ITEM.fullmatch(clean) or _NOTE_LINE.match(clean))
+        standalone = standalone or clean.casefold().startswith("applies to ")
+        tagged = _TAGGED_RECORD.fullmatch(clean)
+        if standalone and not clean.startswith("|"):
+            lines.append(f"\n{line}\n")
+        elif tagged and any(c.isdigit() for c in tagged["tag"]):
+            lines.append(f"\n{line}")
+        else:
+            lines.append(line)
+    for raw, table, header in _with_table_headers("\n".join(lines)):
+        explicit = _NOTE_SCOPE.fullmatch(raw)
+        if explicit:
+            tags = re.split(
+                r"\s*(?:,\s*(?:and\b)?|\band\b)\s*",
+                explicit["note"] or explicit["direct"],
+                flags=re.I,
+            )
+            if (
+                all(re.fullmatch(_TAG_TOKEN, tag) for tag in tags)
+                and item.casefold() in {tag.casefold() for tag in tags}
+                and (quote_in_text(quote, explicit["body"]) or normalise_text(quote) == raw)
+            ):
+                yield explicit["body"], None
+            continue
+        if _PAGE_ITEM.fullmatch(raw) or _NOTE_LINE.match(raw) or not quote_in_text(quote, raw):
+            continue
+        # A tag elsewhere in a row (e.g. a note) does not identify that row's owner.
+        if table:
+            heads = _row_cells(header) if header else []
+            columns = [i for i, head in enumerate(heads) if _TAG_COLUMN.fullmatch(head.strip())]
+            cells = _row_cells(raw)
+            if len(columns) == 1 and columns[0] < len(cells):
+                if cells[columns[0]].strip().casefold() != item.casefold():
+                    continue
+                yield raw, header
+            elif not columns and cells[0].strip().casefold() == item.casefold():
+                yield raw, ""
+        elif (
+            not _TABLE_MARKUP.search(raw)
+            and _names_identifier(normalise_text(raw), item)
+            and not any(_names_identifier(normalise_text(raw), peer) for peer in peers)
+        ):
+            tagged = _TAGGED_RECORD.fullmatch(raw)
+            if (
+                tagged
+                and tagged["tag"].casefold() == item.casefold()
+                and _labelled_pair(tagged["body"])
+            ):
+                yield tagged["body"], None
+            else:
+                yield raw, ""
+
+
+def item_table_values(
+    quote: str, row: str, header: str, label: str, synonyms: Collection[str]
+) -> Iterator[tuple[str, str]]:
+    """Quoted cells for the requested field and their unit annotation, if present."""
+    names = {_field_label(name) for name in (label, *synonyms)}
+    whole = normalise_text(quote) == normalise_text(row)
+    for head, cell in zip(_row_cells(header), _row_cells(row), strict=False):
+        cell = cell.strip()
+        if _field_label(head) in names and (whole or quote_in_text(quote, cell)):
+            yield (cell if whole else quote), _field_unit(head.strip())
+
+
+def tagged_quantity_values(
+    quote: str, record: str, label: str, synonyms: Collection[str]
+) -> list[str] | None:
+    """Bind quantities in a tagged property list to their own labels, not neighboring ones."""
+    tagged = _TAGGED_RECORD.fullmatch(record)
+    if tagged is None:
+        return None
+    names = [_field_label(n) for n in (label, *synonyms)]
+    values = []
+    labelled = False
+    for clause in re.split(r";|,(?=\s+[A-Za-z])", tagged["body"]):
+        clause = normalise_text(clause).rstrip(".")
+        numbers = _numbers(clause)
+        if not numbers:
+            continue
+        head = clause[: numbers[0][0]].strip().rstrip(" =:")
+        head = re.sub(r"\s+(?:shall be|is|of)$", "", head, flags=re.I)
+        if not re.fullmatch(_LABEL, head):
+            continue
+        labelled = True
+        actual = _field_label(head)
+        if actual in names or (
+            not _unit_annotation(actual)
+            and any(not _unit_annotation(n) and _names_field(actual, n, ()) for n in names)
+        ):
+            if quote_in_text(quote, clause):
+                values.append(quote)
+            elif quote_in_text(clause, quote):
+                values.append(clause)
+    return values if labelled else None

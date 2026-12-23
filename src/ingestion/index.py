@@ -6,8 +6,8 @@
 * Idempotent: a chunk id is derived from ``(package_id, file_id, ordinal)`` and written with
   merge-or-upload, then entries of that file that are no longer produced are deleted. Re-indexing
   the same extraction output never creates duplicates and removes stale entries.
-* Every retrieval goes through ``search_package``, which always applies the ``package_id``
-  filter (identifiers are validated, never interpolated raw) and drops any hit from another package.
+* Ranked retrieval always applies the ``package_id`` filter (identifiers are validated, never
+  interpolated raw). Unranked evidence lookup is restricted to one package, file and page.
 * External services are injected so tests use fakes. Document content is never logged.
 """
 
@@ -21,7 +21,7 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from azure.core.exceptions import HttpResponseError, ResourceExistsError
@@ -120,6 +120,11 @@ class ChunkIndex(Protocol):
     ) -> list[dict[str, Any]]: ...
 
 
+@runtime_checkable
+class PageChunkIndex(Protocol):
+    async def list_page_chunks(self, *, filter: str, top: int) -> list[dict[str, Any]]: ...
+
+
 # --------------------------------------------------------------------------------------
 # Azure adapters (managed identity clients are created by src.shared.clients)
 # --------------------------------------------------------------------------------------
@@ -208,6 +213,12 @@ class AzureSearchChunkIndex:
         results = await self._client.search(search_text="*", filter=filter, select=["id"])
         return [item["id"] async for item in results]
 
+    async def list_page_chunks(self, *, filter: str, top: int) -> list[dict[str, Any]]:
+        results = await self._client.search(
+            search_text="*", filter=filter, select=list(RESULT_FIELDS), top=top
+        )
+        return [dict(item) async for item in results]
+
     async def delete(self, ids: Sequence[str]) -> None:
         for start in range(0, len(ids), UPLOAD_BATCH_SIZE):
             results = await self._client.delete_documents(
@@ -262,6 +273,26 @@ def package_filter(package_id: str) -> str:
 
 def file_filter(package_id: str, file_id: str) -> str:
     return f"{package_filter(package_id)} and file_id eq '{_require_id(file_id)}'"
+
+
+async def read_indexed_page(
+    index: PageChunkIndex, *, package_id: str, file_id: str, page: int, limit: int
+) -> list[dict[str, Any]]:
+    """Read a complete page within the cap, or return no evidence if it cannot be trusted."""
+    if type(page) is not int or page < 1:
+        raise ValueError("Expected a positive page number")
+    expression = f"{file_filter(package_id, file_id)} and page eq {page}"
+    rows = await index.list_page_chunks(filter=expression, top=limit + 1)
+    if len(rows) > limit or any(
+        h.get("package_id") != package_id
+        or h.get("file_id") != file_id
+        or h.get("page") != page
+        or not h.get("id")
+        or not h.get("content")
+        for h in rows
+    ):
+        return []
+    return rows if len({h["id"] for h in rows}) == len(rows) else []
 
 
 def chunk_id(package_id: str, file_id: str, ordinal: int) -> str:

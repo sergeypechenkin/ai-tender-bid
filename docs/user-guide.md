@@ -24,20 +24,16 @@ Download from the package page once the run has succeeded:
 - **Filled templates** (XLSX) and **draft answers** (DOCX forms) keep the Contractor's layout. Provenance is in cell or paragraph comments and in a `Sources & Issues` sheet or appendix; in a DOCX the appendix has an `Outcome` column that says whether each value was written to the form or only proposed (with the reason). In a DOCX row with several answer columns each labelled cell is filled on its own, and a row that cannot be mapped without guessing is left untouched and listed in the issues. Cells holding Contractor text or formulas are never overwritten; original `VTA`/`VTC` markers are kept. An XLSX grid with blank response cells for which no single field-label column could be recognised (none, or several equally likely) is not filled (unit and context columns such as `Unit` or `Notes` are never filled); so is a lone unboxed line directly above a repeated header when the layout cannot say whether it is a grid title or that grid's last field (it is never filled). Both are listed on the `Sources & Issues` sheet and as a job issue so you can complete them by hand.
 - **Tender summary and risk report** (DOCX): an **Answer coverage** table, key dates, validity, guarantees, liquidated damages, Incoterms, SDRL, `VTA`/`VTC` items, conflicts, `manufacturer_decision` items, risks and draft deviations or clarifications. Anything without a source is shown as "No source cited".
 
-### Numbered equipment in Excel
+### Phase 1: valve requirements worksheet
+Mark the supplied XLSX workbook with `Valve 1`, `Valve 2`, etc. response headers as **template to fill**. Leave the RFQ request and supporting datasheets marked as **source**. The first distinct valve established from those sources goes in `Valve 1`, the second in `Valve 2`, and so on across the numbered grids. Header Notes are optional. If a numbered slot already specifies a different tag, the worksheet keeps it unchanged and reports the disagreement.
 
-If the workbook says `Valve 1` but the evidence uses an equipment tag, use a copy of
-the workbook and add an Excel **Note** (not a threaded Comment) to the `Valve 1` header
-cell. Write `Equipment tag: PSV-101`, substituting the tag confirmed for that exact
-item and grid. Do not rename the header or change any answer cells. Upload and mark
-the annotated copy in place of the original, not alongside it.
+The workbook records each binding and its RFQ citation on **Sources & Issues** without renaming any header. It fills only verified Contractor technical requirements, keeping the original layout, cell styles, formulas, prefilled content, and `VTA`/`VTC` markers. It makes no catalog or profile substitutions, product selections, or commercial decisions. Missing and conflicting values are listed but not filled; unused slots are labelled separately and their cells are unchanged.
 
-The worker will look for values in a source record naming that tag. The note only
-identifies the item; it is not a source for any value. The output retains the note and
-cites it alongside the source evidence. Items with missing or conflicting mappings
-are not matched by order. Duplicate or malformed tag notes are reported and ignored.
+If a grid has too few unambiguous slots, **Sources & Issues** lists the unassigned valves and their RFQ sources. For unresolved inventory findings, the same sheet shows the reason code, tag and source location where known. The job and summary report flag the workbook as incomplete; downloading it does not mean all valves were placed. Answer coverage measures only detected technical response cells in assigned slots, not whether every requested valve was assigned.
 
-## Answer coverage
+For other numbered equipment grids, an Excel **Note** (not a threaded Comment) on the exact item header can explicitly identify its tag: `Equipment tag: PSV-101`. The note is not a source for any value. The worker preserves the note and requires a source record naming that tag; duplicate or malformed notes are reported and ignored.
+
+### Answer coverage
 The table shows, for each filled template and for the whole package, how many response slots were detected, how many were actually answered and the percentage (`answered ÷ detected required slots`).
 - **Detected required slots** are the places the tool found that need a response: one per field, or one per line item for a per-item field; a multi-cell choice or row counts once. Headings, static text and cells already filled by the Contractor are not counted (they appear under **Skipped locations**, which also includes ambiguous locations that were not turned into slots). A Yes/No row the Contractor already marked (a real answer, not a placeholder such as `____` or `[TBD]`) is also left out and counted under **Skipped locations**.
 - **Answered** counts only substantive values actually written into the form with the status `extracted`, `suggested` (catalog) or `profile`; the three counts are shown separately. `VTA`/`VTC` (including the Contractor's own markers), `not_specified`, `conflict`, `manufacturer_decision` drafts, rows made only of placeholders and values that could not be written are not counted, but their slots stay in the denominator.

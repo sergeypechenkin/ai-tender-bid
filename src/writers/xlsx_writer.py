@@ -43,6 +43,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from src.shared.schemas import STATUS_COLOURS, ExpectedType, FieldDef, FieldValue, Status
+from src.templates.valve_workbook import SlotProvenance, WorkbookInventoryIssue
 from src.templates.xlsx_parser import (
     MARKERS,
     ParsedXlsxTemplate,
@@ -87,12 +88,17 @@ def write_xlsx(
     parsed: ParsedXlsxTemplate,
     values: list[FieldValue],
     unplaced: Sequence[FieldValue] = (),
+    *,
+    valve_provenance: Sequence[SlotProvenance] = (),
+    valve_inventory_issues: Sequence[WorkbookInventoryIssue] = (),
 ) -> XlsxWriteResult:
     """Return the filled workbook. Raises ``XlsxWriteError`` for unknown fields or slots.
 
     ``unplaced`` are values for line-item slots the parsed template does not expose (for example
     prefilled cells). Nothing is written for them; each is reported on the sources sheet and in
-    ``issues`` so no answer disappears silently.
+    ``issues`` so no answer disappears silently. A numbered valve worksheet supplies
+    ``valve_provenance``; its status appears in comments and on the sources sheet, not as a
+    replacement for the original cell fill.
     """
     try:
         wb = load_workbook(io.BytesIO(template))
@@ -116,7 +122,7 @@ def write_xlsx(
         if sheet not in wb.sheetnames:
             raise XlsxWriteError(f"sheet {sheet!r} not found in workbook")
         cell = wb[sheet][cell_ref]
-        written, issue, _ = _fill_cell(cell, fdef, value)
+        written, issue, _ = _fill_cell(cell, fdef, value, preserve_style=bool(valve_provenance))
         location = f"{sheet}!{cell_ref}"
         if written:
             written_keys.append((value.field_id, value.line_item_key))
@@ -132,9 +138,19 @@ def write_xlsx(
         location = f"{missing.location} (no slot)"
         issues.append(WriteIssue(location, value.field_id, value.line_item_key, message))
         rows.append(_source_row(location, missing, value, False, message))
+    for entry in valve_provenance:
+        rows.append(_valve_source_row(entry))
+        if entry.issue:
+            issues.append(WriteIssue(entry.location, "(valve slot)", entry.label, entry.issue))
+    for finding in valve_inventory_issues:
+        row: list[Any] = [None] * len(_COLUMNS)
+        row[1], row[4], row[6] = "Valve inventory", finding.equipment_tag, "no"
+        row[7], row[8], row[9] = finding.source_document, finding.page, finding.locator
+        row[-1] = finding.code
+        rows.append(row)
     for warning in parsed.warnings:
         # a grid the parser could not turn into slots: surfaced next to the other issues
-        row: list[Any] = [None] * len(_COLUMNS)
+        row = [None] * len(_COLUMNS)
         row[0], row[1], row[-1] = warning.location, "(response grid)", warning.message
         rows.append(row)
     _add_sources_sheet(wb, rows)
@@ -230,7 +246,9 @@ def _display_value(
 _REFUSED = "cell already holds Contractor content; not overwritten"
 
 
-def _fill_cell(cell: Cell, fdef: FieldDef, value: FieldValue) -> tuple[bool, str | None, bool]:
+def _fill_cell(
+    cell: Cell, fdef: FieldDef, value: FieldValue, *, preserve_style: bool = False
+) -> tuple[bool, str | None, bool]:
     """Write one value. Returns (value written, issue message, cell touched).
 
     A refused cell is left completely unchanged (value, style, comment).
@@ -267,8 +285,9 @@ def _fill_cell(cell: Cell, fdef: FieldDef, value: FieldValue) -> tuple[bool, str
         lines_head = []
         fill_status = status
 
-    colour = STATUS_COLOURS[fill_status]
-    cell.fill = PatternFill("solid", start_color=colour, end_color=colour)
+    if not preserve_style:
+        colour = STATUS_COLOURS[fill_status]
+        cell.fill = PatternFill("solid", start_color=colour, end_color=colour)
     lines = _provenance_lines(fdef, value, issue)
     if lines_head:
         # drop the incoming "Status:" line so it is never read as the original status
@@ -277,13 +296,18 @@ def _fill_cell(cell: Cell, fdef: FieldDef, value: FieldValue) -> tuple[bool, str
     return written, issue, True
 
 
+def _cites_quote(v: FieldValue) -> bool:
+    verified_marker = v.status in (Status.VTA, Status.VTC) and v.quote_verified
+    return v.status is Status.EXTRACTED or verified_marker
+
+
 def _provenance_lines(fdef: FieldDef, v: FieldValue, issue: str | None) -> list[str]:
     lines = [f"Status: {v.status.value}", f"Field: {fdef.label}"]
     if v.line_item_key:
         lines.append(f"Line item: {v.line_item_key}")
     if v.value is not None:
         lines.append(f"Value: {v.value}" + (f" {v.unit}" if v.unit else ""))
-    if v.status is Status.EXTRACTED:
+    if _cites_quote(v):
         lines.append(f"Source: {v.source_document}")
         lines.append(f"Location: {_where(v.page, v.locator)}")
         lines.append(f'Quote: "{v.quote}"')
@@ -334,10 +358,23 @@ def _source_row(
     return [
         location, fdef.label, v.line_item_key, v.status.value, v.value, v.unit,
         "yes" if written else "no", v.source_document, v.page, v.locator, v.quote,
-        v.quote_verified if v.status is Status.EXTRACTED else None,
+        v.quote_verified if _cites_quote(v) else None,
         ref.display() if ref else None,
         v.profile_reference, candidates or None, v.display_notes(),
         "; ".join(p for p in (issue, v.rejection_issue()) if p) or None,
+    ]  # fmt: skip
+
+
+def _valve_source_row(entry: SlotProvenance) -> list[Any]:
+    valve = entry.valve
+    source = valve.source if valve else None
+    return [
+        entry.location or None, "Valve slot", entry.label or None, None,
+        valve.equipment_tag if valve else None, None, "no",
+        source.source_document if source else None, source.page if source else None,
+        source.locator if source else None, source.quote if source else None,
+        True if source and source.quote else None,
+        None, None, None, entry.note, entry.issue,
     ]  # fmt: skip
 
 

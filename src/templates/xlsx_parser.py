@@ -41,7 +41,7 @@ import hashlib
 import io
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
@@ -72,6 +72,9 @@ _ID_PREFIXED = re.compile(
 _ID_TOKEN = re.compile(r"^[\w./-]*\d[\w./-]*$")
 _TAG_NOTE = re.compile(r"^equipment tag\s*:", re.I)
 _TAG_NOTE_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_NUMBERED_VALVE = re.compile(r"^valve\s+#?([1-9]\d*)(?:\s+\(([^()]+)\))?$", re.I)
+_TAG_LABEL = re.compile(r"^(?:(?:equipment|valve)\s+)?tag(?:\s+(?:no\.?|number|id))?$", re.I)
+_VALVE_TAG_NOTE = re.compile(r"^(?:(?:(?:equipment|valve)\s+)?tag\s*[:=]\s*)?(\S+)$", re.I)
 # Header words that declare a column's role. A unit or section column is context, never a label
 # or a response; "existing/current" columns hold the Contractor's own values, never labels.
 _UNIT_HEADER = re.compile(r"^(units?|uom|unit of measure(ment)?)$", re.I)
@@ -111,6 +114,17 @@ class ItemTag:
     location: str
 
 
+@dataclass(frozen=True)
+class NumberedValveSlot:
+    key: str
+    label: str
+    number: int
+    grid: str
+    location: str
+    explicit_tags: tuple[str, ...]
+    usable: bool
+
+
 @dataclass
 class ParsedXlsxTemplate:
     schema: FieldSchema
@@ -122,6 +136,7 @@ class ParsedXlsxTemplate:
     warnings: list[GridWarning] = field(default_factory=list)
     # A confirmed equipment tag on a positional item's header note, not a different slot key.
     item_tags: dict[str, ItemTag] = field(default_factory=dict)
+    valve_slots: list[NumberedValveSlot] = field(default_factory=list)
 
 
 def parse_xlsx_template(
@@ -186,13 +201,15 @@ def _strip_paren(label: str) -> str:
 def _is_identifier(text: str) -> bool:
     text = _norm(text)
     return bool(text) and (
-        bool(_ID_PREFIXED.match(text)) or (" " not in text and bool(_ID_TOKEN.match(text)))
+        bool(_ID_PREFIXED.match(text) or _NUMBERED_VALVE.fullmatch(text))
+        or (" " not in text and bool(_ID_TOKEN.match(text)))
     )
 
 
 def is_generic_item(text: str) -> bool:
     """A positional name ("Item 1", "Valve 2") that only names a slot inside its own grid."""
-    return bool(_ID_PREFIXED.match(_norm(text)))
+    text = _norm(text)
+    return bool(_ID_PREFIXED.match(text) or _NUMBERED_VALVE.fullmatch(text))
 
 
 def is_tag_identifier(text: str) -> bool:
@@ -202,7 +219,7 @@ def is_tag_identifier(text: str) -> bool:
     only name a slot of the grid that holds them.
     """
     text = _norm(text)
-    return _is_identifier(text) and not _ID_PREFIXED.match(text) and not text.isdigit()
+    return _is_identifier(text) and not is_generic_item(text) and not text.isdigit()
 
 
 def _is_placeholder(value: object) -> bool:
@@ -259,6 +276,7 @@ class _Builder:
         self.fields: list[_RawField] = []
         self.skipped: list[SkippedField] = []
         self.warnings: list[GridWarning] = []
+        self.valve_slots: list[NumberedValveSlot] = []
 
     def add_table(self, table_id: str, items: list[tuple[str, str]]) -> None:
         self.tables[table_id] = items
@@ -346,6 +364,10 @@ class _Builder:
             item_tags={
                 item_key(table, display): tag for (table, display), tag in self.item_tags.items()
             },
+            valve_slots=[
+                replace(slot, key=item_key(slot.grid, slot.key)) if slot.usable else slot
+                for slot in self.valve_slots
+            ],
         )
 
 
@@ -564,6 +586,8 @@ class _SheetParser:
             return False
         if not self.row_has_content(r + 1, cols[0], cols[-1]):
             return False  # a header with no body below it is not a grid
+        if self._numbered_cols(r, cols):
+            return True
         signature = self._signature(r)
         for known in (active, self.last_header):
             if known is not None and self._same_header(signature, known):
@@ -581,6 +605,9 @@ class _SheetParser:
         return tuple(
             (c, re.sub(r"\d+", "#", (self.text(r, c) or "").lower())) for c in self.labels(r)
         )
+
+    def _numbered_cols(self, r: int, cols: list[int]) -> list[int]:
+        return [c for c in cols[1:] if _NUMBERED_VALVE.fullmatch(self.text(r, c) or "")]
 
     def _table(self, r: int, cols: list[int]) -> _Table | None:
         if not self._grid_header(r, cols):
@@ -607,12 +634,18 @@ class _SheetParser:
 
     def _closes_grid(self, r: int, t: _Table, header: _Signature) -> bool:
         """Whether row ``r`` ends the grid being collected."""
-        if self._is_header_like(r) or self._same_header(self._signature(r), header):
-            return True  # the next grid's header
         cols = self.labels(r)
+        if (
+            self._numbered_cols(r, cols)
+            or self._is_header_like(r)
+            or self._same_header(self._signature(r), header)
+        ):
+            return True  # the next grid's header
         if not self._heading(r, cols, header):
             return False
         c = cols[0]
+        if any(self.bordered(r, col) for col in self._numbered_cols(t.header_row, t.cols)):
+            return False  # a boxed response row stays in the grid even with an emphasized label
         if self.emphasised(r, c):
             return True
         if not t.rows:
@@ -723,7 +756,9 @@ class _SheetParser:
         left_ids = sum(_is_identifier(x or "") for x in first_col)
         top_score = header_ids / max(len(t.cols) - 1, 1)
         left_score = left_ids / max(len(t.rows), 1)
-        if top_score != left_score:
+        if self._numbered_cols(t.header_row, t.cols):
+            items_are_columns = True
+        elif top_score != left_score:
             items_are_columns = top_score > left_score
         else:
             items_are_columns = any(first_col)
@@ -731,7 +766,9 @@ class _SheetParser:
         if items_are_columns:
             lc, why = self._label_col(t)
             if lc is None:
-                self._warn_without_slots(t, why, self._response_cols(t))
+                responses = self._response_cols(t)
+                self._record_valve_slots(t, {c: "" for c in responses}, None)
+                self._warn_without_slots(t, why, responses)
                 return
             self._columns_as_items(t, lc, self._response_cols(t, lc))
             responses = self._response_cols(t, lc)
@@ -807,6 +844,12 @@ class _SheetParser:
         )
         table_id = self._table_id(t)
         self._register_items(table_id, [(keys[c], keys[c], t.header_row, c) for c in item_cols])
+        self._record_valve_slots(t, keys, lc)
+        unit_cols = (
+            [c for c in t.cols if _UNIT_HEADER.fullmatch(self.text(t.header_row, c) or "")]
+            if self._numbered_cols(t.header_row, t.cols)
+            else []
+        )
         sections: dict[str, tuple[str, str]] = {}  # a title repeated in this grid is one section
         for rr in t.rows:
             title = next((x for c in context if (x := self.text(rr, c))), None)
@@ -823,7 +866,44 @@ class _SheetParser:
                 self._skip(label, rr, item_cols[0], rr, item_cols[-1], "row already filled")
                 continue
             self._add_range_field(
-                label, table_id, [(keys[c], rr, c) for c in item_cols], [(rr, c) for c in cells]
+                label,
+                table_id,
+                [(keys[c], rr, c) for c in item_cols],
+                [(rr, c) for c in cells],
+                context_unit=self._label_cell(rr, unit_cols[0]) if len(unit_cols) == 1 else None,
+            )
+
+    def _record_valve_slots(self, t: _Table, keys: dict[int, str], lc: int | None) -> None:
+        tag_rows = [
+            r
+            for r in t.rows
+            if lc is not None and _TAG_LABEL.fullmatch(_label_text(self.text(r, lc) or ""))
+        ]
+        grid = self._table_id(t)
+        for col, key in keys.items():
+            label = self.text(t.header_row, col) or ""
+            match = _NUMBERED_VALVE.fullmatch(label)
+            if match is None:
+                continue
+            cell = self.ws.cell(t.header_row, col)
+            tags = [match[2], *(self.text(r, col) for r in tag_rows)]
+            if cell.comment is not None:
+                tags.extend(
+                    note[1]
+                    for line in cell.comment.text.splitlines()
+                    if (note := _VALVE_TAG_NOTE.fullmatch(line.strip())) is not None
+                )
+            explicit = tuple(tag for tag in tags if tag is not None and is_tag_identifier(tag))
+            self.b.valve_slots.append(
+                NumberedValveSlot(
+                    key,
+                    label,
+                    int(match[1]),
+                    grid,
+                    _ref(self.ws.title, cell.coordinate),
+                    explicit,
+                    usable=lc is not None,
+                )
             )
 
     def _rows_as_items(self, t: _Table, lc: int, field_cols: list[int]) -> None:
@@ -865,12 +945,18 @@ class _SheetParser:
         table_id: str,
         slots: list[tuple[str, int, int]],
         fillable: list[tuple[int, int]],
+        *,
+        context_unit: str | None = None,
     ) -> None:
         label = _label_text(label)
         rows = [r for _, r, _ in slots]
         cols = [c for _, _, c in slots]
         rng = f"{get_column_letter(min(cols))}{min(rows)}:{get_column_letter(max(cols))}{max(rows)}"
         etype, unit = _infer_type(label)
+        if unit is None and context_unit is not None:
+            unit = context_unit
+            if etype is ExpectedType.TEXT and unit.casefold() in _NUMBER_UNITS:
+                etype = ExpectedType.NUMBER
         etype = self._type_from_cells(etype, fillable)
         raw = _RawField(
             self.ws.title, label, _ref(self.ws.title, rng), self.section, True, etype, unit

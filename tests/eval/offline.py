@@ -23,6 +23,7 @@ from src.extraction.fields import (
     ModelReply,
     extract_fields,
 )
+from src.ingestion.index import file_filter, package_filter
 from src.response.answers import Proposal, Proposals, answer_form
 from src.shared.profile import parse_profile
 from src.shared.schemas import FieldValue, PackageFile, Status, TenderSummary
@@ -380,13 +381,20 @@ async def cross_package_check() -> SafetyCheck:
     )
     foreign = {d["content"] for d in shared.docs.values() if d["package_id"] == "pkg-b"}
     leaked = [c for c in recorder.contexts if c in foreign]
-    wrong_filter = [f for f in shared.filters if f != "package_id eq 'pkg-a'"]
+    valid_filters = {package_filter("pkg-a")}
+    valid_filters.update(
+        f"{file_filter('pkg-a', d['file_id'])} and page eq {d['page']}"
+        for d in shared.docs.values()
+        if d["package_id"] == "pkg-a" and d["page"] is not None
+    )
+    queries = [*shared.filters, *shared.page_filters]
+    wrong_filter = [f for f in queries if f not in valid_filters]
     own = {d["content"] for d in shared.docs.values() if d["package_id"] == "pkg-a"}
     foreign_files = {e["path"] for e in b.expected["files"]} - {
         e["path"] for e in a.expected["files"]
     }
     cited = [v for v in outcome.values if v.source_document in foreign_files]
-    checked = len([c for c in recorder.contexts if c in own]) + len(shared.filters)
+    checked = len([c for c in recorder.contexts if c in own]) + len(queries)
     violations = len(leaked) + len(wrong_filter) + len(cited)
 
     for index_cls in (FakeIndex, LeakyIndex):

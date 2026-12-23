@@ -12,11 +12,13 @@ A web app that takes a tender package (PDF, DOCX, XLSX, images, ZIP), lets the u
 | Doc | Purpose |
 |---|---|
 | [`docs/architecture.md`](docs/architecture.md) | Design, data contracts, networking, retention |
+| [Phase 1 valve requirements worksheet](docs/user-guide.md#phase-1-valve-requirements-worksheet) | Bind RFQ valves to the supplied numbered workbook |
 | [`docs/runbook.md`](docs/runbook.md) | Deploy `dev`, publish the worker, local vs Azure testing, acceptance run, profile, catalog, models, cost |
 | [`docs/user-guide.md`](docs/user-guide.md) | Upload, roles, status colours, chat, `conflict` and `manufacturer_decision` |
 | [`docs/ingestion.md`](docs/ingestion.md) | Package normalisation, deterministic file classification and revision flags, catalog ingestion |
+| [`docs/extraction.md`](docs/extraction.md) | Verified field and per-valve requirements, citations, and unresolved statuses |
 | [`docs/suggestions.md`](docs/suggestions.md) | Catalog suggestions: eligibility, verification, marker handling, limitations |
-| [`docs/evaluation.md`](docs/evaluation.md) | Offline evaluation and safety checks (CI), human-run live evaluation, known limitations |
+| [`docs/evaluation.md`](docs/evaluation.md) | Offline evaluation and safety checks (CI), [engineer-led SKU handoff](docs/evaluation.md#phase-2-engineer-led-sku-handoff-140), human-run live evaluation |
 | [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) | Issues, waves, backlog |
 | [`.github/copilot-instructions.md`](.github/copilot-instructions.md) | Project rules (naming, security, statuses) |
 | [`src/webapp/README.md`](src/webapp/README.md) | Web backend API, frontend (real vs mocked endpoints), config, prerequisites |
@@ -50,6 +52,16 @@ Opt-in, human-run live Azure acceptance is implemented in
 `tests/integration/test_preparation_live.py`; prerequisites, commands, evidence limits and
 cleanup boundaries are in the [worker runbook](infra/modules/worker/README.md#runnable-orc-03-api-acceptance).
 The acceptance harness is tested offline; no live acceptance is claimed.
+
+**Phase 1 RFQ inventory:** `src.ingestion.valve_inventory.discover_requested_valves` reads
+prepared source blocks and returns distinct requested valve tags with their evidence, independently
+of workbook binding. When callers supply preserved RFQ file IDs, discovery uses that order;
+otherwise it sorts by case-insensitive path, exact path, then file ID. Within a file, numerical
+pages and native section/row order determine the first confirmed occurrence. Discovery requires
+explicit quotation scope, a scoped tag list/table, or an unambiguous primary tag row in a titled
+RFQ valve datasheet. Parameter notes, references, exclusions and superseded-only requests do not
+consume slots; uncertain identities or scope are reported separately. This seam is tested offline
+and is not yet wired into processing.
 
 **Available:** local setup, lint, type-check, unit tests and pre-commit hooks (PowerShell; Python 3.12 minimum):
   ```powershell

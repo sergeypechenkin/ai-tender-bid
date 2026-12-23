@@ -46,6 +46,7 @@ class OverlapIndex:
     def __init__(self) -> None:
         self.docs: dict[str, dict[str, Any]] = {}
         self.filters: list[str] = []
+        self.page_filters: list[str] = []
 
     async def upsert(self, documents: Sequence[dict[str, Any]]) -> None:
         for doc in documents:
@@ -54,6 +55,16 @@ class OverlapIndex:
     async def delete(self, ids: Sequence[str]) -> None:
         for doc_id in ids:
             self.docs.pop(doc_id, None)
+
+    async def list_page_chunks(self, *, filter: str, top: int) -> list[dict[str, Any]]:
+        self.page_filters.append(filter)
+        terms = dict(re.findall(r"(\w+) eq '([^']*)'", filter))
+        page = int(filter.rsplit(" and page eq ", 1)[1])
+        return [
+            d
+            for d in self.docs.values()
+            if d["page"] == page and all(d[k] == v for k, v in terms.items())
+        ][:top]
 
     async def search(
         self, *, text: str, vector: list[float], filter: str, top: int

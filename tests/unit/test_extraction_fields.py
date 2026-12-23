@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from src.extraction.fields import (
+    MAX_PAGE_SCOPE_CHUNKS,
     ContextChunk,
     FieldExtractionOutcome,
     FieldGroup,
@@ -779,6 +780,30 @@ def test_a_line_item_value_must_come_from_a_row_that_names_the_item() -> None:
     assert unnamed.status is Status.NOT_SPECIFIED
 
 
+def test_a_tagged_property_list_cannot_swap_design_and_set_pressure() -> None:
+    text = "Tag PSV-101: Set pressure 10 barg, Design pressure 22 barg"
+    chunks = {"C1": ContextChunk("C1", FILE_A.id, text, page=1)}
+    wrong = finding("C1", "Design pressure 22 barg", "22", unit="barg")
+    right = finding("C1", text, "10", unit="barg")
+    value, rejected = decide(PRESSURE, ("pressure", "PSV-101"), [wrong, right], chunks, FILES)
+    assert (value.status, value.value, value.unit, value.quote, rejected) == (
+        Status.EXTRACTED,
+        "10",
+        "barg",
+        text,
+        1,
+    )
+
+
+def test_a_field_qualifier_in_parentheses_is_not_a_unit() -> None:
+    field = PRESSURE.model_copy(update={"label": "Pressure (set)"})
+    quote = "Pressure (design): 20 barg"
+    chunks = {"C1": ContextChunk("C1", FILE_A.id, f"Tag: PSV-101\n{quote}", page=1)}
+    wrong = finding("C1", quote, "20", unit="barg")
+    value, _ = decide(field, ("pressure", "PSV-101"), [wrong], chunks, FILES, ("PSV-101",))
+    assert value.status is Status.NOT_SPECIFIED
+
+
 ITEM_FLUID = FieldDef(field_id="fluid", label="Fluid", location="T!9", per_line_item=True)
 PEERS = ("V1", "V2")
 OCR_PAGE = "Datasheet addendum for V1\n\nFluid: Saturated steam\n\nOperating temperature: 180 C"
@@ -1511,6 +1536,282 @@ def index_of(*files: tuple[PackageFile, list[Block]]) -> OverlapIndex:
         for chunk in chunk_blocks(PACKAGE_ID, file.id, blocks, 2000):
             index.docs[chunk.id] = to_document(chunk, file, [0.0] * DIMS)
     return index
+
+
+@pytest.mark.parametrize(
+    ("anchor", "quote"),
+    [
+        ("# Datasheet for PSV-101", "Fluid: Saturated steam"),
+        ("# PSV-101", "Fluid: Saturated steam"),
+        ("| Equipment tag | PSV-101 |", "| Fluid | Saturated steam |"),
+    ],
+)
+async def test_split_datasheet_cites_the_value_record_on_its_own_page(
+    anchor: str, quote: str
+) -> None:
+    index = index_of((FILE_A, [Block(anchor, "layout", page=3), Block(quote, "layout", page=3)]))
+    model = ScriptedModel({("fluid", "PSV-101"): [("extracted", "Saturated steam", None, quote)]})
+    outcome = await extract_group(
+        FieldGroup(None, (ITEM_FLUID,), LineItem(key="PSV-101", label="PSV-101"), ("PSV-101",)),
+        package_id=PACKAGE_ID,
+        files=FILES,
+        index=index,
+        embedder=ZeroEmbedder(),
+        model=model,
+        settings=SETTINGS,
+    )
+    [value] = outcome.values
+    assert (value.status, value.value, value.unit) == (Status.EXTRACTED, "Saturated steam", None)
+    assert (value.source_document, value.page, value.quote) == (FILE_A.name, 3, quote)
+    assert value.quote_verified and not value.rejected_reasons
+    [data] = model.payloads
+    cited = next(c for c in data["context"] if c["text"] == quote)
+    assert any(c["ref"] == cited["scope_ref"] and c["text"] == anchor for c in data["context"])
+    assert index.page_filters == [
+        f"package_id eq '{PACKAGE_ID}' and file_id eq '{FILE_A.id}' and page eq 3"
+    ]
+
+
+@pytest.mark.parametrize("scenario", ["other_file", "other_page", "rival", "over_cap", "notes"])
+async def test_split_datasheet_inference_fails_closed(scenario: str) -> None:
+    anchor = "# Datasheet for PSV-101"
+    quote = "Fluid: Saturated steam"
+    records = [(FILE_A, [Block(quote, "layout", page=3)])]
+    if scenario == "other_file":
+        records.append((FILE_B, [Block(anchor, "layout", page=3)]))
+    elif scenario == "other_page":
+        records[0][1].append(Block(anchor, "layout", page=2))
+    else:
+        records[0][1][0] = Block(f"{anchor}\n{quote}", "layout", page=3)
+        if scenario == "over_cap":
+            records[0][1].extend(
+                Block(f"Operating temperature: {n} C", "layout", page=3)
+                for n in range(MAX_PAGE_SCOPE_CHUNKS)
+            )
+        rival = "General notes: data for reference" if scenario == "notes" else "Tag: PSV-102"
+        records[0][1].append(Block(rival, "layout", page=3))
+
+    outcome = await extract_group(
+        FieldGroup(
+            None, (ITEM_FLUID,), LineItem(key="PSV-101", label="PSV-101"), ("PSV-101", "PSV-102")
+        ),
+        package_id=PACKAGE_ID,
+        files=FILES,
+        index=index_of(*records),
+        embedder=ZeroEmbedder(),
+        model=ScriptedModel(
+            {("fluid", "PSV-101"): [("extracted", "Saturated steam", None, quote)]}
+        ),
+        settings=SETTINGS,
+    )
+    [value] = outcome.values
+    assert value.status is Status.NOT_SPECIFIED and value.value is None and value.quote is None
+    assert value.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+
+
+@pytest.mark.parametrize("rival_on_first_page", [False, True])
+async def test_vertical_equipment_datasheet_keeps_tag_and_value_in_their_own_page(
+    rival_on_first_page: bool,
+) -> None:
+    first, second = "80-RV-201", "80-RV-202"
+    header = "| Row | Description | Unit | Value |\n| --- | --- | --- | --- |"
+    tag_a, tag_b = f"| 1 | TAG NUMBER | | {first} |", f"| 1 | TAG NUMBER | | {second} |"
+    row_a, row_b = "| 35 | Set pressure | barg | 12 |", "| 35 | Set pressure | barg | 21 |"
+    records = [
+        Block(f"{header}\n{tag_a}", "layout", page=1),
+        Block(f"{header}\n{row_a}", "layout", page=1),
+        Block(f"{header}\n{tag_b}", "layout", page=2),
+        Block(f"{header}\n{row_b}", "layout", page=2),
+    ]
+    if rival_on_first_page:
+        records.append(Block(tag_b, "layout", page=1))
+    schema = FieldSchema(
+        template_file_id="template",
+        template_hash="hash",
+        fields=[PRESSURE.model_copy(update={"per_line_item": True})],
+        line_items=[LineItem(key=tag, label=tag) for tag in (first, second)],
+    )
+    proposals: list[Answer] = [
+        ("extracted", "12", "barg", "Set pressure | barg | 12"),
+        ("extracted", "21", "barg", row_b),
+    ]
+    outcome = await extract_fields(
+        schema,
+        package_id=PACKAGE_ID,
+        files=[FILE_A],
+        index=index_of((FILE_A, records)),
+        embedder=ZeroEmbedder(),
+        model=ScriptedModel({("pressure", first): proposals, ("pressure", second): proposals}),
+        settings=SETTINGS,
+    )
+    a, b = outcome.values
+    assert (b.line_item_key, b.status, b.value, b.unit) == (second, Status.EXTRACTED, "21", "barg")
+    assert (b.source_document, b.page, b.quote, b.quote_verified) == (FILE_A.name, 2, row_b, True)
+    assert b.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+    if rival_on_first_page:
+        assert (a.status, a.value, a.quote) == (Status.NOT_SPECIFIED, None, None)
+    else:
+        assert (a.line_item_key, a.status, a.value, a.unit) == (
+            first,
+            Status.EXTRACTED,
+            "12",
+            "barg",
+        )
+        assert (a.source_document, a.page, a.quote, a.quote_verified) == (
+            FILE_A.name,
+            1,
+            "Set pressure | barg | 12",
+            True,
+        )
+        assert a.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED]
+
+
+async def test_per_valve_requirements_keep_field_scope_notes_and_revision_citations() -> None:
+    first, second, third = "PSV-101", "PSV-102", "PSV-103"
+    row_a = f"| {first} | 12.50 | 23 barg |"
+    row_b = f"| {second} | 17.0 | 30 barg |"
+    table = (
+        f"| Tag | Set pressure (bar(g)) | Design pressure |\n| --- | --- | --- |\n{row_a}\n{row_b}"
+    )
+    new_set = "Set pressure: 14.0 barg"
+    shared = "Body material: Stainless steel"
+    generic = "Note 1: Body material: cast steel"
+    scoped = "Fluid: Water"
+    vta, vtc = "Orifice: VTA", "Operating temperature: VTC"
+    index = index_of(
+        (
+            FILE_A,
+            [
+                Block(table, "layout", page=2),
+                Block(generic, "native", locator="paragraph 6"),
+                Block(
+                    f"Note 2 (applies to {first} and {second}): {shared}",
+                    "native",
+                    locator="paragraph 7",
+                ),
+                Block(f"Note 3 (applies to {second}): {scoped}", "native", locator="paragraph 8"),
+                Block(f"Note 4 (applies to {first}): {vta}", "native", locator="paragraph 9"),
+                Block(f"Note 5 (applies to {first}): {vtc}", "native", locator="paragraph 10"),
+            ],
+        ),
+        (FILE_B, [Block(f"Tag: {first}", "layout", page=5), Block(new_set, "layout", page=5)]),
+    )
+    schema = FieldSchema(
+        template_file_id="template",
+        template_hash="hash",
+        line_items=[LineItem(key=tag, label=tag) for tag in (first, second, third)],
+        fields=[
+            FieldDef(
+                field_id=key,
+                label=label,
+                location=f"Q!B{n}",
+                per_line_item=True,
+                expected_type=kind,
+                unit_hint=unit,
+            )
+            for n, (key, label, kind, unit) in enumerate(
+                [
+                    ("set", "Set pressure", ExpectedType.NUMBER, "barg"),
+                    ("design", "Design pressure", ExpectedType.NUMBER, "barg"),
+                    ("material", "Body material", ExpectedType.TEXT, None),
+                    ("fluid", "Fluid", ExpectedType.TEXT, None),
+                    ("orifice", "Orifice", ExpectedType.TEXT, None),
+                    ("temperature", "Operating temperature", ExpectedType.NUMBER, None),
+                ],
+                1,
+            )
+        ],
+    )
+    answers: dict[FieldKey, list[Answer]] = {
+        ("set", first): [
+            ("extracted", "12.5", "barg", row_a),
+            ("extracted", "14", "barg", new_set),
+            ("extracted", "23", "barg", "23 barg"),  # design pressure column
+            ("extracted", "17", "barg", row_b),  # another valve's row
+        ],
+        ("set", second): [("extracted", "17", "bar(g)", "17.0")],
+        ("design", first): [("extracted", "23", "barg", "23 barg")],
+        ("design", second): [("extracted", "30", "barg", "30 barg")],
+        ("fluid", second): [("extracted", "Water", None, scoped)],
+        ("fluid", first): [("extracted", "Water", None, scoped)],
+        ("orifice", first): [("vta", None, None, vta)],
+        ("temperature", first): [("vtc", None, None, vtc)],
+    }
+    for tag in (first, second, third):
+        answers["material", tag] = [
+            ("extracted", "Stainless steel", None, shared),
+            ("extracted", "cast steel", None, generic),
+        ]
+    outcome = await extract_fields(
+        schema,
+        package_id=PACKAGE_ID,
+        files=[FILE_A, FILE_B],
+        index=index,
+        embedder=ZeroEmbedder(),
+        model=ScriptedModel(answers),
+        settings=SETTINGS,
+    )
+    by_key = {(v.field_id, v.line_item_key): v for v in outcome.values}
+    assert set(by_key) == set(schema_keys(schema))
+    conflict = by_key["set", first]
+    assert conflict.status is Status.CONFLICT and conflict.value is None
+    assert [
+        (c.value, c.unit, c.source_document, c.page, c.quote, c.revision)
+        for c in conflict.candidates
+    ] == [
+        ("12.50", "bar(g)", FILE_A.name, 2, row_a, "A"),
+        ("14.0", "barg", FILE_B.name, 5, new_set, "B"),
+    ]
+    assert conflict.rejected_reasons == [RejectionReason.ITEM_NOT_NAMED] * 2
+    for key, value, unit, quote in (
+        (("set", second), "17.0", "bar(g)", "17.0"),
+        (("design", first), "23", "barg", "23 barg"),
+        (("design", second), "30", "barg", "30 barg"),
+    ):
+        found = by_key[key]
+        assert (found.status, found.value, found.unit) == (Status.EXTRACTED, value, unit)
+        assert (found.source_document, found.page, found.quote) == (FILE_A.name, 2, quote)
+        assert found.quote_verified
+    for tag in (first, second):
+        material = by_key["material", tag]
+        assert (material.status, material.value) == (Status.EXTRACTED, "Stainless steel")
+        assert (material.source_document, material.locator, material.quote) == (
+            FILE_A.name,
+            "paragraph 7",
+            shared,
+        )
+        assert material.quote_verified and material.rejected_reasons == [
+            RejectionReason.ITEM_NOT_NAMED
+        ]
+    fluid = by_key["fluid", second]
+    assert (fluid.status, fluid.value, fluid.locator, fluid.quote) == (
+        Status.EXTRACTED,
+        "Water",
+        "paragraph 8",
+        scoped,
+    )
+    for field_id, status, locator, quote in (
+        ("orifice", Status.VTA, "paragraph 9", vta),
+        ("temperature", Status.VTC, "paragraph 10", vtc),
+    ):
+        marker = by_key[field_id, first]
+        assert (
+            marker.status,
+            marker.value,
+            marker.source_document,
+            marker.locator,
+            marker.quote,
+        ) == (
+            status,
+            None,
+            FILE_A.name,
+            locator,
+            quote,
+        )
+        assert marker.quote_verified
+    for key in [("fluid", first), *((f.field_id, third) for f in schema.fields)]:
+        missing = by_key[key]
+        assert (missing.status, missing.value, missing.quote) == (Status.NOT_SPECIFIED, None, None)
 
 
 async def test_notes_referenced_from_table_rows_are_retrieved_from_the_same_document() -> None:

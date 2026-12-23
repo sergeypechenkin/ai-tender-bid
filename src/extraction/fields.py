@@ -36,11 +36,17 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from src.extraction.conflicts import Observation, detect_conflicts, to_field_value
 from src.extraction.quotes import (
+    has_labelled_field,
     is_number,
+    item_records,
+    item_table_values,
+    labelled_item_values,
+    page_item_anchor,
+    quantity_as_written,
     quote_in_text,
     record_mentions,
     row_containing,
-    scope_mentions_only,
+    tagged_quantity_values,
     value_in_quote,
 )
 from src.extraction.roles import (
@@ -49,7 +55,13 @@ from src.extraction.roles import (
     role_failure,
     signature_decision,
 )
-from src.ingestion.index import ChunkIndex, Embedder, search_package
+from src.ingestion.index import (
+    ChunkIndex,
+    Embedder,
+    PageChunkIndex,
+    read_indexed_page,
+    search_package,
+)
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.safe_logging import get_logger
@@ -71,6 +83,7 @@ PROMPT_PATH: Final = Path(__file__).resolve().parent.parent / "prompts" / "field
 MAX_FIELDS_PER_CALL: Final = 12
 RETRIEVAL_TOP: Final = 4  # hits per field
 MAX_CONTEXT_CHUNKS: Final = 12
+MAX_PAGE_SCOPE_CHUNKS: Final = 8
 MAX_NOTE_LOOKUPS: Final = 4
 NOTE_LOOKUP_TOP: Final = 10
 MAX_QUERY_CHARS: Final = 400
@@ -245,6 +258,8 @@ class ContextChunk:
     page: int | None = None
     locator: str | None = None
     section: str | None = None
+    # None without a page read; an empty tuple means the read was inconclusive.
+    page_scope_refs: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -353,7 +368,8 @@ def _query(group: FieldGroup, field_def: FieldDef) -> str:
     if group.item_tag is not None:
         parts.insert(0, group.item_tag.identifier)
     elif group.line_item is not None:
-        parts.insert(0, group.line_item.label)
+        tag = source_identifier(group.line_item.key)
+        parts.insert(0, tag if is_tag_identifier(tag) else group.line_item.label)
     return " ".join(parts)[:MAX_QUERY_CHARS]
 
 
@@ -374,6 +390,61 @@ def _round_robin(ranked: Sequence[Sequence[dict[str, Any]]], limit: int) -> list
                 seen.add(hits[rank]["id"])
                 chosen.append(hits[rank])
     return chosen
+
+
+def _unique_item(item: str, peers: Collection[str]) -> bool:
+    return (
+        is_tag_identifier(item)
+        and any(c.isalpha() for c in item)
+        and sum(p.casefold() == item.casefold() for p in peers) == 1
+    )
+
+
+async def _page_scopes(
+    group: FieldGroup,
+    package_id: str,
+    index: PageChunkIndex,
+    hits: list[dict[str, Any]],
+) -> dict[str, str]:
+    if group.line_item is None:
+        return {}
+    item = source_identifier(group.line_item.key)
+    if not _unique_item(item, group.peers):
+        return {}
+    peers = [p for p in group.peers if p.casefold() != item.casefold()]
+    field_names = {name for f in group.fields for name in (f.label, *f.synonyms)}
+    pages: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for hit in hits:
+        if (page := hit.get("page")) is not None:
+            pages.setdefault((hit["file_id"], page), []).append(hit)
+
+    scopes: dict[str, str] = {}
+    present = {h["id"] for h in hits}
+    context_limit = len(hits) + MAX_CONTEXT_CHUNKS
+    for (file_id, page), candidates in pages.items():
+        full = await read_indexed_page(
+            index, package_id=package_id, file_id=file_id, page=page, limit=MAX_PAGE_SCOPE_CHUNKS
+        )
+        contents = {h["id"]: h["content"] for h in full}
+        anchor = page_item_anchor(list(contents.values()), item, peers)
+        support = full[anchor] if anchor is not None else None
+        if not support or not all(contents.get(h["id"]) == h["content"] for h in candidates):
+            continue
+        if support["id"] not in present:
+            if len(hits) == context_limit:
+                continue
+            hits.append(support)
+            present.add(support["id"])
+        for hit in full:
+            if hit["id"] not in present:
+                if len(hits) == context_limit or not has_labelled_field(
+                    hit["content"], field_names
+                ):
+                    continue
+                hits.append(hit)
+                present.add(hit["id"])
+            scopes[hit["id"]] = support["id"]
+    return scopes
 
 
 async def retrieve_context(
@@ -402,6 +473,22 @@ async def retrieve_context(
         return [h for h in result.hits if h.get("file_id") in files and h.get("content")]
 
     ranked = [await search(_query(group, f), RETRIEVAL_TOP) for f in group.fields]
+    if isinstance(index, PageChunkIndex) and group.line_item is not None:
+        item = source_identifier(group.line_item.key)
+        if _unique_item(item, group.peers):
+            peers = [p for p in group.peers if p.casefold() != item.casefold()]
+            anchors = await search(
+                f"{item} equipment tag valve datasheet data sheet", RETRIEVAL_TOP
+            )
+            ranked.insert(
+                0,
+                [
+                    h
+                    for h in anchors
+                    if h.get("page") is not None
+                    and page_item_anchor([h["content"]], item, peers) is not None
+                ],
+            )
     hits = _round_robin(ranked, MAX_CONTEXT_CHUNKS)
 
     # One hop: notes referenced from the retrieved text, defined in the same document.
@@ -421,11 +508,23 @@ async def retrieve_context(
                 present.add(hit["id"])
                 hits.append(hit)
 
+    anchor_ids = (
+        await _page_scopes(group, package_id, index, hits)
+        if isinstance(index, PageChunkIndex)
+        else {}
+    )
+    refs = {h["id"]: f"C{i}" for i, h in enumerate(hits, 1)}
     chunks = [
         ContextChunk(
-            f"C{i}", h["file_id"], h["content"], h.get("page"), h.get("locator"), h.get("section")
+            refs[h["id"]],
+            h["file_id"],
+            h["content"],
+            h.get("page"),
+            h.get("locator"),
+            h.get("section"),
+            (refs[support_id],) if (support_id := anchor_ids.get(h["id"])) else (),
         )
-        for i, h in enumerate(hits, 1)
+        for h in hits
     ]
     return chunks, tokens
 
@@ -437,6 +536,7 @@ def build_payload(
     item_payload = {"key": item.key, "label": item.label} if item else None
     if item_payload is not None and group.item_tag is not None:
         item_payload["evidence_tag"] = group.item_tag.identifier
+    visible = {c.ref for c in chunks}
     return json.dumps(
         {
             "fields": [
@@ -458,6 +558,7 @@ def build_payload(
                     "page": c.page,
                     "locator": c.locator,
                     "text": c.content,
+                    "scope_ref": next((r for r in c.page_scope_refs or () if r in visible), None),
                 }
                 for c in chunks
             ],
@@ -502,7 +603,12 @@ def asks_for_commitment(field_def: FieldDef) -> bool:
 
 
 def grounded_value(
-    field_def: FieldDef, raw_value: str | None, raw_unit: str | None, quote: str
+    field_def: FieldDef,
+    raw_value: str | None,
+    raw_unit: str | None,
+    quote: str,
+    *,
+    as_written: bool = False,
 ) -> tuple[str, str | None] | None:
     """The value and unit as the quote supports them, or None when it does not."""
     value = (raw_value or "").strip()
@@ -519,7 +625,8 @@ def grounded_value(
         return (value, None) if value_in_quote(value, quote) else None
     if is_number(value):
         unit = given or field_def.unit_hint
-        return (value, unit) if value_in_quote(value, quote, unit) else None
+        quantity = quantity_as_written(value, quote, unit)
+        return (quantity if as_written else (value, unit)) if quantity is not None else None
     return (value, None) if value_in_quote(value, quote) else None
 
 
@@ -540,53 +647,69 @@ def grounding_failure(
     return RejectionReason.VALUE_NOT_IN_QUOTE
 
 
-def _names_item(
+def _item_evidence(
     chunk: ContextChunk,
     quote: str,
     key: FieldKey,
+    field_def: FieldDef,
+    chunks: Mapping[str, ContextChunk],
     peers: Collection[str],
+    numeric: bool,
     grid_title: str | None = None,
     item_tag: ItemTag | None = None,
-) -> bool:
-    """The quote's own record names the line item, or the chunk's heading scope is that item's.
-
-    Heading-scoped attribution (a page or section titled with the item, values on their own
-    lines) needs the schema's other items so it can refuse a scope that names more than one.
-    A template-only item name shared by several grids ("Item 1", "Minimum" under a table-qualified
-    key; anything that is not an equipment-tag-like identifier) is
-    attributed only by a record that also names the field's grid title; without one (or when
-    two sections share the title) the evidence could belong to any grid, so it is not attributed.
-    """
+) -> list[str]:
+    """Quoted text bound to the requested item and, where structured, to its field."""
     assert key[1] is not None
     if item_tag is not None:
         name = item_tag.identifier
-        return record_mentions(quote, chunk.content, name) and not any(
+        matches = record_mentions(quote, chunk.content, name) and not any(
             record_mentions(quote, chunk.content, name, peer)
             for peer in set(peers)
             if peer.casefold() != name.casefold()
         )
+        return [quote] if matches else []
     name = source_identifier(key[1])
-    if name != key[1] and not is_tag_identifier(name):
-        return grid_title is not None and record_mentions(quote, chunk.content, name, grid_title)
-    if record_mentions(quote, chunk.content, name):
-        return True
-    # The tag must be a real item reference (a generated key such as "1" is not) and identify
-    # exactly one item of the template; otherwise a heading cannot tell the items apart.
-    if len(name) < 2 or not any(ch.isalpha() for ch in name):
-        return False
-    folded = [p.casefold() for p in peers]
-    if folded.count(name.casefold()) != 1:
-        return False  # unknown schema, or the same tag used by several items
+    if not is_tag_identifier(name):
+        # Positional labels cannot distinguish two grids unless the quote's record names a grid.
+        names = (name,) if name == key[1] else (name, grid_title or "")
+        return [quote] if all(names) and record_mentions(quote, chunk.content, *names) else []
+
     others = [p for p in peers if p.casefold() != name.casefold()]
-    # A section heading counts only for DOCX paragraphs, where extraction carries it. On paginated
-    # text it is inferred while chunking and a table's split row can lose its tag and pipes yet
-    # still inherit the heading, so there (and for tables) only the chunk's own text can name it.
-    heading = (
-        chunk.section
-        if chunk.page is None and (chunk.locator or "").startswith("paragraph")
-        else None
-    )
-    return scope_mentions_only(quote, chunk.content, name, others, heading)
+    label, synonyms = field_def.label, field_def.synonyms
+    direct = []
+    for record, header in item_records(quote, chunk.content, name, others):
+        if header is None:
+            shown = quote if quote_in_text(quote, record) else record
+            direct.extend(labelled_item_values(shown, record, label, synonyms))
+        elif header:
+            for cell, unit in item_table_values(quote, record, header, label, synonyms):
+                direct.append(f"{cell} {unit}" if unit and is_number(cell) else cell)
+        else:
+            quantities = tagged_quantity_values(quote, record, label, synonyms) if numeric else None
+            direct.extend([quote] if quantities is None else quantities)
+    if direct or not _unique_item(name, peers):
+        return direct
+
+    if chunk.page is not None:
+        scope = chunk.page_scope_refs
+        scoped = (
+            page_item_anchor([chunk.content], name, others) is not None
+            if scope is None
+            else any(
+                (anchor := chunks.get(ref)) is not None
+                and anchor.file_id == chunk.file_id
+                and anchor.page == chunk.page
+                for ref in scope
+            )
+        )
+        return labelled_item_values(quote, chunk.content, label, synonyms) if scoped else []
+    if (
+        (chunk.locator or "").startswith("paragraph")
+        and chunk.section
+        and page_item_anchor([chunk.section, chunk.content], name, others) is not None
+    ):
+        return labelled_item_values(quote, chunk.content, label, synonyms)
+    return []
 
 
 def _verify(
@@ -606,9 +729,22 @@ def _verify(
     if not quote_in_text(finding.quote, chunk.content):
         return RejectionReason.QUOTE_NOT_IN_SOURCE
     quote = finding.quote.strip()
-    # A value for one line item must come from a sentence or row that names that item, or from
-    # text under a heading that names only that item.
-    if key[1] is not None and not _names_item(chunk, quote, key, peers, grid_title, item_tag):
+    evidence = (
+        _item_evidence(
+            chunk,
+            quote,
+            key,
+            field_def,
+            chunks,
+            peers,
+            is_number(finding.value or "") and finding.outcome == "extracted",
+            grid_title,
+            item_tag,
+        )
+        if key[1] is not None
+        else [quote]
+    )
+    if not evidence:
         return RejectionReason.ITEM_NOT_NAMED
     file = files[chunk.file_id]
     outcome = finding.outcome
@@ -617,9 +753,21 @@ def _verify(
     ):
         outcome = "manufacturer_decision"
     if outcome == "extracted":
-        grounded = grounded_value(field_def, finding.value, finding.unit, quote)
+        grounded = next(
+            (
+                g
+                for text in evidence
+                if (
+                    g := grounded_value(
+                        field_def, finding.value, finding.unit, text, as_written=key[1] is not None
+                    )
+                )
+                is not None
+            ),
+            None,
+        )
         if grounded is None:
-            return grounding_failure(field_def, finding.value, finding.unit, quote)
+            return grounding_failure(field_def, finding.value, finding.unit, evidence[0])
         wrong_role = role_failure(
             field_def, grounded[0], quote, row_containing(quote, chunk.content), section_title
         )
@@ -627,7 +775,7 @@ def _verify(
             return wrong_role
         return _Verified(finding, chunk, file, outcome, grounded[0], grounded[1], grounded[0])
     if outcome in ("vta", "vtc"):
-        if not _MARKER_EVIDENCE[outcome].search(quote):
+        if not any(_MARKER_EVIDENCE[outcome].search(text) for text in evidence):
             return RejectionReason.MARKER_NOT_IN_QUOTE
         wrong_party = marker_failure(
             field_def, quote, row_containing(quote, chunk.content), section_title
