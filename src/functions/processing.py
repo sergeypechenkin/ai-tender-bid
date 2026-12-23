@@ -51,6 +51,7 @@ from src.extraction.fields import (
 from src.functions.steps import SKIPPABLE, STEPS
 from src.functions.valve_workbook import (
     applicable_keys,
+    datasheet_context,
     load_inventory,
     source_group,
     valve_groups,
@@ -147,7 +148,7 @@ REPORT_NAME: Final = "Tender summary and risk report.docx"
 WORK_PREFIX: Final = "processing"
 # Bump when a change to the evidence rules (extraction, role validation, answering) means stored
 # step results could differ; a retry then recomputes them instead of reusing the old ones.
-EVIDENCE_POLICY_VERSION: Final = "8"
+EVIDENCE_POLICY_VERSION: Final = "9"
 # Step results derived from the evidence rules; indexing depends on the files alone and is kept.
 _POLICY_STEPS: Final = ("summary", "field_extraction", "catalog_suggestions", "form_answering")
 _SUGGEST: Final = "catalog_suggestions"
@@ -917,7 +918,11 @@ async def start_processing(
                     inventory = await _read(backend.outputs, path, WorkbookInventory)
                     if inventory is None:
                         inventory = await load_inventory(
-                            package.id, list(_sources(package).values()), backend.outputs, settings
+                            package.id,
+                            list(_sources(package).values()),
+                            backend.outputs,
+                            settings,
+                            read_prepared=backend.read_prepared,
                         )
                         await _write(backend.outputs, path, inventory)
                 template = _with_valves(template, inventory)
@@ -1051,14 +1056,18 @@ async def extract_template_group(
             if template.valves
             else target
         )
+        files = _sources(package)
         outcome = await extract_group(
             group,
             package_id=package.id,
-            files=_sources(package),
+            files=files,
             index=backend.index,
             embedder=backend.embedder,
             model=backend.field_model,
             settings=settings,
+            datasheet_chunks=datasheet_context(group, template.valves.inventory, files)
+            if template.valves
+            else (),
         )
         artifact = GroupArtifact(
             values=valve_values(outcome.values, group, target)

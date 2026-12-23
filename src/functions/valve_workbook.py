@@ -1,20 +1,26 @@
 """Processing adapters for the numbered-slot requirements worksheet."""
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from importlib import import_module
 from typing import Protocol
 
-from src.extraction.fields import FieldGroup, FieldKey, build_groups, schema_keys
+import pymupdf
+
+from src.extraction.fields import ContextChunk, FieldGroup, FieldKey, build_groups, schema_keys
+from src.extraction.quotes import has_labelled_field, names_text
 from src.extraction.roles import is_manufacturer_signature
 from src.ingestion.extract import Block, output_path
 from src.ingestion.index import IndexOutputs, blocks_from_output
+from src.ingestion.valve_datasheet import read_native_valve_pages
 from src.response.answers import needs_decision
 from src.shared.config import Settings
+from src.shared.safe_logging import get_logger
 from src.shared.schemas import FieldValue, ItemSource, LineItem, PackageFile, Status
 from src.templates.valve_workbook import (
     ValveBindings,
+    WorkbookDatasheetPage,
     WorkbookInventory,
     WorkbookInventoryIssue,
     WorkbookValve,
@@ -26,9 +32,12 @@ _NON_TECHNICAL = re.compile(
     r"|lead time|warrant(?:y|ies)|manufacturer model)\b",
     re.I,
 )
+log = get_logger("tra.functions.valve_workbook")
 
 
 class _Evidence(Protocol):
+    @property
+    def file_id(self) -> str: ...
     @property
     def source_document(self) -> str: ...
     @property
@@ -79,10 +88,16 @@ def discover_inventory(
 
 
 async def load_inventory(
-    package_id: str, files: Sequence[PackageFile], store: IndexOutputs, settings: Settings
+    package_id: str,
+    files: Sequence[PackageFile],
+    store: IndexOutputs,
+    settings: Settings,
+    *,
+    read_prepared: Callable[[str, str], Awaitable[bytes]],
 ) -> WorkbookInventory:
     blocks: dict[str, Sequence[Block]] = {}
     issues: list[WorkbookInventoryIssue] = []
+    datasheets: list[WorkbookDatasheetPage] = []
     for file in files:
         raw = await store.read(output_path(settings, package_id, file.id))
         if raw is not None:
@@ -94,6 +109,46 @@ async def load_inventory(
                         code="source_extraction_incomplete", source_document=file.name
                     )
                 )
+            if file.doc_type == "datasheet" and file.mime_type == "application/pdf":
+                accepted = {
+                    block.page: block.text
+                    for block in extracted
+                    if block.page is not None and block.method == "layout"
+                }
+                if not accepted:
+                    continue
+                data = await read_prepared(package_id, file.id)
+                try:
+                    native = read_native_valve_pages(data, accepted.keys())
+                except (pymupdf.FileDataError, pymupdf.EmptyFileError, RuntimeError) as exc:
+                    log.warning(
+                        "valve_workbook.native_parse_failed",
+                        package_id=package_id,
+                        file_id=file.id,
+                        error_type=type(exc).__name__,
+                    )
+                    issues.append(
+                        WorkbookInventoryIssue(
+                            code="native_datasheet_unavailable", source_document=file.name
+                        )
+                    )
+                    continue
+                for page in native:
+                    if not names_text(accepted[page.page], page.tag):
+                        continue
+                    datasheets.append(
+                        WorkbookDatasheetPage(
+                            file_id=file.id,
+                            page=page.page,
+                            equipment_tag=page.tag,
+                            tag_quote=page.tag_quote,
+                            rows=list(page.rows),
+                        )
+                    )
+                    blocks[file.id] = (
+                        *blocks[file.id],
+                        Block(f"{page.title}\n{page.tag_quote}", "native", page=page.page),
+                    )
     inventory = discover_inventory(files, blocks)
     names = {file.id: file.name for file in files}
     for finding in inventory.issues:
@@ -113,6 +168,7 @@ async def load_inventory(
             for document, page, locator in sources
         )
     items = []
+    confirmed: set[tuple[str, int | None, str, str]] = set()
     for valve in inventory.items:
         source = valve.evidence[0]
         if not source.quote or not (source.page is not None or source.locator):
@@ -130,7 +186,52 @@ async def load_inventory(
                 ),
             )
         )
-    return WorkbookInventory(items=items, issues=issues)
+        confirmed.update(
+            (ev.file_id, ev.page, valve.equipment_tag.casefold(), ev.quote) for ev in valve.evidence
+        )
+    return WorkbookInventory(
+        items=items,
+        issues=issues,
+        datasheet_pages=[
+            sheet
+            for sheet in datasheets
+            if (sheet.file_id, sheet.page, sheet.equipment_tag.casefold(), sheet.tag_quote)
+            in confirmed
+        ],
+    )
+
+
+def datasheet_context(
+    group: FieldGroup, inventory: WorkbookInventory, files: Mapping[str, PackageFile]
+) -> list[ContextChunk]:
+    if group.line_item is None:
+        return []
+    tag = group.line_item.key.casefold()
+    names = {name for field in group.fields for name in (field.label, *field.synonyms)}
+    chunks: list[ContextChunk] = []
+    for sheet in inventory.datasheet_pages:
+        if sheet.equipment_tag.casefold() != tag or sheet.file_id not in files:
+            continue
+        rows = [
+            row
+            for row in (sheet.tag_quote, *sheet.rows)
+            if has_labelled_field(row, names, native=True)
+        ]
+        if not rows:
+            continue
+        anchor = f"N{len(chunks) + 1}"
+        chunks.append(ContextChunk(anchor, sheet.file_id, sheet.tag_quote, page=sheet.page))
+        chunks.append(
+            ContextChunk(
+                f"N{len(chunks) + 1}",
+                sheet.file_id,
+                "\n".join(rows),
+                page=sheet.page,
+                page_scope_refs=(anchor,),
+                native_datasheet=True,
+            )
+        )
+    return chunks
 
 
 def applicable_keys(parsed: ParsedXlsxTemplate, bindings: ValveBindings) -> set[FieldKey]:

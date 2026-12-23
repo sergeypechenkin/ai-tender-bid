@@ -23,9 +23,18 @@ class WorkbookInventoryIssue(ContractModel):
     locator: str | None = None
 
 
+class WorkbookDatasheetPage(ContractModel):
+    file_id: str
+    page: int
+    equipment_tag: str
+    tag_quote: str
+    rows: list[str]
+
+
 class WorkbookInventory(ContractModel):
     items: list[WorkbookValve]
     issues: list[WorkbookInventoryIssue] = Field(default_factory=list)
+    datasheet_pages: list[WorkbookDatasheetPage] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)

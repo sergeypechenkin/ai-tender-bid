@@ -23,6 +23,7 @@ from typing import Any
 from unittest.mock import Mock
 from xml.etree import ElementTree
 
+import pymupdf
 import pytest
 from docx import Document
 from openpyxl import Workbook, load_workbook
@@ -31,6 +32,7 @@ from openpyxl.styles import Border, Font, PatternFill, Side
 
 from src.commercial.model import ModelResponse
 from src.extraction.fields import FieldExtractionOutcome, FieldGroup, FieldKey
+from src.extraction.quotes import normalise_text
 from src.functions import processing, valve_workbook
 from src.functions.processing import (
     EVIDENCE_POLICY_VERSION,
@@ -51,6 +53,7 @@ from src.functions.steps import SKIPPABLE, STEPS
 from src.functions.worker import processing_orchestration
 from src.ingestion.extract import Block, output_path
 from src.ingestion.index import Embeddings
+from src.ingestion.valve_inventory import ValveEvidence
 from src.shared.config import Settings
 from src.shared.profile import parse_profile
 from src.shared.schemas import (
@@ -712,7 +715,16 @@ async def test_numbered_valve_workbook_offline(
                 SimpleNamespace(
                     item_id=valve.item_id,
                     equipment_tag=valve.equipment_tag,
-                    evidence=[valve.source],
+                    evidence=[
+                        ValveEvidence(
+                            files[0].id,
+                            valve.source.source_document,
+                            valve.source.page,
+                            valve.source.locator,
+                            f"Quote requested for {valve.equipment_tag}",
+                            valve.source.revision,
+                        )
+                    ],
                 )
                 for valve in inventory.items
             ],
@@ -837,19 +849,44 @@ async def test_numbered_valve_workbook_offline(
         assert xml.findtext(".//s:c[@r='C3']/s:v", namespaces=ns) == "12"
 
 
+def _native_pdf(pages: Sequence[Sequence[str]]) -> bytes:
+    with pymupdf.open() as pdf:  # type: ignore[no-untyped-call]
+        for lines in pages:
+            sheet = pdf.new_page()
+            for y, text in enumerate(lines, 2):
+                sheet.insert_text((30, 20 * y), text, fontname="cour")
+        return bytes(pdf.tobytes())
+
+
+@pytest.mark.parametrize("merged_layout", [False, True])
 async def test_phase1_uses_discovered_datasheet_tags_and_verified_extraction(
     world_run: Callable[..., Any],
+    merged_layout: bool,
 ) -> None:
     world, file_id, template = _valve_world()
     template_file = next(file for file in world.package.files if file.id == file_id)
+    valves = ((2, "80-RV-201", 12), (4, "80-RV-202", 18))
+    title = "DATASHEET FOR INLINE PROCESS RELIEF VALVE"
+    pages: list[Sequence[str]] = [("Relief Valve Datasheet",), (), (), ()]
+    if merged_layout:
+        for page, tag, value in valves:
+            pages[page - 1] = (
+                title,
+                f"1 TAG NUMBER       {tag}",
+                f"35 SET PRESSURE    barg    {value}",
+                "General Notes",
+                "36 SET PRESSURE    barg    99",
+            )
+    data = _native_pdf(pages)
     source = PackageFile(
         id="sheet",
         name="Relief Valve Datasheet.pdf",
-        sha256=hashlib.sha256(b"synthetic-valve-datasheet").hexdigest(),
+        sha256=hashlib.sha256(data).hexdigest(),
         mime_type="application/pdf",
         role=FileRole.SOURCE,
         doc_type="datasheet",
     )
+    world.prepared[source.id] = data
     world.package.files = [source, template_file]
     blocks = [
         {
@@ -863,21 +900,40 @@ async def test_phase1_uses_discovered_datasheet_tags_and_verified_extraction(
         for field in processing.parse_template(template_file, template).schema.fields
         if field.label == "Set pressure"
     )
-    valves = ((2, "80-RV-201", 12), (4, "80-RV-202", 18))
+    quotes = {}
     for page, tag, value in valves:
-        quote = f"| 35 | Set pressure | barg | {value} |"
+        if merged_layout:
+            quote = f"35 SET PRESSURE barg {value}"
+            text = (
+                f"# {title}\n<table>\n"
+                f'<tr><td>1</td><td>TAG NUMBER</td><td colspan="2">{tag}</td></tr>\n'
+                f"<tr><td>35</td><td>SET PRESSURE</td><td>barg</td><td>{value}</td></tr>\n"
+                "</table>\n## General Notes\n"
+                "36 SET PRESSURE barg 99\n"
+            )
+        else:
+            quote = f"| 35 | Set pressure | barg | {value} |"
+            text = (
+                "| Row | Description | Unit | Value |\n"
+                "| --- | --- | --- | --- |\n"
+                f"| 1 | TAG NUMBER | | {tag} |\n{quote}"
+            )
+        quotes[page] = quote
         blocks.append(
             {
-                "text": (
-                    "| Row | Description | Unit | Value |\n"
-                    "| --- | --- | --- | --- |\n"
-                    f"| 1 | TAG NUMBER | | {tag} |\n{quote}"
-                ),
+                "text": text,
                 "method": "layout",
                 "page": page,
             }
         )
         world.field_model.answers[pressure, tag] = [("extracted", str(value), "barg", quote)]
+        if merged_layout:
+            world.field_model.answers[pressure, tag].extend(
+                [
+                    ("extracted", "99", "barg", quote),
+                    ("extracted", "99", "barg", "36 SET PRESSURE barg 99"),
+                ]
+            )
     world.outputs.blobs[output_path(SETTINGS, PACKAGE_ID, source.id)] = json.dumps(
         {
             "schema_version": 1,
@@ -892,7 +948,8 @@ async def test_phase1_uses_discovered_datasheet_tags_and_verified_extraction(
     run = await world_run(world)
 
     assert not run.failed and world.job.status is JobStatus.SUCCEEDED
-    assert not any(i.code == "valve_worksheet_incomplete" for i in world.job.issues)
+    if not merged_layout:
+        assert not any(i.code == "valve_worksheet_incomplete" for i in world.job.issues)
     folder, name = output_names(world.package.files)[file_id]
     workbook = load_workbook(io.BytesIO(world.outputs.blobs[f"{folder}/{PACKAGE_ID}/{name}"]))
     sheet = workbook["Technical A"]
@@ -916,10 +973,78 @@ async def test_phase1_uses_discovered_datasheet_tags_and_verified_extraction(
             source.name,
             page,
             None,
-            f"| 35 | Set pressure | barg | {value} |",
+            quotes[page],
             True,
         )
         assert record[12:14] == (None, None)
+    if merged_layout:
+        for page, tag, _ in valves:
+            scoped = [
+                chunk
+                for payload in world.field_model.payloads
+                if payload["line_item"]["key"] == tag
+                for chunk in payload["context"]
+                if chunk["ref"].startswith("N") and chunk["scope_ref"]
+            ]
+            assert [normalise_text(chunk["text"]) for chunk in scoped] == [quotes[page]]
+
+
+@pytest.mark.parametrize(
+    ("extra_row", "layout", "confirmed"),
+    [
+        ("20 TAG NUMBER PSV-620", "See PSV-610 and PSV-620.", []),
+        ("", "## Reference only\nSee PSV-610.", []),
+        (
+            "",
+            "| Row | Description | Unit | Value |\n"
+            "| 1 | TAG NUMBER | | PSV-610 |\n"
+            "| 2 | TAG NUMBER | | PSV-620 |",
+            [],
+        ),
+        (
+            "",
+            "| Row | Description | Unit | Value |\n| 1 | TAG NUMBER | | PSV-620 |\n\nSee PSV-610.",
+            ["PSV-620"],
+        ),
+    ],
+)
+async def test_native_valve_rows_do_not_override_ambiguous_or_excluded_scope(
+    extra_row: str, layout: str, confirmed: list[str]
+) -> None:
+    title = "DATASHEET FOR INLINE PROCESS RELIEF VALVE"
+    data = _native_pdf(
+        [(title, "1 TAG NUMBER      PSV-610", "10 SET PRESSURE    barg    4", extra_row)]
+    )
+    source = PackageFile(
+        id="sheet",
+        name="Relief Valve Datasheet.pdf",
+        sha256=hashlib.sha256(data).hexdigest(),
+        mime_type="application/pdf",
+        role=FileRole.SOURCE,
+        doc_type="datasheet",
+    )
+    store = FakeStore()
+    store.blobs[output_path(SETTINGS, PACKAGE_ID, source.id)] = json.dumps(
+        {
+            "schema_version": 1,
+            "package_id": PACKAGE_ID,
+            "file_id": source.id,
+            "sha256": source.sha256,
+            "complete": True,
+            "blocks": [{"text": f"# {title}\n{layout}", "method": "layout", "page": 1}],
+        }
+    ).encode()
+
+    async def read_prepared(package_id: str, file_id: str) -> bytes:
+        assert (package_id, file_id) == (PACKAGE_ID, source.id)
+        return data
+
+    inventory = await valve_workbook.load_inventory(
+        PACKAGE_ID, [source], store, SETTINGS, read_prepared=read_prepared
+    )
+
+    assert [item.equipment_tag for item in inventory.items] == confirmed
+    assert not inventory.datasheet_pages
 
 
 def test_numbered_valve_disagreement_and_ambiguity_are_not_remapped() -> None:

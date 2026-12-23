@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from src.ingestion.extract import Block
+from src.ingestion.valve_datasheet import VALVE_DATASHEET, native_tag
 from src.shared.schemas import FileRole, PackageFile
 
 _Scope = Literal["requested", "excluded", "reference", "ambiguous", "unconfirmed"]
@@ -32,9 +33,6 @@ _TAG_HEADER = re.compile(r"(?i)(?:(?:equipment|valve)\s+)?tag(?:\s+(?:no\.?|numb
 _MISSING_TAG = re.compile(r"(?i)(?:\[?(?:tbd|vtc|unknown)\]?|[-–—])?")
 _SCOPE_HEADER = re.compile(r"(?i)(?:rfq scope|scope|in scope|quote|include)\??")
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*$")
-_VALVE_DATASHEET = re.compile(
-    r"(?i)(?:(?:pressure\s+)?(?:relief|safety)(?:\s+relief)?\s+)?valve\s+data\s*sheet"
-)
 _NON_REQUEST_DATASHEET_STATUS = re.compile(
     r"^[ \t]*(?:#{1,6}[ \t]+)?(?:(?:(?:document|data\s*sheet|revision)[ \t]+)?status[ \t]*:"
     r"|(?:this[ \t]+)?(?:document|data\s*sheet)[ \t]+is)\s*"
@@ -225,12 +223,41 @@ def _mentions(file: PackageFile, blocks: Sequence[Block]) -> Iterator[_Mention]:
     competing_primary_rows = False
     is_csv = file.mime_type == "text/csv"
     is_datasheet = file.doc_type == "datasheet"
+    is_pdf_datasheet = is_datasheet and file.mime_type == "application/pdf"
+    blocked_pages: set[int | None] = set()
+    primary_tags: dict[int | None, set[str]] = defaultdict(set)
     non_request_datasheet = is_datasheet and (
         (file.revision_status or "").casefold() in _REFERENCE_REVISION_STATUSES
         or any(_NON_REQUEST_DATASHEET_STATUS.search(block.text) for block in blocks)
     )
     for block in blocks:
         if block.page is None and not block.locator:
+            continue
+        if is_pdf_datasheet and block.method == "native":
+            title, _, quote = block.text.partition("\n")
+            tag = native_tag(quote)
+            if (
+                tag
+                and VALVE_DATASHEET.fullmatch(title)
+                and _scope(title) not in {"excluded", "reference", "ambiguous"}
+                and not non_request_datasheet
+                and block.page not in blocked_pages
+                and not any(scope in {"excluded", "reference"} for scope, _ in headings.values())
+                and not (primary_tags[block.page] - {tag.casefold()})
+            ):
+                yield _Mention(
+                    "requested",
+                    ValveEvidence(
+                        file.id,
+                        file.name,
+                        block.page,
+                        block.locator,
+                        quote,
+                        file.revision,
+                        ScopeEvidence(title, block.page, block.locator),
+                    ),
+                    tag,
+                )
             continue
         if block.section != section:
             headings.clear()
@@ -248,11 +275,13 @@ def _mentions(file: PackageFile, blocks: Sequence[Block]) -> Iterator[_Mention]:
             heading = _HEADING.fullmatch(quote)
             title = (heading[2] if heading else quote).rstrip(":").strip()
             scope_title = bool(_SECTION_SCOPE.fullmatch(title))
-            datasheet_title = is_datasheet and bool(_VALVE_DATASHEET.fullmatch(title))
+            datasheet_title = is_datasheet and bool(VALVE_DATASHEET.fullmatch(title))
             if heading or scope_title or datasheet_title:
                 level = len(heading[1]) if heading else 1
                 headings = {depth: value for depth, value in headings.items() if depth < level}
                 heading_scope = (_scope(title) or "requested") if scope_title else None
+                if heading_scope in {"excluded", "reference"}:
+                    blocked_pages.add(block.page)
                 headings[level] = (
                     heading_scope,
                     ScopeEvidence(quote, block.page, block.locator),
@@ -286,6 +315,8 @@ def _mentions(file: PackageFile, blocks: Sequence[Block]) -> Iterator[_Mention]:
                 headers = _PARAMETER_HEADERS
                 header_evidence = ScopeEvidence(quote, block.page, block.locator)
                 competing_primary_rows = _competing_primary_rows(records, record_index + 1)
+                if competing_primary_rows:
+                    blocked_pages.add(block.page)
                 continue
             elif headers == _PARAMETER_HEADERS:
                 if len(cells) != 4 or not _TAG_HEADER.fullmatch(cells[1]):
@@ -381,7 +412,7 @@ def _mentions(file: PackageFile, blocks: Sequence[Block]) -> Iterator[_Mention]:
                 datasheet_primary
                 and scope is None
                 and context is not None
-                and _VALVE_DATASHEET.fullmatch(
+                and VALVE_DATASHEET.fullmatch(
                     _HEADING.sub(r"\2", context.quote).rstrip(":").strip()
                 )
             ):
@@ -397,6 +428,8 @@ def _mentions(file: PackageFile, blocks: Sequence[Block]) -> Iterator[_Mention]:
                 continue
             if uncertain:
                 tags = ()
+            if datasheet_primary and scope == "requested":
+                primary_tags[block.page].update(tag.casefold() for tag in tags)
             evidence = ValveEvidence(
                 file.id,
                 file.name,

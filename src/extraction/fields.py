@@ -62,6 +62,7 @@ from src.ingestion.index import (
     read_indexed_page,
     search_package,
 )
+from src.ingestion.valve_datasheet import native_tag
 from src.shared.config import Settings
 from src.shared.content_filter import ExcludedPassage, call_excluding
 from src.shared.safe_logging import get_logger
@@ -260,6 +261,7 @@ class ContextChunk:
     section: str | None = None
     # None without a page read; an empty tuple means the read was inconclusive.
     page_scope_refs: tuple[str, ...] | None = None
+    native_datasheet: bool = False
 
 
 @dataclass
@@ -669,6 +671,23 @@ def _item_evidence(
         )
         return [quote] if matches else []
     name = source_identifier(key[1])
+    if chunk.native_datasheet:
+        if (
+            chunk.page is not None
+            and _unique_item(name, peers)
+            and any(
+                (anchor := chunks.get(ref)) is not None
+                and anchor.file_id == chunk.file_id
+                and anchor.page == chunk.page
+                and (tag := native_tag(anchor.content)) is not None
+                and tag.casefold() == name.casefold()
+                for ref in chunk.page_scope_refs or ()
+            )
+        ):
+            return labelled_item_values(
+                quote, chunk.content, field_def.label, field_def.synonyms, native=True
+            )
+        return []
     if not is_tag_identifier(name):
         # Positional labels cannot distinguish two grids unless the quote's record names a grid.
         names = (name,) if name == key[1] else (name, grid_title or "")
@@ -944,6 +963,7 @@ async def extract_group(
     embedder: Embedder,
     model: FieldExtractor,
     settings: Settings,
+    datasheet_chunks: Sequence[ContextChunk] = (),
 ) -> FieldExtractionOutcome:
     """Extract one group; safe to re-run (activity body). ``ModelOutputError`` on bad output."""
     started = time.monotonic()
@@ -951,6 +971,7 @@ async def extract_group(
     chunks, embedding_tokens = await retrieve_context(
         group, package_id=package_id, files=files, index=index, embedder=embedder, settings=settings
     )
+    chunks = [*datasheet_chunks, *chunks]
     if embedding_tokens:
         outcome.token_usage.append(
             TokenUsage(

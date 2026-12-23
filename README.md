@@ -59,9 +59,10 @@ of workbook binding. When callers supply preserved RFQ file IDs, discovery uses 
 otherwise it sorts by case-insensitive path, exact path, then file ID. Within a file, numerical
 pages and native section/row order determine the first confirmed occurrence. Discovery requires
 explicit quotation scope, a scoped tag list/table, or an unambiguous primary tag row in a titled
-RFQ valve datasheet. Parameter notes, references, exclusions and superseded-only requests do not
-consume slots; uncertain identities or scope are reported separately. This seam is tested offline
-and is not yet wired into processing.
+RFQ valve datasheet. For numbered workbooks, the worker can also use aligned, numbered technical
+rows from the PDF text layer when layout extraction produces a merged table. Parameter notes,
+references, exclusions and superseded-only requests do not consume slots; uncertain identities or
+scope are reported separately.
 
 **Available:** local setup, lint, type-check, unit tests and pre-commit hooks (PowerShell; Python 3.12 minimum):
   ```powershell

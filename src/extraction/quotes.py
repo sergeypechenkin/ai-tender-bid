@@ -22,6 +22,7 @@ from fractions import Fraction
 from typing import Final
 
 from src.extraction.units import AmbiguousNumberError, UnitError, parse_number, unit_aliases
+from src.ingestion.valve_datasheet import numbered_row
 
 MIN_QUOTE_CHARS: Final = 3
 _SEPARATORS = re.compile(r"[\s|]+")
@@ -528,28 +529,37 @@ def _labelled_pair(line: str) -> tuple[str, str, str] | None:
     return None
 
 
-def has_labelled_field(text: str, names: Collection[str]) -> bool:
+def _field_pair(line: str, *, native: bool) -> tuple[str, str, str] | None:
+    if not native:
+        return _labelled_pair(line)
+    row = numbered_row(line)
+    return (row.label, row.value, row.unit) if row else None
+
+
+def has_labelled_field(text: str, names: Collection[str], *, native: bool = False) -> bool:
     wanted = {_field_label(name) for name in names}
     return any(
         pair[1] and _field_label(pair[0]) in wanted
         for line in text.splitlines()
-        if (pair := _labelled_pair(line.strip())) is not None
+        if (pair := _field_pair(line.strip(), native=native)) is not None
     )
 
 
-def labelled_item_values(quote: str, text: str, label: str, synonyms: Collection[str]) -> list[str]:
+def labelled_item_values(
+    quote: str, text: str, label: str, synonyms: Collection[str], *, native: bool = False
+) -> list[str]:
     """Value portions of labelled lines that contain this quote and name the requested field."""
     names = {_field_label(name) for name in (label, *synonyms)}
     values = []
     for line in text.splitlines():
         line = line.strip()
-        pair = _labelled_pair(line)
+        pair = _field_pair(line, native=native)
         if pair and _field_label(pair[0]) in names and quote_in_text(quote, line):
             shown = normalise_text(quote)
             if quote_in_text(shown, pair[1]):
                 value = shown
             elif shown == normalise_text(line) or (
-                line.startswith("|")
+                (native or line.startswith("|"))
                 and shown
                 in (
                     normalise_text(f"{pair[0]} {pair[2]} {pair[1]}"),
